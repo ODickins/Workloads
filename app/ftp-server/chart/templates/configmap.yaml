@@ -1,0 +1,80 @@
+{{- /* SFTPGo settings as env vars (SFTPGO_SECTION__KEY); they override /etc/sftpgo/sftpgo.json. */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ftp-server.fullname" . }}
+  labels:
+    {{- include "ftp-server.labels" . | nindent 4 }}
+data:
+  SFTPGO_LOG_FILE_PATH: ""
+  SFTPGO_LOG_LEVEL: {{ .Values.logLevel | quote }}
+
+  # Users, groups and folders in SQLite on the state volume; homes on the data volume.
+  # The admin is loaded from the Secret at every start (ftp-server-start), not created here.
+  SFTPGO_DATA_PROVIDER__DRIVER: "sqlite"
+  SFTPGO_DATA_PROVIDER__NAME: "/var/lib/sftpgo/sftpgo.db"
+  SFTPGO_DATA_PROVIDER__USERS_BASE_DIR: "/srv/sftpgo/home"
+  SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN: "false"
+
+  # Used by ftp-user.
+  {{- if not (regexMatch "^[0-9]{1,8}$" (toString .Values.userQuotaMB)) }}{{ fail "userQuotaMB must be a whole number of MiB (0-99999999)" }}{{ end }}
+  FTP_USER_QUOTA_MB: {{ toString .Values.userQuotaMB | quote }}
+
+  # Let running transfers finish on shutdown (stays inside terminationGracePeriodSeconds).
+  SFTPGO_GRACE_TIME: {{ max 0 (sub (int .Values.terminationGracePeriodSeconds) 5) | quote }}
+
+  # REST API for ftp-user: loopback only, no web UIs.
+  SFTPGO_HTTPD__BINDINGS__0__ADDRESS: "127.0.0.1"
+  SFTPGO_HTTPD__BINDINGS__0__PORT: "8080"
+  SFTPGO_HTTPD__BINDINGS__0__ENABLE_REST_API: "true"
+  SFTPGO_HTTPD__BINDINGS__0__ENABLE_WEB_ADMIN: "false"
+  SFTPGO_HTTPD__BINDINGS__0__ENABLE_WEB_CLIENT: "false"
+  SFTPGO_HTTPD__BINDINGS__0__RENDER_OPENAPI: "false"
+
+  # Health checks (probes run inside the container).
+  SFTPGO_TELEMETRY__BIND_ADDRESS: "127.0.0.1"
+  SFTPGO_TELEMETRY__BIND_PORT: "10000"
+
+  # Login protection.
+  SFTPGO_COMMON__DEFENDER__ENABLED: {{ .Values.defender.enabled | quote }}
+  SFTPGO_COMMON__DEFENDER__THRESHOLD: {{ int .Values.defender.threshold | quote }}
+  SFTPGO_COMMON__DEFENDER__OBSERVATION_TIME: {{ int .Values.defender.observationTime | quote }}
+  SFTPGO_COMMON__DEFENDER__BAN_TIME: {{ int .Values.defender.banTime | quote }}
+  SFTPGO_COMMON__MAX_PER_HOST_CONNECTIONS: {{ int .Values.maxPerHostConnections | quote }}
+  {{- if .Values.rateLimit.enabled }}
+  # type 2 = per source IP. Client protocols only: the in-pod API used by ftp-user is exempt
+  # (otherwise bursts of ftp-user calls get 429s and the defender bans 127.0.0.1).
+  SFTPGO_COMMON__RATE_LIMITERS__0__TYPE: "2"
+  SFTPGO_COMMON__RATE_LIMITERS__0__PROTOCOLS: "SSH,FTP"
+  SFTPGO_COMMON__RATE_LIMITERS__0__AVERAGE: {{ int .Values.rateLimit.average | quote }}
+  SFTPGO_COMMON__RATE_LIMITERS__0__PERIOD: "1000"
+  SFTPGO_COMMON__RATE_LIMITERS__0__BURST: {{ int .Values.rateLimit.burst | quote }}
+  SFTPGO_COMMON__RATE_LIMITERS__0__GENERATE_DEFENDER_EVENTS: {{ .Values.defender.enabled | quote }}
+  {{- end }}
+  SFTPGO_DATA_PROVIDER__PASSWORD_VALIDATION__USERS__MIN_ENTROPY: {{ toString .Values.passwordMinEntropy | quote }}
+  # Ignore chmod/chown/chtimes from clients: one user can't lock others out of a shared folder.
+  SFTPGO_COMMON__SETSTAT_MODE: "1"
+
+  SFTPGO_WEBDAVD__BINDINGS__0__PORT: "0"
+  SFTPGO_SFTPD__BINDINGS__0__PORT: {{ ternary .Values.sftp.containerPort 0 .Values.sftp.enabled | quote }}
+
+  SFTPGO_FTPD__BINDINGS__0__PORT: {{ ternary .Values.ftps.containerPort 0 .Values.ftps.enabled | quote }}
+  {{- if .Values.ftps.enabled }}
+  # 2 = implicit TLS, 1 = explicit TLS required
+  SFTPGO_FTPD__BINDINGS__0__TLS_MODE: {{ ternary "2" "1" .Values.ftps.implicit | quote }}
+  SFTPGO_FTPD__BINDINGS__0__CERTIFICATE_FILE: "/etc/sftpgo/tls/tls.crt"
+  SFTPGO_FTPD__BINDINGS__0__CERTIFICATE_KEY_FILE: "/etc/sftpgo/tls/tls.key"
+  SFTPGO_FTPD__BINDINGS__0__FORCE_PASSIVE_IP: {{ .Values.passive.address | quote }}
+  {{- if gt (len .Values.passive.ipOverrides) 10 }}{{ fail "passive.ipOverrides: at most 10 entries (SFTPGo reads indexes 0-9)" }}{{ end }}
+  {{- range $i, $o := .Values.passive.ipOverrides }}
+  {{- if not (and $o.networks $o.ip) }}{{ fail "passive.ipOverrides[]: networks and ip are required" }}{{ end }}
+  SFTPGO_FTPD__BINDINGS__0__PASSIVE_IP_OVERRIDES__{{ $i }}__NETWORKS: {{ join "," $o.networks | quote }}
+  SFTPGO_FTPD__BINDINGS__0__PASSIVE_IP_OVERRIDES__{{ $i }}__IP: {{ $o.ip | quote }}
+  {{- end }}
+  # 0 = data connections must come from the control connection's IP.
+  SFTPGO_FTPD__BINDINGS__0__PASSIVE_CONNECTIONS_SECURITY: "0"
+  SFTPGO_FTPD__PASSIVE_PORT_RANGE__START: {{ .Values.passive.min | quote }}
+  SFTPGO_FTPD__PASSIVE_PORT_RANGE__END: {{ .Values.passive.max | quote }}
+  # Active mode can't work behind NAT and would make the pod open outbound connections.
+  SFTPGO_FTPD__DISABLE_ACTIVE_MODE: "true"
+  {{- end }}

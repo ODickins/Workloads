@@ -1,0 +1,27 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ftp-server.fullname" . }}
+  labels:
+    {{- include "ftp-server.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ftp-server.selectorLabels" . | nindent 6 }}
+  # Egress: none. The server only answers clients (active FTP is off) and needs no DNS.
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        {{- if .Values.ftps.enabled }}
+        - port: {{ .Values.ftps.containerPort }}
+          protocol: TCP
+        - port: {{ .Values.passive.min }}
+          endPort: {{ .Values.passive.max }}
+          protocol: TCP
+        {{- end }}
+        {{- if .Values.sftp.enabled }}
+        - port: {{ .Values.sftp.containerPort }}
+          protocol: TCP
+        {{- end }}
+{{- end }}
