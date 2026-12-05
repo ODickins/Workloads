@@ -1,0 +1,305 @@
+#!/bin/sh
+# Manage SFTPGo users and group folders through the in-pod REST API.
+#
+#   ftp-user add <user> <groups|->      create a user (groups: g1,g2 or -)
+#   ftp-user passwd <user>              reset a password (live sessions are dropped)
+#   ftp-user groups <user> <groups|->   replace a user's groups
+#   ftp-user del <user>                 delete a user; home moves to /srv/sftpgo/deleted/
+#   ftp-user list                       list users and their groups
+#   ftp-user group list                 list groups and members
+#   ftp-user group del <group>          delete an unused group (its data is kept)
+#   ftp-user ban list                   list client IPs the defender scored or banned
+#   ftp-user ban del <ip>               lift a ban / clear an IP's score
+#
+# Passwords are read from stdin, never from arguments (those end up in audit logs):
+#   echo '<12+ chars>' | kubectl exec -i <pod> -- ftp-user passwd <user>
+# Without stdin a random password is generated and printed once. On a terminal you are prompted.
+#
+# A group <g> is the folder /srv/sftpgo/groups/<g>, shown as /<g> in each member's home.
+#
+# Env: SFTPGO_DEFAULT_ADMIN_USERNAME / SFTPGO_DEFAULT_ADMIN_PASSWORD (admin credentials),
+#      FTP_USER_QUOTA_MB (default per-user quota, 0 = none), FTP_USER_API, FTP_DATA_DIR
+set -u
+set -f          # no globbing: names come from the command line
+umask 077
+
+API=${FTP_USER_API:-http://127.0.0.1:8080/api/v2}
+DATA_DIR=${FTP_DATA_DIR:-/srv/sftpgo}
+GROUPS_DIR=$DATA_DIR/groups
+HOMES_DIR=$DATA_DIR/home
+DELETED_DIR=$DATA_DIR/deleted
+QUOTA_MB=${FTP_USER_QUOTA_MB:-0}
+
+WORK=$(mktemp -d) || { echo "error: cannot create temp dir (is /tmp writable?)" >&2; exit 1; }
+CFG=$WORK/curl.cfg; BODY=$WORK/body; REQ=$WORK/req
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'stty echo 2>/dev/null; cleanup; exit 130' INT TERM HUP
+
+DIE_HINT=
+die() { echo "error: $*" >&2; [ -z "$DIE_HINT" ] || echo "$DIE_HINT" >&2; exit 1; }
+usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# Lowercase letters, digits, _ and -; starts with a letter or _; at most 32 chars; no newlines.
+valid_name() {
+  case $1 in
+    ''|*[!a-z0-9_-]*) return 1 ;;
+    [a-z_]*) [ ${#1} -le 32 ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# curl config values are double-quoted: escape \ and ".
+cfg_quote() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
+
+login() {
+  [ -n "${SFTPGO_DEFAULT_ADMIN_USERNAME:-}" ] || die "SFTPGO_DEFAULT_ADMIN_USERNAME not set"
+  [ -n "${SFTPGO_DEFAULT_ADMIN_PASSWORD:-}" ] || die "SFTPGO_DEFAULT_ADMIN_PASSWORD not set"
+  printf 'user = "%s:%s"\n' "$(cfg_quote "$SFTPGO_DEFAULT_ADMIN_USERNAME")" \
+    "$(cfg_quote "$SFTPGO_DEFAULT_ADMIN_PASSWORD")" > "$CFG"
+  api GET /token || die "cannot log in to the SFTPGo API: ${API_ERR}"
+  token=$(jq -r '.access_token // empty' "$BODY")
+  [ -n "$token" ] || die "no access token in API reply"
+  printf 'header = "Authorization: Bearer %s"\n' "$token" > "$CFG"
+}
+
+# api METHOD PATH [request-json-file]
+# Body goes to $BODY. Returns 0 on 2xx; else sets API_CODE / API_ERR and returns 1.
+api() {
+  API_CODE=; API_ERR=
+  if [ $# -ge 3 ]; then
+    API_CODE=$(curl -sS -K "$CFG" -X "$1" -H 'Content-Type: application/json' \
+      --data-binary "@$3" -o "$BODY" -w '%{http_code}' "$API$2" 2>"$WORK/err")
+  else
+    API_CODE=$(curl -sS -K "$CFG" -X "$1" -o "$BODY" -w '%{http_code}' "$API$2" 2>"$WORK/err")
+  fi
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    API_CODE=000; API_ERR="$1 $2: $(cat "$WORK/err")"; return 1
+  fi
+  case $API_CODE in
+    2??) return 0 ;;
+  esac
+  API_ERR="$1 $2: HTTP $API_CODE $(jq -r '[.message, .error] | map(select(. != null and . != "")) | join(": ")' "$BODY" 2>/dev/null)"
+  return 1
+}
+
+# exists PATH -> 0 if found, 1 if 404, exits on any other error.
+exists() {
+  api GET "$1" && return 0
+  [ "$API_CODE" = 404 ] && return 1
+  die "$API_ERR"
+}
+
+read_password() { # -> pw, generated
+  generated=; pw=
+  if [ -t 0 ]; then
+    printf 'Password (empty = generate): ' >&2
+    stty -echo 2>/dev/null
+    IFS= read -r pw || pw=
+    stty echo 2>/dev/null; echo >&2
+  else
+    IFS= read -r pw 2>/dev/null || true
+  fi
+  pw=$(printf '%s' "$pw" | tr -d '\r')
+  if [ -z "$pw" ]; then
+    pw=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20)
+    generated=1
+  fi
+  [ ${#pw} -ge 12 ] || die "password must be at least 12 characters (or leave it empty to generate one)"
+  case $pw in
+    '$'*) die "password must not start with '\$' (SFTPGo would take it for a hash)" ;;
+  esac
+}
+
+parse_groups() { # "g1,g2" or "-" -> $grps (space separated)
+  grps=
+  [ "$1" = - ] && return 0
+  [ -n "$1" ] || die "groups: use - for none"
+  old_ifs=$IFS; IFS=,
+  for g in $1; do
+    IFS=$old_ifs
+    valid_name "$g" || die "invalid group name '$g'"
+    case " $grps " in *" $g "*) ;; *) grps="$grps $g" ;; esac
+  done
+  IFS=$old_ifs
+  grps=${grps# }
+}
+
+groups_json() { # $grps -> [{"name":..,"type":2}]  (2 = secondary: adds the folder and its permission only)
+  for g in $grps; do printf '%s\n' "$g"; done | jq -R 'select(length > 0) | {name: ., type: 2}' | jq -s -c .
+}
+
+ensure_group() {
+  g=$1
+  mkdir -p "$GROUPS_DIR/$g" || die "cannot create $GROUPS_DIR/$g"
+  if ! exists "/folders/$g"; then
+    jq -n --arg g "$g" --arg p "$GROUPS_DIR/$g" '{name: $g, mapped_path: $p, description: "group folder"}' > "$REQ"
+    api POST /folders "$REQ" || die "$API_ERR"
+  fi
+  if ! exists "/groups/$g"; then
+    jq -n --arg g "$g" '{
+        name: $g, description: "group folder /\($g)",
+        user_settings: { permissions: { ("/" + $g): ["*"] } },
+        virtual_folders: [ { name: $g, virtual_path: ("/" + $g), quota_size: -1, quota_files: -1 } ]
+      }' > "$REQ"
+    api POST /groups "$REQ" || die "$API_ERR"
+    echo "created group $g" >&2
+  fi
+}
+
+cmd_add() {
+  [ $# -eq 2 ] || usage
+  u=$1; valid_name "$u" || die "invalid user name '$u'"
+  parse_groups "$2"
+  [ ! -e "$HOMES_DIR/$u" ] || die "$HOMES_DIR/$u already exists (left by an earlier user?); move it away first"
+  read_password
+  login
+  ! exists "/users/$u" || die "user $u exists (use passwd / groups)"
+  # Create the user first (SFTPGo may still reject the password), then its groups.
+  PW=$pw jq -n --arg u "$u" --argjson q "$((QUOTA_MB * 1048576))" \
+    '{username: $u, status: 1, password: env.PW, permissions: {"/": ["*"]}, groups: [], quota_size: $q}' > "$REQ"
+  api POST /users "$REQ" || die "$API_ERR"
+  if [ -n "$grps" ]; then
+    DIE_HINT="note: user $u was added WITHOUT groups; retry with: ftp-user groups $u $(echo "$grps" | tr ' ' ',')"
+    [ -z "$generated" ] || DIE_HINT="$DIE_HINT
+generated password: $pw"
+    for g in $grps; do ensure_group "$g"; done
+    api GET "/users/$u" || die "$API_ERR"
+    jq --argjson groups "$(groups_json)" '.groups = $groups' "$BODY" > "$REQ"
+    api PUT "/users/$u" "$REQ" || die "$API_ERR"
+    DIE_HINT=
+  fi
+  echo "added $u groups=$(echo "${grps:--}" | tr ' ' ',')"
+  [ -z "$generated" ] || echo "password: $pw"
+}
+
+cmd_passwd() {
+  [ $# -eq 1 ] || usage
+  u=$1; valid_name "$u" || die "invalid user name '$u'"
+  read_password
+  login
+  api GET "/users/$u" || die "$API_ERR"
+  PW=$pw jq '.password = env.PW' "$BODY" > "$REQ"
+  api PUT "/users/$u?disconnect=1" "$REQ" || die "$API_ERR"
+  echo "password changed for $u (open sessions closed)"
+  [ -z "$generated" ] || echo "password: $pw"
+}
+
+cmd_groups() {
+  [ $# -eq 2 ] || usage
+  u=$1; valid_name "$u" || die "invalid user name '$u'"
+  parse_groups "$2"
+  login
+  api GET "/users/$u" || die "$API_ERR"
+  cp "$BODY" "$WORK/user"
+  for g in $grps; do ensure_group "$g"; done
+  jq --argjson groups "$(groups_json)" '.groups = $groups' "$WORK/user" > "$REQ"
+  api PUT "/users/$u?disconnect=1" "$REQ" || die "$API_ERR"
+  echo "$u groups=$(echo "${grps:--}" | tr ' ' ',')"
+}
+
+cmd_del() {
+  [ $# -eq 1 ] || usage
+  u=$1; valid_name "$u" || die "invalid user name '$u'"
+  login
+  api DELETE "/users/$u" || die "$API_ERR"
+  if [ -e "$HOMES_DIR/$u" ]; then
+    mkdir -p "$DELETED_DIR" || die "user deleted, but cannot create $DELETED_DIR"
+    dest=$DELETED_DIR/$u-$(date -u +%Y%m%dT%H%M%SZ)
+    mv "$HOMES_DIR/$u" "$dest" || die "user deleted, but cannot move home to $dest"
+    echo "deleted $u (home moved to $dest)"
+  else
+    echo "deleted $u"
+  fi
+}
+
+cmd_list() {
+  login
+  off=0
+  : > "$WORK/list"
+  while :; do
+    api GET "/users?limit=500&offset=$off&order=ASC" || die "$API_ERR"
+    n=$(jq 'length' "$BODY") || die "bad API reply"
+    jq -r '.[] | [.username, (if .status == 1 then "enabled" else "disabled" end),
+      ([.groups[]?.name] | if length == 0 then "-" else join(",") end)] | @tsv' "$BODY" >> "$WORK/list"
+    [ "$n" -ge 500 ] || break
+    off=$((off + 500))
+  done
+  awk -F'\t' '{printf "%-24s %-9s %s\n", $1, $2, $3}' "$WORK/list"
+}
+
+cmd_group() {
+  case "${1:-}" in
+    list)
+      [ $# -eq 1 ] || usage
+      login
+      off=0
+      : > "$WORK/list"
+      while :; do
+        api GET "/groups?limit=500&offset=$off&order=ASC" || die "$API_ERR"
+        n=$(jq 'length' "$BODY") || die "bad API reply"
+        jq -r '.[] | [.name, ((.users // []) | if length == 0 then "-" else join(",") end)] | @tsv' \
+          "$BODY" >> "$WORK/list" || die "bad API reply"
+        [ "$n" -ge 500 ] || break
+        off=$((off + 500))
+      done
+      awk -F'\t' '{printf "%-24s %s\n", $1, $2}' "$WORK/list" ;;
+    del)
+      [ $# -eq 2 ] || usage
+      g=$2; valid_name "$g" || die "invalid group name '$g'"
+      login
+      api GET "/groups/$g" || die "$API_ERR"
+      members=$(jq -r '(.users // []) | join(",")' "$BODY") || die "bad API reply"
+      [ -z "$members" ] || die "group $g still has members: $members"
+      api DELETE "/groups/$g" || die "$API_ERR"
+      api DELETE "/folders/$g" || [ "$API_CODE" = 404 ] || die "$API_ERR"
+      # Move the data aside so a future group with the same name starts empty.
+      if [ -e "$GROUPS_DIR/$g" ]; then
+        mkdir -p "$DELETED_DIR" || die "group deleted, but cannot create $DELETED_DIR"
+        dest=$DELETED_DIR/group-$g-$(date -u +%Y%m%dT%H%M%SZ)
+        mv "$GROUPS_DIR/$g" "$dest" || die "group deleted, but cannot move its folder to $dest"
+        echo "deleted group $g (folder moved to $dest)"
+      else
+        echo "deleted group $g"
+      fi ;;
+    *) usage ;;
+  esac
+}
+
+cmd_ban() {
+  case "${1:-}" in
+    list)
+      [ $# -eq 1 ] || usage
+      login
+      api GET /defender/hosts || die "$API_ERR"
+      jq -r '.[] | [.ip, (.score // 0 | tostring), (.ban_time // "-")] | @tsv' "$BODY" \
+        | awk -F'\t' 'BEGIN {printf "%-40s %-6s %s\n", "IP", "SCORE", "BANNED UNTIL"} {printf "%-40s %-6s %s\n", $1, $2, $3}' ;;
+    del)
+      [ $# -eq 2 ] || usage
+      ip=$2
+      case $ip in ''|*[!0-9a-fA-F.:]*) die "invalid IP '$ip'" ;; esac
+      login
+      api GET /defender/hosts || die "$API_ERR"
+      id=$(jq -r --arg ip "$ip" 'map(select(.ip == $ip)) | .[0].id // empty' "$BODY") || die "bad API reply"
+      [ -n "$id" ] || die "$ip is not banned or scored"
+      api DELETE "/defender/hosts/$id" || die "$API_ERR"
+      echo "cleared $ip" ;;
+    *) usage ;;
+  esac
+}
+
+case "$QUOTA_MB" in ''|*[!0-9]*) die "FTP_USER_QUOTA_MB must be a whole number" ;; esac
+[ ${#QUOTA_MB} -le 8 ] || die "FTP_USER_QUOTA_MB too large (max 99999999)"
+
+c=${1:-}; [ $# -gt 0 ] && shift
+case "$c" in
+  add) cmd_add "$@" ;;
+  passwd) cmd_passwd "$@" ;;
+  groups) cmd_groups "$@" ;;
+  del) cmd_del "$@" ;;
+  list) [ $# -eq 0 ] || usage; cmd_list ;;
+  group) cmd_group "$@" ;;
+  ban) cmd_ban "$@" ;;
+  *) usage ;;
+esac

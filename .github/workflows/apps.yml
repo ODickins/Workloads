@@ -1,0 +1,199 @@
+# Builds, tests and publishes the apps under app/ to GHCR. Only apps that changed are built.
+#
+#   pull request          -> lint, test, build changed apps (nothing pushed)
+#   push to main          -> same, then push their images as :main and :sha-<commit>
+#   tag <app>-v<version>  -> release that app: image :<appVersion>, chart <version> to
+#                            oci://ghcr.io/<owner>/<repo>/charts, and a GitHub Release
+#   manual run            -> optionally rebuild every app
+#
+# Release: bump version (and appVersion if the image changed) in app/<app>/chart/Chart.yaml,
+# merge, then: git tag <app>-v<version> && git push origin <app>-v<version>
+name: apps
+
+on:
+  pull_request:
+    paths: ['app/**', '.github/workflows/apps.yml', '.github/scripts/**']
+  push:
+    branches: [main]
+    paths: ['app/**', '.github/workflows/apps.yml', '.github/scripts/**']
+    tags: ['*-v*']            # path filters don't apply to tags
+  workflow_dispatch:
+    inputs:
+      all:
+        description: Build every app, not only changed ones
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apps-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      apps: ${{ steps.detect.outputs.apps }}
+      release: ${{ steps.detect.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          ALL: ${{ inputs.all || false }}
+        run: |
+          $r = ./.github/scripts/Get-ChangedApps.ps1 -Tag $env:TAG -Base $env:BASE -All:($env:ALL -eq 'true')
+          "Apps: $($r.apps -join ', ')  Release: $($r.release)"
+          "### Apps: $(if ($r.apps) { $r.apps -join ', ' } else { 'none changed' })" >> $env:GITHUB_STEP_SUMMARY
+
+  app:
+    needs: detect
+    if: needs.detect.outputs.apps != '[]'
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write         # GitHub Release
+      packages: write         # GHCR
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.detect.outputs.apps) }}
+    env:
+      APP: ${{ matrix.app }}
+      RELEASE: ${{ needs.detect.outputs.release }}
+      PUSH: ${{ github.event_name != 'pull_request' }}
+      PLATFORMS: linux/amd64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0      # release notes use the app's previous tag
+
+      - uses: azure/setup-helm@v4
+
+      - name: Versions
+        id: v
+        shell: pwsh
+        run: |
+          function Get-ChartField($f) {
+            (Select-String -Path "app/$env:APP/chart/Chart.yaml" -Pattern "^${f}:\s*[`"']?([^`"'\s]+)").Matches[0].Groups[1].Value
+          }
+          $registry = "ghcr.io/$($env:GITHUB_REPOSITORY.ToLower())"    # GHCR names are lowercase
+          $image = "$registry/$env:APP"
+          $appVersion = Get-ChartField 'appVersion'
+          $tags = if ($env:RELEASE -eq 'true') { "${image}:$appVersion" }
+                  else { "${image}:main", "${image}:sha-$($env:GITHUB_SHA.Substring(0, 7))" }
+          "registry=$registry"              >> $env:GITHUB_OUTPUT
+          "image=$image"                    >> $env:GITHUB_OUTPUT
+          "chart_version=$(Get-ChartField 'version')" >> $env:GITHUB_OUTPUT
+          "app_version=$appVersion"         >> $env:GITHUB_OUTPUT
+          "tags=$($tags -join ',')"         >> $env:GITHUB_OUTPUT
+
+      - name: Lint chart
+        run: helm lint "app/$APP/chart"
+
+      - name: Test
+        if: hashFiles(format('app/{0}/tests/*.Tests.ps1', matrix.app)) != ''
+        shell: pwsh
+        run: |
+          Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force
+          $c = New-PesterConfiguration
+          $c.Run.Path = "app/$env:APP/tests"
+          $c.Run.Exit = $true
+          $c.Output.Verbosity = 'Detailed'
+          $c.TestResult.Enabled = $true
+          $c.TestResult.OutputFormat = 'JUnitXml'
+          $c.TestResult.OutputPath = "test-results-$env:APP.xml"
+          Invoke-Pester -Configuration $c
+
+      - name: Upload test results
+        if: always() && hashFiles(format('test-results-{0}.xml', matrix.app)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.app }}
+          path: test-results-${{ matrix.app }}.xml
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Released versions are immutable: a chart version is never pushed twice, and an image
+      # tag that already exists (chart-only release) is reused rather than rebuilt.
+      - name: Check release versions
+        id: exists
+        if: env.RELEASE == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $env:GITHUB_TOKEN | helm registry login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+          helm show chart "oci://${{ steps.v.outputs.registry }}/charts/$env:APP" --version "${{ steps.v.outputs.chart_version }}" 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { throw "Chart $env:APP ${{ steps.v.outputs.chart_version }} is already published. Bump the chart version." }
+          docker manifest inspect "${{ steps.v.outputs.image }}:${{ steps.v.outputs.app_version }}" 2>$null | Out-Null
+          $imageExists = $LASTEXITCODE -eq 0
+          if ($imageExists) { "Image ${{ steps.v.outputs.app_version }} exists: reusing it (chart-only release)." }
+          "image=$($imageExists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          $global:LASTEXITCODE = 0
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build${{ github.event_name != 'pull_request' && ' and push' || '' }} image
+        if: steps.exists.outputs.image != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: app/${{ matrix.app }}/image
+          platforms: ${{ env.PLATFORMS }}
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.v.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.v.outputs.app_version }}
+            org.opencontainers.image.title=${{ matrix.app }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+
+      - name: Publish chart
+        if: env.RELEASE == 'true'
+        run: |
+          helm package "app/$APP/chart" -d dist
+          helm push "dist/$APP-${{ steps.v.outputs.chart_version }}.tgz" "oci://${{ steps.v.outputs.registry }}/charts"
+
+      - name: GitHub Release
+        if: env.RELEASE == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $previous = git tag --list "$env:APP-v*" --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
+          $range = if ($previous) { "$previous..$tag" } else { $tag }
+          $changes = git log --format='- %s (%h)' $range -- "app/$env:APP"
+          $notes = @"
+          ## $env:APP ${{ steps.v.outputs.chart_version }}
+
+          | | |
+          |---|---|
+          | Chart | ``oci://${{ steps.v.outputs.registry }}/charts/$env:APP`` version ``${{ steps.v.outputs.chart_version }}`` |
+          | Image | ``${{ steps.v.outputs.image }}:${{ steps.v.outputs.app_version }}`` |
+
+          ``````
+          helm upgrade --install $env:APP oci://${{ steps.v.outputs.registry }}/charts/$env:APP --version ${{ steps.v.outputs.chart_version }} -n $env:APP -f values.yaml
+          ``````
+
+          ### Changes$(if ($previous) { " since $previous" })
+          $($changes -join "`n")
+          "@
+          gh release create $tag "dist/$env:APP-${{ steps.v.outputs.chart_version }}.tgz" `
+            --title "$env:APP ${{ steps.v.outputs.chart_version }}" --notes $notes --verify-tag

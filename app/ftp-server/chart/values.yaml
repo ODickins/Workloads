@@ -1,0 +1,169 @@
+# -- Workload that runs the pod.
+workload:
+  # Deployment | StatefulSet | Singleton
+  kind: Deployment
+  # Empty = default for the kind: apps/v1 (Deployment, StatefulSet), odickins.github.io/v1 (Singleton)
+  apiVersion: ""
+  # Singleton only (https://github.com/ODickins/SingletonOperator)
+  singleton:
+    # {} = operator default. e.g. { enabled: true, timeoutSeconds: 60 }
+    nodeLossRecovery: {}
+  # StatefulSet + Singleton: Retain | Delete claims when the workload is deleted
+  pvcRetentionWhenDeleted: Retain
+
+image:
+  repository: ghcr.io/odickins/workloads/ftp-server
+  # Empty = the chart's appVersion (the image released with this chart).
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# FTP over TLS. The container listens on a high port; the Service exposes `port`.
+ftps:
+  enabled: true
+  port: 990
+  containerPort: 2990
+  # true = implicit TLS (usually 990), false = explicit TLS required (AUTH TLS, usually 21)
+  implicit: true
+
+sftp:
+  enabled: true
+  port: 22
+  containerPort: 2022
+
+# FTP passive data ports. Same number on the Service and the pod (clients are told the port).
+passive:
+  # Address announced to clients for data connections (public/NAT IP). Empty = pod IP.
+  address: ""
+  # Announce a different address to some client networks, e.g. LAN clients that can't hairpin the NAT.
+  # Only meaningful when SFTPGo sees real client IPs (service.preservesClientIP: true).
+  # - networks: [192.168.0.0/16]
+  #   ip: 192.168.1.10
+  ipOverrides: []
+  min: 1024
+  max: 1034
+
+tls:
+  # Existing kubernetes.io/tls Secret (tls.crt, tls.key), e.g. one cert-manager keeps renewed.
+  # Empty = chart creates a self-signed cert.
+  existingSecret: ""
+  # Renewals need no restart: SFTPGo re-checks the mounted certificate about every 8 hours and
+  # reloads it when it changed (cert-manager renews ~30 days before expiry). Restart the pod to
+  # apply a new certificate at once.
+  selfSigned:
+    commonName: ""   # empty = chart fullname
+    altNames: []
+    days: 3650
+
+# SFTPGo admin, used only by `ftp-user` over the in-pod API (127.0.0.1:8080).
+# Loaded from the Secret at every start, so rotating the Secret (then restarting) is safe.
+# With GitOps tools that render without cluster access (Argo CD, helm template), set existingSecret:
+# otherwise every render makes a new password and restarts the pod.
+admin:
+  # Keep this fixed: renaming adds a new admin and leaves the old one in the database.
+  username: admin
+  # Existing Secret with keys "username" and "password".
+  existingSecret: ""
+
+# Brute-force protection: bans client IPs after repeated failed logins.
+# Only safe when SFTPGo sees real client IPs (service.preservesClientIP: true). Behind a load
+# balancer that rewrites the source IP (e.g. k3s ServiceLB/klipper, even with Local), every
+# client shares one IP and one attacker could get everyone banned: turn it off there.
+defender:
+  enabled: true
+  # Score at which an IP is banned; a failed login scores 2.
+  threshold: 15
+  # Minutes the score is kept, and minutes of the first ban (grows 50% each repeat).
+  observationTime: 30
+  banTime: 30
+
+# Per client IP limit on simultaneous connections (0 = none). Same caveat as the defender.
+maxPerHostConnections: 20
+
+# Per client IP rate limit on connections/logins (token bucket).
+rateLimit:
+  enabled: true
+  average: 10    # per second
+  burst: 20
+
+# Minimum password entropy SFTPGo accepts for users (0 = no check). 50 ~ 9 random alphanumerics.
+# ftp-user also requires at least 12 characters.
+passwordMinEntropy: 50
+
+# Default quota for users made with `ftp-user add`, in MiB (0 = none).
+# Uploads into group folders count towards the uploading user's quota.
+userQuotaMB: 0
+
+logLevel: info
+# Extra SFTPGo settings as env vars (SFTPGO_SECTION__KEY). Applied after the chart's.
+extraEnv: []
+
+persistence:
+  enabled: true
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  annotations: {}
+  # SQLite database + SFTP host keys. Separate from data so full user storage can't break the database.
+  state:
+    size: 1Gi
+    # Deployment + Singleton only.
+    existingClaim: ""
+  # User homes and group folders.
+  data:
+    size: 10Gi
+    existingClaim: ""
+
+service:
+  type: LoadBalancer
+  loadBalancerIP: ""
+  # With most cloud/MetalLB load balancers, Local keeps the real client IP (traffic must then
+  # reach the node running the pod). k3s ServiceLB (klipper) rewrites it either way.
+  externalTrafficPolicy: Local
+  # Does SFTPGo see real client IPs with this Service? Set false for k3s ServiceLB (klipper).
+  # Without real IPs, FTP's data-connection check can't tell clients apart (anyone can grab
+  # another client's passive transfer) and per-IP bans/limits hit everyone. Used for warnings.
+  # On k3s, use type NodePort + externalTrafficPolicy Local + nodePortEqualsPort instead.
+  preservesClientIP: true
+  # NodePort/LoadBalancer: use each Service port number as its nodePort too (ports must then
+  # be in the cluster's NodePort range, usually 30000-32767).
+  nodePortEqualsPort: false
+  annotations: {}
+
+# Allow ingress only to the FTPS, SFTP and passive ports; deny all egress.
+networkPolicy:
+  enabled: true
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  privileged: false
+  capabilities:
+    drop: [ALL]
+
+podLabels: {}
+podAnnotations: {}
+terminationGracePeriodSeconds: 30
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

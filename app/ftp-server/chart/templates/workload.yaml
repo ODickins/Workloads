@@ -1,0 +1,70 @@
+{{- $kind := include "ftp-server.kind" . -}}
+{{- $fullname := include "ftp-server.fullname" . -}}
+{{- $claims := include "ftp-server.claims" . | fromYaml -}}
+apiVersion: {{ include "ftp-server.apiVersion" . }}
+kind: {{ $kind }}
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "ftp-server.labels" . | nindent 4 }}
+spec:
+{{- if eq $kind "Deployment" }}
+  replicas: 1
+  # One pod at a time: SQLite + RWO volumes.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ftp-server.selectorLabels" . | nindent 6 }}
+  template:
+    {{- include "ftp-server.podTemplate" . | nindent 4 }}
+{{- else if eq $kind "StatefulSet" }}
+  replicas: 1
+  serviceName: {{ $fullname }}
+  selector:
+    matchLabels:
+      {{- include "ftp-server.selectorLabels" . | nindent 6 }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: {{ .Values.workload.pvcRetentionWhenDeleted }}
+    whenScaled: Retain
+  template:
+    {{- include "ftp-server.podTemplate" . | nindent 4 }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    {{- range $name, $c := $claims }}
+    - metadata:
+        name: {{ $name }}
+        {{- with $.Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        {{- include "ftp-server.pvcSpec" (dict "root" $ "size" $c.size) | nindent 8 }}
+    {{- end }}
+  {{- end }}
+{{- else if eq $kind "Singleton" }}
+  {{- with .Values.workload.singleton.nodeLossRecovery }}
+  nodeLossRecovery:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: {{ .Values.workload.pvcRetentionWhenDeleted }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaims:
+    {{- range $name, $c := $claims }}
+    - metadata:
+        name: {{ $name }}
+        {{- with $.Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      {{- with $c.existingClaim }}
+      claimName: {{ . }}
+      {{- end }}
+      spec:
+        {{- include "ftp-server.pvcSpec" (dict "root" $ "size" $c.size) | nindent 8 }}
+    {{- end }}
+  {{- end }}
+  template:
+    {{- include "ftp-server.podTemplate" . | nindent 4 }}
+{{- end }}

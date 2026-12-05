@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ftp-server.fullname" . }}
+  labels:
+    {{- include "ftp-server.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if and (eq .Values.service.type "LoadBalancer") .Values.service.loadBalancerIP }}
+  loadBalancerIP: {{ .Values.service.loadBalancerIP }}
+  {{- end }}
+  {{- if or (eq .Values.service.type "LoadBalancer") (eq .Values.service.type "NodePort") }}
+  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  {{- end }}
+  selector:
+    {{- include "ftp-server.selectorLabels" . | nindent 4 }}
+  {{- $np := and .Values.service.nodePortEqualsPort (ne .Values.service.type "ClusterIP") }}
+  ports:
+    {{- if .Values.ftps.enabled }}
+    - name: ftps
+      port: {{ .Values.ftps.port }}
+      targetPort: ftps
+      {{- if $np }}
+      nodePort: {{ .Values.ftps.port }}
+      {{- end }}
+      protocol: TCP
+    # Passive ports keep the same number end to end: clients connect to the port SFTPGo announces.
+    {{- range $p := splitList " " (trim (include "ftp-server.passivePorts" .)) }}
+    - name: pasv-{{ $p }}
+      port: {{ $p }}
+      targetPort: {{ $p }}
+      {{- if $np }}
+      nodePort: {{ $p }}
+      {{- end }}
+      protocol: TCP
+    {{- end }}
+    {{- end }}
+    {{- if .Values.sftp.enabled }}
+    - name: sftp
+      port: {{ .Values.sftp.port }}
+      targetPort: sftp
+      {{- if $np }}
+      nodePort: {{ .Values.sftp.port }}
+      {{- end }}
+      protocol: TCP
+    {{- end }}

@@ -1,0 +1,7 @@
+apiVersion: v2
+name: ftp-server
+description: SFTPGo 2.7.6 FTPS/SFTP server, non-root and read-only (CIS aligned), with per-user homes and shared group folders. Runs as a Deployment, StatefulSet or Singleton.
+type: application
+version: 0.1.0
+# Tag of ghcr.io/odickins/workloads/ftp-server this chart deploys by default.
+appVersion: "0.1.0"

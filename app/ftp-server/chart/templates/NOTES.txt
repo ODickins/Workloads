@@ -1,0 +1,33 @@
+ftp-server ({{ .Values.workload.kind }}, {{ include "ftp-server.apiVersion" . }}) deployed as {{ include "ftp-server.fullname" . }}.
+
+  kubectl -n {{ .Release.Namespace }} get svc {{ include "ftp-server.fullname" . }}
+
+Manage users inside the pod ({{ if eq .Values.workload.kind "Singleton" }}pod name: {{ include "ftp-server.fullname" . }}{{ else }}find it with: kubectl -n {{ .Release.Namespace }} get pod -l app.kubernetes.io/instance={{ .Release.Name }}{{ end }}):
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- ftp-user add <user> <group1,group2|->
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- ftp-user passwd <user>
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- ftp-user groups <user> <group1,group2|->
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- ftp-user del <user>
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- ftp-user list
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- ftp-user group list
+Without stdin, add/passwd generate a password and print it once. To set your own,
+pipe it in (never as an argument; at least 12 characters):
+  echo '<long random password>' | kubectl exec -i <pod> -- ftp-user passwd <user>
+{{- if and .Values.ftps.enabled (not .Values.passive.address) }}
+
+WARNING: passive.address is empty. SFTPGo will announce the pod IP for FTP data
+connections, so FTP clients outside the cluster will fail on LIST/RETR/STOR.
+{{- end }}
+{{- if and .Values.ftps.enabled (not .Values.service.preservesClientIP) }}
+
+WARNING: FTPS is on but SFTPGo does not see real client IPs (service.preservesClientIP=false).
+FTP's only protection of passive data connections is "same IP as the control connection",
+so any client can grab another client's file transfer. Use a Service that keeps client IPs
+(k3s: type NodePort, externalTrafficPolicy Local, nodePortEqualsPort) or disable FTPS.
+{{- end }}
+{{- if and (or .Values.defender.enabled (gt (int .Values.maxPerHostConnections) 0)) (or (not .Values.service.preservesClientIP) (ne .Values.service.externalTrafficPolicy "Local")) }}
+
+WARNING: defender and/or maxPerHostConnections are on, but clients may not reach SFTPGo with
+their real IP (externalTrafficPolicy={{ .Values.service.externalTrafficPolicy }}, preservesClientIP={{ .Values.service.preservesClientIP }}).
+All clients then share one IP: one attacker can get everyone banned, and the per-IP limit
+applies to all clients together.
+{{- end }}

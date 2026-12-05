@@ -1,0 +1,35 @@
+#!/bin/sh
+# Starts SFTPGo.
+# - The admin account comes from the environment (a Secret) and is (re)loaded on every start,
+#   so the stored admin password always matches the Secret.
+# TLS certificate renewals (e.g. cert-manager updating the mounted Secret) need nothing here:
+# SFTPGo re-checks the certificate file about every 8 hours and reloads it when it changed.
+#
+# Env: SFTPGO_DEFAULT_ADMIN_USERNAME / SFTPGO_DEFAULT_ADMIN_PASSWORD (required)
+set -eu
+umask 077
+
+: "${SFTPGO_DEFAULT_ADMIN_USERNAME:?SFTPGO_DEFAULT_ADMIN_USERNAME not set}"
+: "${SFTPGO_DEFAULT_ADMIN_PASSWORD:?SFTPGO_DEFAULT_ADMIN_PASSWORD not set}"
+
+log() { printf '{"level":"%s","sender":"ftp-server-start","message":"%s"}\n' "$1" "$2" >&2; }
+
+# SFTPGo stores a password that looks like a hash ($2a$, $argon2id$, ...) as-is: it could never log in.
+case $SFTPGO_DEFAULT_ADMIN_PASSWORD in
+  '$'*) log error "admin password must not start with \$"; exit 1 ;;
+esac
+
+# Files left by an earlier attempt whose load failed (/tmp survives container restarts).
+rm -f /tmp/admin.*
+
+dump=$(mktemp /tmp/admin.XXXXXX)
+jq -n --arg u "$SFTPGO_DEFAULT_ADMIN_USERNAME" \
+  '{admins: [{username: $u, password: env.SFTPGO_DEFAULT_ADMIN_PASSWORD, status: 1, permissions: ["*"]}]}' > "$dump"
+
+# Keep the password out of the server's environment.
+unset SFTPGO_DEFAULT_ADMIN_PASSWORD
+
+# mode 0: add or update. --loaddata-clean deletes the dump once loaded; if the load fails,
+# SFTPGo exits and the rm above removes it on the next start. No background job: SFTPGo as
+# PID 1 would not reap it.
+exec sftpgo serve --loaddata-from "$dump" --loaddata-mode 0 --loaddata-clean "$@"
