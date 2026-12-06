@@ -8,7 +8,8 @@
     - Otherwise: apps with changes between -Base and HEAD. All apps when -All is set, when there
       is no usable base (new branch, force push), or when the workflow itself changed.
 
-    An app is a folder app/<name> with image/Dockerfile and chart/Chart.yaml.
+    An app is a folder app/<name> with chart/Chart.yaml. image/Dockerfile is optional: apps
+    without one are chart-only (they deploy upstream images) and the workflow builds no image.
     Writes `apps` (JSON array), `release`, `tag_app` and `tag_version` to $env:GITHUB_OUTPUT when
     set, and returns the same as an object.
 
@@ -33,7 +34,7 @@ function Get-ChartField([string]$App, [string]$Field) {
 }
 
 $known = @(Get-ChildItem "$repo/app" -Directory |
-    Where-Object { (Test-Path "$($_.FullName)/image/Dockerfile") -and (Test-Path "$($_.FullName)/chart/Chart.yaml") } |
+    Where-Object { Test-Path "$($_.FullName)/chart/Chart.yaml" } |
     ForEach-Object Name | Sort-Object)
 
 $result = [ordered]@{ apps = @(); release = $false; tag_app = ''; tag_version = '' }

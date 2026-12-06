@@ -1,0 +1,72 @@
+{{- $fullname := include "zabbix.fullname" . -}}
+zabbix {{ .Chart.AppVersion }} ({{ .Values.workload.kind }}, {{ include "zabbix.apiVersion" . }}) deployed as {{ $fullname }}, database: {{ .Values.database.mode }}.
+
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+Web frontend: {{ if .Values.ingress.enabled }}{{ ternary "https" "http" (gt (len .Values.ingress.tls) 0) }}://{{ .Values.ingress.host }}{{ else }}http://{{ $fullname }}-web.{{ .Release.Namespace }}.svc:{{ .Values.web.service.port }}{{ end }}
+Agents and proxies (trapper): {{ $fullname }}-server.{{ .Release.Namespace }}.svc:{{ .Values.server.service.port }}
+{{- if .Values.snmptraps.enabled }}
+SNMP traps: {{ $fullname }}-snmptraps.{{ .Release.Namespace }}.svc:{{ .Values.snmptraps.service.port }}/udp
+{{- end }}
+
+The first start creates the database schema (about a minute); the web pod becomes ready after that.
+{{- if .Values.admin.setPassword }}
+
+Sign in as Admin. The default password (zabbix) is replaced on first start with the one in the
+Secret {{ include "zabbix.adminSecret" . }}:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "zabbix.adminSecret" . }} -o jsonpath='{.data.{{ .Values.admin.passwordKey }}}' | base64 -d
+Change it in the UI (User settings > Profile) when you like: the Secret is only used while Admin
+still has the default password.
+{{- else }}
+
+WARNING: admin.setPassword is false. Zabbix's default login Admin / zabbix is active: anyone who
+reaches the frontend can sign in as Super admin. Change the password immediately after install
+(User settings > Profile), or enable admin.setPassword.
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+
+WARNING: networkPolicy.enabled is false. Any pod may reach the server, the frontend{{ if eq .Values.database.mode "bundled" }} and the
+bundled database{{ end }}, and the server may connect anywhere.
+{{- end }}
+{{- if and .Values.ingress.enabled (eq (len .Values.ingress.tls) 0) }}
+
+WARNING: the ingress has no tls entry. Unless your ingress controller adds TLS by default,
+passwords and session cookies travel over plain HTTP.
+{{- end }}
+{{- if and (eq .Values.database.mode "external") (not (has .Values.database.external.tls.sslmode (list "verify-ca" "verify-full"))) }}
+
+NOTE: the external database is used without verified TLS (sslmode {{ default "from the URI, else prefer" .Values.database.external.tls.sslmode }}). If the
+URI doesn't ask for verify-full, set database.external.tls.sslmode=verify-full and caSecret.
+{{- end }}
+{{- if and (eq .Values.database.mode "bundled") (not .Values.database.bundled.persistence.enabled) }}
+
+WARNING: database.bundled.persistence.enabled is false. The database is on an emptyDir: all
+configuration and history is lost when the PostgreSQL pod is deleted or moved.
+{{- end }}
+{{- if ne .Values.server.service.type "ClusterIP" }}
+
+NOTE: the trapper port is exposed through a {{ .Values.server.service.type }} Service. Agents and proxies talk
+to it unencrypted unless you configure PSK or certificates for them (per host / proxy in the UI).
+{{- end }}
+{{- if .Values.snmptraps.enabled }}
+{{- if and (ne .Values.snmptraps.service.type "ClusterIP") (or (not .Values.networkPolicy.enabled) (not .Values.networkPolicy.snmptrapsFrom)) }}
+
+WARNING: SNMP traps are exposed through a {{ .Values.snmptraps.service.type }} Service and accepted from any source
+(set networkPolicy.snmptrapsFrom). Anyone who reaches the port can fill the trap file
+({{ .Values.snmptraps.sizeLimit }}, not rotated): after that, new traps are lost until the server pod restarts.
+{{- else if and .Values.networkPolicy.enabled (not .Values.networkPolicy.snmptrapsFrom) }}
+
+NOTE: SNMP traps are accepted from any source (networkPolicy.snmptrapsFrom is empty).
+{{- end }}
+{{- end }}
+{{- if .Values.server.enableGlobalScripts }}
+
+NOTE: server.enableGlobalScripts is true. Users allowed to run scripts can run commands in the
+server container, whose environment holds the database password.
+{{- end }}
+{{- if and (eq .Values.database.mode "bundled") .Values.database.bundled.persistence.existingClaim }}
+
+NOTE: the database uses the existing claim {{ .Values.database.bundled.persistence.existingClaim }}. If this release changed
+workload.kind, don't roll it back with helm rollback (or --atomic): the rollback would start the
+old database workload next to the new one (see the README, Changing workload.kind).
+{{- end }}

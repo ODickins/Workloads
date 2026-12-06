@@ -1,0 +1,16 @@
+{{- $p := .Values.database.bundled.persistence }}
+{{- if and (eq .Values.database.mode "bundled") (eq (include "zabbix.kind" .) "Deployment") $p.enabled (not $p.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "zabbix.postgresqlName" . }}-data
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "postgresql") | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    {{- with $p.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- include "zabbix.pvcSpec" (dict "p" $p) | nindent 2 }}
+{{- end }}

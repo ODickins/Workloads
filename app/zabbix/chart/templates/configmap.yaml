@@ -1,0 +1,19 @@
+{{- /* Scripts for the init and helper containers (files/). No secrets: those stay in Secrets. */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "zabbix.fullname" . }}-scripts
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "") | nindent 4 }}
+data:
+  zabbix-db.sh: |
+    {{- .Files.Get "files/zabbix-db.sh" | nindent 4 }}
+  admin-password.sh: |
+    {{- .Files.Get "files/admin-password.sh" | nindent 4 }}
+  web-config.sh: |
+    {{- .Files.Get "files/web-config.sh" | nindent 4 }}
+  {{- /* Upgrade hooks shipped with the chart: files/hooks/<name>.sh, run by zabbix-db.sh in name order. */}}
+  {{- range $path, $_ := .Files.Glob "files/hooks/*.sh" }}
+  hook-{{ base $path }}: |
+    {{- $.Files.Get $path | nindent 4 }}
+  {{- end }}

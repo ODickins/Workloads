@@ -1,0 +1,143 @@
+{{- define "zabbix.np.dns" -}}
+# DNS
+- ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+{{- end }}
+{{- define "zabbix.np.database" -}}
+# Database
+{{- if eq .Values.database.mode "bundled" }}
+- to:
+    - podSelector:
+        matchLabels:
+          {{- include "zabbix.selectorLabels" (dict "root" . "component" "postgresql") | nindent 10 }}
+  ports:
+    - port: 5432
+      protocol: TCP
+{{- else }}
+- ports:
+    - port: {{ .Values.networkPolicy.databasePort }}
+      protocol: TCP
+  {{- with .Values.networkPolicy.databaseTo }}
+  to:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+{{- $bundled := eq .Values.database.mode "bundled" }}
+# Server pod: trapper (and SNMP traps) in; database, DNS and the monitored hosts out. The
+# containers in the pod (agent, Java gateway) talk over loopback, which no policy applies to.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "zabbix.fullname" . }}-server
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "server") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "zabbix.selectorLabels" (dict "root" . "component" "server") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - port: 10051
+          protocol: TCP
+      {{- with $np.trapperFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+    # The frontend asks the server for its status, queue and item tests.
+    - ports:
+        - port: 10051
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" $ "component" "web") | nindent 14 }}
+      {{- end }}
+    {{- if .Values.snmptraps.enabled }}
+    - ports:
+        - port: 1162
+          protocol: UDP
+      {{- with $np.snmptrapsFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+  egress:
+    {{- if $np.serverAllowAllEgress }}
+    - {}
+    {{- else }}
+    {{- include "zabbix.np.database" . | nindent 4 }}
+    {{- if $np.allowDNS }}
+    {{- include "zabbix.np.dns" . | nindent 4 }}
+    {{- end }}
+    # Monitored hosts (networkPolicy.serverEgress)
+    {{- with $np.serverEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+---
+# Web pods: HTTP in; database, server and DNS out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "zabbix.fullname" . }}-web
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "web") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "zabbix.selectorLabels" (dict "root" . "component" "web") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - port: 8080
+          protocol: TCP
+      {{- with $np.webFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  egress:
+    {{- include "zabbix.np.database" . | nindent 4 }}
+    # Zabbix server
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" . "component" "server") | nindent 14 }}
+      ports:
+        - port: 10051
+          protocol: TCP
+    {{- if $np.allowDNS }}
+    {{- include "zabbix.np.dns" . | nindent 4 }}
+    {{- end }}
+{{- if $bundled }}
+---
+# Bundled PostgreSQL: only the server and web pods may connect; nothing out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "zabbix.postgresqlName" . }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "postgresql") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "zabbix.selectorLabels" (dict "root" . "component" "postgresql") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - port: 5432
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" . "component" "server") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" . "component" "web") | nindent 14 }}
+{{- end }}
+{{- end }}

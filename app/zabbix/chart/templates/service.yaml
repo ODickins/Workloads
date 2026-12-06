@@ -1,0 +1,136 @@
+{{- $fullname := include "zabbix.fullname" . }}
+{{- $svc := .Values.server.service }}
+{{- $kind := include "zabbix.kind" . }}
+# Server: trapper port for agents (active checks), proxies and zabbix_sender.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-server
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "server") | nindent 4 }}
+  {{- with $svc.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $svc.type }}
+  {{- if and (eq $svc.type "LoadBalancer") $svc.loadBalancerIP }}
+  loadBalancerIP: {{ $svc.loadBalancerIP }}
+  {{- end }}
+  {{- if or (eq $svc.type "LoadBalancer") (eq $svc.type "NodePort") }}
+  externalTrafficPolicy: {{ $svc.externalTrafficPolicy }}
+  {{- end }}
+  selector:
+    {{- include "zabbix.selectorLabels" (dict "root" . "component" "server") | nindent 4 }}
+  ports:
+    - name: trapper
+      port: {{ $svc.port }}
+      targetPort: trapper
+      protocol: TCP
+{{- if .Values.snmptraps.enabled }}
+{{- $t := .Values.snmptraps.service }}
+---
+# SNMP traps, on their own Service so they can be exposed without the trapper port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-snmptraps
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "server") | nindent 4 }}
+  {{- with $t.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $t.type }}
+  {{- if and (eq $t.type "LoadBalancer") $t.loadBalancerIP }}
+  loadBalancerIP: {{ $t.loadBalancerIP }}
+  {{- end }}
+  {{- if or (eq $t.type "LoadBalancer") (eq $t.type "NodePort") }}
+  externalTrafficPolicy: {{ $t.externalTrafficPolicy }}
+  {{- end }}
+  selector:
+    {{- include "zabbix.selectorLabels" (dict "root" . "component" "server") | nindent 4 }}
+  ports:
+    - name: snmptrap
+      port: {{ $t.port }}
+      targetPort: snmptrap
+      protocol: UDP
+{{- end }}
+{{- if eq $kind "StatefulSet" }}
+---
+# Headless Service: the StatefulSet's serviceName (pod DNS identity).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-server-headless
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "server") | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "zabbix.selectorLabels" (dict "root" . "component" "server") | nindent 4 }}
+  ports:
+    - name: trapper
+      port: {{ $svc.port }}
+      targetPort: trapper
+      protocol: TCP
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-web
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "web") | nindent 4 }}
+  {{- with .Values.web.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.web.service.type }}
+  selector:
+    {{- include "zabbix.selectorLabels" (dict "root" . "component" "web") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.web.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- if eq .Values.database.mode "bundled" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "zabbix.postgresqlName" . }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "postgresql") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "zabbix.selectorLabels" (dict "root" . "component" "postgresql") | nindent 4 }}
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: postgresql
+      protocol: TCP
+{{- if eq $kind "StatefulSet" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "zabbix.postgresqlName" . }}-headless
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "postgresql") | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "zabbix.selectorLabels" (dict "root" . "component" "postgresql") | nindent 4 }}
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: postgresql
+      protocol: TCP
+{{- end }}
+{{- end }}

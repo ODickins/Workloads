@@ -3,14 +3,15 @@
 Container images and Helm charts for self-hosted apps, kept together so each app can be built,
 tested and deployed to Kubernetes from one place.
 
-Each app is a Dockerfile that assembles an image from upstream sources, plus a Helm chart that
-deploys it with secure defaults.
+Each app is a Helm chart that deploys it with secure defaults, plus a Dockerfile that assembles
+an image from upstream sources when the upstream images can't be used as they are.
 
 ## Apps
 
 | App | What it is | Chart | Image base |
 |---|---|---|---|
 | [ftp-server](app/ftp-server/README.md) | FTPS + SFTP server with per-user homes and shared group folders, managed with the `ftp-user` command inside the pod | `oci://ghcr.io/odickins/workloads/charts/ftp-server` | [SFTPGo](https://github.com/drakkan/sftpgo) (AGPL-3.0) |
+| [zabbix](app/zabbix/README.md) | Zabbix 8.0 LTS monitoring: server with agent 2, web frontend, optional Java gateway and SNMP traps; CloudNativePG or bundled PostgreSQL | `oci://ghcr.io/odickins/workloads/charts/zabbix` | Upstream [Zabbix](https://www.zabbix.com) images, no own image (AGPL-3.0) |
 
 Charts are published to `oci://ghcr.io/odickins/workloads/charts/<app>` and images to
 `ghcr.io/odickins/workloads/<app>`. An image is tagged with its chart's `appVersion`, so a chart
@@ -21,7 +22,8 @@ version always deploys the image released with it. Each app's README has an inst
 ```
 app/
   <name>/
-    image/    Dockerfile and any scripts baked into the image
+    image/    Dockerfile and any scripts baked into the image (optional: chart-only apps
+              deploy upstream images)
     chart/    Helm chart (values.yaml documents every setting)
     tests/    End-to-end tests (Pester), run against local Docker
 ```
@@ -107,7 +109,8 @@ To release:
    ```
 
 A tag that doesn't match the chart's `version` fails, and a version is never published twice.
-A chart-only release (same `appVersion`) reuses the existing image. Run the workflow manually
+A chart-only release (same `appVersion`) reuses the existing image. Apps without
+`image/Dockerfile` publish only the chart. Run the workflow manually
 with "all" to rebuild every app.
 
 Use released versions in production. `:main` and `:sha-*` images are for trying changes out, and
@@ -118,10 +121,12 @@ about risky settings.
 
 ## Adding an app
 
-1. Create `app/<name>/image/Dockerfile`. Pin the base image by digest and end on a non-root `USER`.
+1. If the upstream image can't run under the rules below as it is, create
+   `app/<name>/image/Dockerfile`. Pin the base image by digest and end on a non-root `USER`.
+   Otherwise reference the upstream images by tag and digest in the chart.
 2. Create `app/<name>/chart`, with the security defaults above and the `workload.kind` choice.
    `app/ftp-server/chart` is a working example.
-3. Add Pester tests in `app/<name>/tests` that run the image with the chart's restrictions.
+3. Add Pester tests in `app/<name>/tests` that run the images with the chart's restrictions.
 4. Add the app to the table above.
 
 ## License

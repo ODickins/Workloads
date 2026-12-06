@@ -1,0 +1,7 @@
+apiVersion: v2
+name: zabbix
+description: Zabbix 8.0 LTS monitoring (server, web frontend, agent 2, optional Java gateway and SNMP traps) from the official Alpine images, non-root and read-only (CIS aligned), with a bundled or external (e.g. CloudNativePG) PostgreSQL. Runs as a Deployment, StatefulSet or Singleton.
+type: application
+version: 0.1.0
+# Zabbix version of the pinned upstream images (values.yaml). This chart builds no image.
+appVersion: "8.0.0"

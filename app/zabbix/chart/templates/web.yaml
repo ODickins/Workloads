@@ -1,0 +1,182 @@
+{{- include "zabbix.validate" . -}}
+{{- $fullname := include "zabbix.fullname" . -}}
+{{- $sc := .Values.securityContext -}}
+# Web frontend (nginx + PHP-FPM). Stateless: sessions live in the database, so it scales out.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-web
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "web") | nindent 4 }}
+spec:
+  replicas: {{ .Values.web.replicas }}
+  selector:
+    matchLabels:
+      {{- include "zabbix.selectorLabels" (dict "root" . "component" "web") | nindent 6 }}
+  template:
+    metadata:
+      {{- include "zabbix.podMetadata" (dict "root" . "component" "web" "defaultContainer" "web") | nindent 6 }}
+    spec:
+      {{- include "zabbix.podCommon" (dict "root" . "securityContext" .Values.podSecurityContext) | nindent 6 }}
+      initContainers:
+        # Checks database access and whether Admin still has the default password.
+        {{- include "zabbix.dbInitContainer" (dict "root" . "migrate" false "adminState" .Values.admin.setPassword) | nindent 8 }}
+        # The entrypoint writes nginx and PHP-FPM settings at start: give it writable copies of
+        # their configuration directories (paths of the pinned image: PHP 8.5).
+        - name: web-config
+          image: {{ include "zabbix.image" (dict "root" . "image" "web") | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with $sc }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command: ["/bin/sh", "/opt/zabbix-chart/web-config.sh"]
+          resources:
+            {{- toYaml .Values.dbInit.resources | nindent 12 }}
+          volumeMounts:
+            - name: etc-nginx
+              mountPath: /work/nginx
+            - name: etc-php
+              mountPath: /work/php
+            - name: etc-zabbix
+              mountPath: /work/zabbix
+            - name: scripts
+              mountPath: /opt/zabbix-chart
+              readOnly: true
+      containers:
+        - name: web
+          image: {{ include "zabbix.image" (dict "root" . "image" "web") | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with $sc }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command: {{ include "zabbix.wrappedCommand" (dict "pre" "") }}
+          env:
+            - name: ZBX_SERVER_HOST
+              value: {{ printf "%s-server" $fullname | quote }}
+            - name: ZBX_SERVER_PORT
+              value: {{ .Values.server.service.port | toString | quote }}
+            - name: ZBX_SERVER_NAME
+              value: {{ .Values.web.serverName | quote }}
+            - name: PHP_TZ
+              value: {{ .Values.web.timezone | quote }}
+            - name: EXPOSE_WEB_SERVER_INFO
+              value: "off"
+            {{- with .Values.web.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          # /ping is answered by PHP-FPM.
+          startupProbe:
+            httpGet:
+              path: /ping
+              port: http
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          {{- with .Values.web.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: zabbix-db
+              mountPath: /run/zabbix-db
+              readOnly: true
+            {{- with (include "zabbix.dbTlsMounts" . | trim) }}{{ . | nindent 12 }}{{ end }}
+            - name: etc-nginx
+              mountPath: /etc/nginx
+            - name: etc-php
+              mountPath: /etc/php85
+            - name: etc-zabbix
+              mountPath: /etc/zabbix
+            - name: tmp-web
+              mountPath: /tmp
+            - name: php-session
+              mountPath: /var/lib/php/session
+            - name: ssl-ca-internal
+              mountPath: /var/lib/zabbix/ssl/ssl_ca_internal
+        {{- if .Values.admin.setPassword }}
+        # Replaces the default Admin password over the API (files/admin-password.sh). Ready only
+        # while Admin doesn't have the default password (read from the database: postgres
+        # image for psql), so the pod gets no traffic before.
+        - name: admin-password
+          image: {{ include "zabbix.image" (dict "root" . "image" "postgresql") | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with $sc }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command: ["/bin/sh", "/opt/zabbix-chart/admin-password.sh"]
+          env:
+            - name: ZBX_ADMIN_PASSWORD_FILE
+              value: /run/secrets/zabbix-admin/password
+          readinessProbe:
+            exec:
+              command: ["test", "-e", "/tmp/done"]
+            periodSeconds: 5
+          {{- with .Values.web.adminPasswordResources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: zabbix-db
+              mountPath: /run/zabbix-db
+              readOnly: true
+            - name: scripts
+              mountPath: /opt/zabbix-chart
+              readOnly: true
+            - name: admin
+              mountPath: /run/secrets/zabbix-admin
+              readOnly: true
+            - name: tmp-admin-password
+              mountPath: /tmp
+            {{- with (include "zabbix.dbTlsMounts" . | trim) }}{{ . | nindent 12 }}{{ end }}
+        {{- end }}
+      volumes:
+        {{- include "zabbix.dbVolumes" (dict "root" . "migrate" false) | nindent 8 }}
+        - name: etc-nginx
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: etc-php
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: etc-zabbix
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp-web
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: php-session
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: ssl-ca-internal
+          emptyDir:
+            sizeLimit: 1Mi
+        {{- if .Values.admin.setPassword }}
+        # In memory: the request with the new password passes through here.
+        - name: tmp-admin-password
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: admin
+          secret:
+            secretName: {{ include "zabbix.adminSecret" . }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.admin.passwordKey }}
+                path: password
+        {{- end }}
