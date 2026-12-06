@@ -1,0 +1,24 @@
+{{- /* Settings for seaweedfs-start (all containers). */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "seaweedfs.fullname" . }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+data:
+  SEAWEEDFS_VOLUME_SIZE_LIMIT_MB: {{ toString .Values.server.volumeSizeLimitMB | quote }}
+  SEAWEEDFS_S3_PORT: {{ toString .Values.s3.containerPort | quote }}
+  SEAWEEDFS_S3_TLS: {{ .Values.tls.s3 | toString | quote }}
+  SEAWEEDFS_S3_DOMAIN_NAME: {{ .Values.s3.domainName | quote }}
+  SEAWEEDFS_S3_EXTERNAL_URL: {{ .Values.s3.externalUrl | quote }}
+  SEAWEEDFS_PRESTOP_SECONDS: {{ toString .Values.s3.preStopSeconds | quote }}
+  SEAWEEDFS_ADMIN_PORT: {{ toString .Values.admin.containerPort | quote }}
+  SEAWEEDFS_ADMIN_TLS: {{ .Values.tls.admin | toString | quote }}
+  SEAWEEDFS_ADMIN_SECRET_DIR: "/run/secrets/admin"
+  SEAWEEDFS_TLS_DIR: "/etc/seaweedfs/tls"
+  # Each new bucket (collection) starts with one volume instead of seven, so a small disk still
+  # has room for many buckets (same as `weed mini`).
+  WEED_MASTER_VOLUME_GROWTH_COPY_1: "1"
+  WEED_MASTER_VOLUME_GROWTH_COPY_2: "1"
+  WEED_MASTER_VOLUME_GROWTH_COPY_3: "1"
+  WEED_MASTER_VOLUME_GROWTH_COPY_OTHER: "1"

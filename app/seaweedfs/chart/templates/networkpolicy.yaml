@@ -1,0 +1,32 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "seaweedfs.fullname" . }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+  # Egress: none. The containers only talk to each other over the pod's loopback (not subject
+  # to NetworkPolicy), telemetry is off, and nothing needs DNS.
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - port: {{ .Values.s3.containerPort }}
+          protocol: TCP
+      {{- with .Values.networkPolicy.s3From }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if .Values.admin.enabled }}
+    - ports:
+        - port: {{ .Values.admin.containerPort }}
+          protocol: TCP
+      {{- with .Values.networkPolicy.adminFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+{{- end }}

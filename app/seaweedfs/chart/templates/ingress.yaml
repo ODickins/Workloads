@@ -1,0 +1,49 @@
+{{- $fullname := include "seaweedfs.fullname" . }}
+{{- range $name := list "s3" "admin" }}
+{{- $ing := index $.Values.ingress $name }}
+{{- if and $ing.enabled (or (eq $name "s3") $.Values.admin.enabled) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullname }}-{{ $name }}
+  labels:
+    {{- include "seaweedfs.labels" $ | nindent 4 }}
+  {{- with $ing.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $ing.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with $ing.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ $ing.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}
+                port:
+                  name: {{ $name }}
+    {{- if and (eq $name "s3") $.Values.s3.domainName }}
+    # Virtual-host style: {bucket}.<domainName>
+    - host: {{ printf "*.%s" $.Values.s3.domainName | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}
+                port:
+                  name: s3
+    {{- end }}
+{{- end }}
+{{- end }}

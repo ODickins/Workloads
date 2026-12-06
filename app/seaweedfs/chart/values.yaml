@@ -1,0 +1,180 @@
+# -- Workload that runs the pod.
+workload:
+  # Deployment | StatefulSet | Singleton
+  kind: Deployment
+  # Empty = default for the kind: apps/v1 (Deployment, StatefulSet), odickins.github.io/v1 (Singleton)
+  apiVersion: ""
+  # Singleton only (https://github.com/ODickins/SingletonOperator)
+  singleton:
+    # {} = operator default. e.g. { enabled: true, timeoutSeconds: 60 }
+    nodeLossRecovery: {}
+  # StatefulSet + Singleton: Retain | Delete claims when the workload is deleted
+  pvcRetentionWhenDeleted: Retain
+
+image:
+  repository: ghcr.io/odickins/workloads/seaweedfs
+  # Empty = the chart's appVersion (the image released with this chart).
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# S3 API. Users, their bucket permissions and buckets are managed with `s3-user` in the pod.
+s3:
+  # Service port. The container listens on containerPort (non-root, so >= 1024).
+  port: 8333
+  containerPort: 8333
+  # Enables virtual-host style requests ({bucket}.<domainName>), e.g. s3.example.com.
+  # Empty = path style only (https://s3.example.com/<bucket>/<key>), which every client supports.
+  domainName: ""
+  # URL clients use, when a proxy in front changes the host or port (e.g. https://s3.example.com).
+  externalUrl: ""
+  # Seconds the S3 API keeps serving after SIGTERM, so load balancers stop sending to it first.
+  preStopSeconds: 5
+  # Extra `weed s3` flags, e.g. ["-concurrentUploadLimitMB=512"].
+  extraArgs: []
+
+# SeaweedFS admin web UI: cluster status, buckets, users and policies, file browser.
+# Behind a login (the account below), except /health and /metrics (Prometheus metrics, which
+# include the SeaweedFS version): limit who reaches the port with networkPolicy.adminFrom.
+admin:
+  enabled: true
+  port: 12535
+  containerPort: 12535
+  # Used only when the chart first creates the Secret: afterwards the stored username and
+  # password are kept. To change them, edit (or delete and re-create) the Secret, then restart.
+  username: admin
+  # Existing Secret with keys "username" and "password" (password at least 16 characters,
+  # printable ASCII only).
+  # With GitOps tools that render without cluster access (Argo CD, helm template), set this:
+  # otherwise every render makes a new password and restarts the pod.
+  # Credentials are read at start: restart the pod after changing this Secret.
+  existingSecret: ""
+  # Extra `weed admin` flags.
+  extraArgs: []
+
+# TLS for the S3 API and/or the admin UI, served by SeaweedFS itself. Not needed when an Ingress
+# (or other proxy) terminates TLS in front: see ingress below.
+tls:
+  s3: false
+  admin: false
+  # Existing kubernetes.io/tls Secret (tls.crt, tls.key), e.g. one cert-manager keeps renewed.
+  # Empty = chart creates a self-signed cert (most S3 clients then need certificate checks off).
+  # With GitOps tools that render without cluster access (Argo CD, helm template), set this:
+  # otherwise every render makes a new certificate.
+  existingSecret: ""
+  # S3 reloads a renewed certificate by itself; the admin UI needs a pod restart.
+  selfSigned:
+    commonName: ""   # empty = chart fullname
+    altNames: []
+    days: 3650
+
+# Server (master + volume + filer). All of it listens on 127.0.0.1 only.
+server:
+  # Volume size limit in MiB (at most 30000). 0 = chosen at first start from the size of the
+  # filesystem behind /data (size / 100, 64-1024 MiB, like `weed mini`) and then kept. Small
+  # volumes leave slots for many buckets: each bucket is a collection with volumes of its own.
+  # With hostPath/local-path provisioners that filesystem is the node's disk: set this to about
+  # the PVC size / 100 there.
+  volumeSizeLimitMB: 0
+  # Extra `weed server` flags.
+  extraArgs: []
+
+# Extra env vars for every container (e.g. WEED_* settings).
+extraEnv: []
+
+persistence:
+  enabled: true
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  annotations: {}
+  # Everything: master state, volumes (object data), filer metadata (LevelDB), admin UI settings.
+  data:
+    size: 20Gi
+    # Deployment + Singleton only.
+    existingClaim: ""
+
+service:
+  # ClusterIP + ingress is the usual setup. LoadBalancer/NodePort expose S3 (and the admin UI if
+  # enabled) directly: turn on tls.s3 / tls.admin then, or credentials go over plain HTTP.
+  type: ClusterIP
+  loadBalancerIP: ""
+  externalTrafficPolicy: Cluster
+  annotations: {}
+
+# Ingress objects. They terminate TLS (e.g. with cert-manager) and forward plain HTTP to the pod,
+# unless tls.s3 / tls.admin is on (then add your controller's "backend is HTTPS" annotation).
+ingress:
+  s3:
+    enabled: false
+    className: ""
+    host: ""            # e.g. s3.example.com
+    annotations: {}     # e.g. nginx.ingress.kubernetes.io/proxy-body-size: "0" for big uploads
+    # e.g. [{ secretName: s3-example-com-tls, hosts: [s3.example.com] }]
+    tls: []
+  admin:
+    enabled: false
+    className: ""
+    host: ""            # e.g. seaweedfs-admin.example.com
+    annotations: {}
+    tls: []
+
+# Allow ingress only to the S3 and admin UI ports; deny all egress. (The S3 gateway's gRPC port,
+# s3.containerPort + 10000, also listens on the pod IP; SeaweedFS only accepts calls to it from
+# inside the pod, and this policy blocks it too.)
+networkPolicy:
+  enabled: true
+  # Who may connect. [] = anyone. The admin UI login has no brute-force protection: limit
+  # adminFrom to the ingress controller (or whoever administers it). e.g.:
+  # - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } }
+  s3From: []
+  adminFrom: []
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  privileged: false
+  capabilities:
+    drop: [ALL]
+
+podLabels: {}
+podAnnotations: {}
+terminationGracePeriodSeconds: 30
+
+resources:
+  server:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  s3:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  admin:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

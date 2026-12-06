@@ -3,3 +3,5 @@ Dockerfile text eol=lf
 *.conf text eol=lf
 app/*/image/ftp-user text eol=lf
 app/*/image/ftp-server-start text eol=lf
+app/*/image/s3-user text eol=lf
+app/*/image/seaweedfs-start text eol=lf

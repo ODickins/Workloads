@@ -1,0 +1,765 @@
+#!/bin/sh
+# Manage SeaweedFS S3 users, their bucket permissions, and buckets, with `weed shell` over the
+# pod's loopback.
+#
+#   s3-user add <user> [<grants>|-]        create a user; prints its access key and secret key
+#   s3-user passwd <user>                  replace the user's keys (old keys and service
+#                                          accounts stop working)
+#   s3-user access <user> <grants>|-       replace all of a user's bucket permissions
+#   s3-user grant <user> <bucket> <perm>   set a user's permission on one bucket
+#   s3-user revoke <user> <bucket>         remove a user's permission on one bucket
+#   s3-user disable <user>                 block a user's keys (enable <user> undoes it)
+#   s3-user del <user>                     delete a user, its service accounts and group
+#                                          memberships (bucket data is kept)
+#   s3-user list                           list users and their permissions
+#   s3-user bucket add <bucket>            create a bucket
+#   s3-user bucket del <bucket> [--force]  delete a bucket; --force deletes its objects too
+#   s3-user bucket list                    list buckets, their size and who can use them
+#
+# grants: <bucket>:<perm>[,<bucket>:<perm>...]
+#   read       list and download
+#   write      upload and delete, but not list or download (a drop box)
+#   readwrite  read + write
+#   admin      readwrite plus the bucket's settings (versioning, lifecycle, tagging, CORS...);
+#              not its policy, ACLs, object lock or quota, and not deleting or re-creating it
+#
+# Secret keys are read from stdin, never from arguments (those end up in audit logs):
+#   echo '<secret>' | kubectl exec -i <pod> -- s3-user passwd <user>
+# Without stdin a random secret key is generated and printed once. On a terminal you are prompted.
+# A secret key is 16-128 characters of A-Z a-z 0-9 + / = . _ -
+#
+# Env: S3_USER_MASTER (default 127.0.0.1:9333), S3_USER_FILER (default 127.0.0.1:8888)
+set -u
+set -f          # no globbing: names come from the command line
+umask 077
+
+MASTER=${S3_USER_MASTER:-127.0.0.1:9333}
+FILER=${S3_USER_FILER:-127.0.0.1:8888}
+BUCKETS_DIR=/buckets
+POLICY_PREFIX=s3-user-
+
+WORK=$(mktemp -d) || { echo "error: cannot create temp dir (is /tmp writable?)" >&2; exit 1; }
+OUT=$WORK/out; ERR=$WORK/err
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'stty echo 2>/dev/null; cleanup; exit 130' INT TERM HUP
+
+DIE_HINT=
+die() { echo "error: $*" >&2; [ -z "$DIE_HINT" ] || echo "$DIE_HINT" >&2; exit 1; }
+usage() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0" >&2; exit 2; }
+
+# One change at a time: permission edits read, modify and write a whole policy.
+lock() {
+  exec 9>/tmp/s3-user.lock || die "cannot open lock file"
+  # busybox flock has no -w; the lock belongs to fd 9, so it outlives the timeout child.
+  timeout 60 flock 9 || die "another s3-user is still running"
+}
+
+# wsh "<weed shell command>": stdout to $OUT. Returns non-zero on failure with WSH_ERR set.
+# The command goes in on stdin, so secret keys never show up in a process list.
+wsh() {
+  # -logtostderr, and TMPDIR for anything logged before flags are read: otherwise calls leave
+  # log files in the small in-memory /tmp. $WORK is removed on exit.
+  printf '%s\n' "$1" | TMPDIR=$WORK timeout "${WSH_TIMEOUT:-60}" weed -logtostderr=true shell -master="$MASTER" -filer="$FILER" >"$OUT" 2>"$ERR"
+  rc=$?
+  WSH_ERR=
+  [ $rc -eq 0 ] && return 0
+  WSH_ERR=$(sed -n 's/^error: //p' "$ERR" | head -n 1)
+  [ -n "$WSH_ERR" ] || WSH_ERR=$(tail -n 3 "$ERR" | tr '\n' ' ')
+  [ $rc -ne 124 ] || WSH_ERR="weed shell timed out (is the server container running?)"
+  [ -n "$WSH_ERR" ] || WSH_ERR="weed shell exit code $rc"
+  return 1
+}
+not_found() { case $WSH_ERR in *NotFound*|*"not found"*) return 0 ;; esac; return 1; }
+
+# User names: lowercase letters, digits, _ and -; starts with a letter or _; at most 32 chars.
+# "anonymous" is reserved: SeaweedFS uses that identity for unsigned requests, so its grants
+# would make buckets public.
+valid_user() {
+  case $1 in
+    anonymous) return 1 ;;
+    ''|*[!a-z0-9_-]*) return 1 ;;
+    [a-z_]*) [ ${#1} -le 32 ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# Bucket names: 3-63 lowercase letters, digits and -; starts and ends with a letter or digit.
+# (No dots: they break HTTPS with virtual-host style addressing.)
+valid_bucket() {
+  case $1 in
+    ''|*[!a-z0-9-]*|-*|*-) return 1 ;;
+  esac
+  [ ${#1} -ge 3 ] && [ ${#1} -le 63 ]
+}
+
+valid_perm() { case $1 in read|write|readwrite|admin) return 0 ;; esac; return 1; }
+
+rand() { tr -dc "$1" < /dev/urandom | head -c "$2"; }
+
+read_secret() { # -> secret, generated
+  generated=; secret=
+  if [ -t 0 ]; then
+    printf 'Secret key (empty = generate): ' >&2
+    stty -echo 2>/dev/null
+    IFS= read -r secret || secret=
+    stty echo 2>/dev/null; echo >&2
+  else
+    IFS= read -r secret 2>/dev/null || true
+  fi
+  secret=$(printf '%s' "$secret" | tr -d '\r')
+  if [ -z "$secret" ]; then
+    secret=$(rand 'A-Za-z0-9' 40)
+    generated=1
+  fi
+  case $secret in *[!A-Za-z0-9+/=._-]*) die "secret key may only contain A-Z a-z 0-9 + / = . _ -" ;; esac
+  [ ${#secret} -ge 16 ] || die "secret key must be at least 16 characters (or leave it empty to generate one)"
+  [ ${#secret} -le 128 ] || die "secret key must be at most 128 characters"
+}
+
+# --- grants ----------------------------------------------------------------------------------
+# A user's permissions live in one IAM policy named s3-user-<user>. Grants are kept as lines
+# "<bucket> <perm>" in a file while they are edited.
+
+# parse_grants "<b:p,...>|-" -> $WORK/grants
+parse_grants() {
+  : > "$WORK/grants"
+  [ "$1" = - ] && return 0
+  [ -n "$1" ] || die "grants: use - for none"
+  old_ifs=$IFS; IFS=,
+  for g in $1; do
+    IFS=$old_ifs
+    b=${g%%:*}; p=${g#*:}
+    [ "$b" != "$g" ] || die "grant '$g' must look like <bucket>:<perm>"
+    valid_bucket "$b" || die "invalid bucket name '$b'"
+    valid_perm "$p" || die "invalid permission '$p' (read, write, readwrite or admin)"
+    set_grant "$b" "$p"
+  done
+  IFS=$old_ifs
+}
+
+set_grant() { # bucket perm (replaces any earlier grant on the bucket)
+  awk -v b="$1" '$1 != b' "$WORK/grants" > "$WORK/grants.new"
+  printf '%s %s\n' "$1" "$2" >> "$WORK/grants.new"
+  mv "$WORK/grants.new" "$WORK/grants"
+}
+
+drop_grant() { # bucket
+  awk -v b="$1" '$1 != b' "$WORK/grants" > "$WORK/grants.new"
+  mv "$WORK/grants.new" "$WORK/grants"
+}
+
+grants_text() { # $WORK/grants -> "b1:read,b2:write" or "-"
+  t=$(sort "$WORK/grants" | awk 'NF == 2 {printf "%s%s:%s", (n++ ? "," : ""), $1, $2}')
+  echo "${t:--}"
+}
+
+# Policy document (stdin: grant lines) -> JSON.
+POLICY_JQ='
+  def arns($b): ["arn:aws:s3:::" + $b, "arn:aws:s3:::" + $b + "/*"];
+  def read:  ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation",
+              "s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTagging",
+              "s3:GetObjectVersionTagging", "s3:GetObjectAttributes", "s3:GetObjectVersionAttributes"];
+  def write: ["s3:GetBucketLocation", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion",
+              "s3:PutObjectTagging", "s3:DeleteObjectTagging", "s3:PutObjectVersionTagging",
+              "s3:DeleteObjectVersionTagging", "s3:AbortMultipartUpload",
+              "s3:ListMultipartUploadParts"];
+  def stmt($sid; $actions; $b): {Sid: $sid, Effect: "Allow", Action: $actions, Resource: arns($b)};
+  [ split("\n")[] | select(length > 0) | split(" ") | {b: .[0], p: .[1]} ] as $g
+  | {Version: "2012-10-17", Statement: [ $g[] |
+      if .p == "read" then stmt("S3UserRead"; read; .b)
+      elif .p == "write" then stmt("S3UserWrite"; write; .b),
+        # s3:PutObject also allows listing uploads in progress in SeaweedFS: a drop box must not.
+        (stmt("S3UserWriteLimits"; ["s3:ListBucketMultipartUploads"]; .b) | .Effect = "Deny")
+      elif .p == "readwrite" then stmt("S3UserRead"; read; .b), stmt("S3UserWrite"; write; .b)
+      else stmt("S3UserAdmin"; ["s3:*"]; .b),
+        # Who may use the bucket, and whether it can be deleted, is decided with s3-user only:
+        # - Create/DeleteBucket: a deleted bucket would leave grants behind.
+        # - bucket policy / ACLs: would grant access (even public) that revoke cannot take away.
+        # - object lock / retention / legal hold: could make data undeletable for years.
+        (stmt("S3UserAdminLimits"; ["s3:CreateBucket", "s3:DeleteBucket",
+            "s3:PutBucketPolicy", "s3:DeleteBucketPolicy", "s3:PutBucketAcl", "s3:PutObjectAcl",
+            "s3:PutObjectVersionAcl", "s3:PutBucketObjectLockConfiguration", "s3:PutObjectRetention",
+            "s3:PutObjectLegalHold", "s3:BypassGovernanceRetention", "s3:PutBucketOwnershipControls",
+            "s3:PutBucketPublicAccessBlock", "s3:DeleteBucketPublicAccessBlock",
+            "s3:PutBucketQuota"]; .b) | .Effect = "Deny")
+      end ]
+      # No upload may carry an ACL: SeaweedFS refuses ACL headers on PutObject, but takes them on
+      # CreateMultipartUpload, where "public-read" would make the object readable by anyone.
+      + (if ($g | length) > 0 then
+          [ ["s3:x-amz-acl", "s3:x-amz-grant-read", "s3:x-amz-grant-write", "s3:x-amz-grant-read-acp",
+             "s3:x-amz-grant-write-acp", "s3:x-amz-grant-full-control"] | to_entries[]
+            | {Sid: "S3UserNoAcl\(.key)", Effect: "Deny",
+               Action: ["s3:PutObject", "s3:CreateMultipartUpload"], Resource: "arn:aws:s3:::*",
+               Condition: {Null: {(.value): "false"}}} ]
+        else [] end) }'
+
+# Policy JSON (stdin) -> grant lines. Only statements this script wrote are read back.
+GRANTS_JQ='
+  [ (.Statement // [])[] | select(.Sid | IN("S3UserRead", "S3UserWrite", "S3UserAdmin"))
+    | .Sid as $s | ([.Resource] | flatten)[]
+    | capture("^arn:aws:s3:::(?<b>[^/*]+)$") | {b, s: $s} ]
+  | group_by(.b)[]
+  | (map(.s)) as $s
+  | "\(.[0].b) \(if ($s | index("S3UserAdmin")) then "admin"
+                 elif ($s | index("S3UserRead")) and ($s | index("S3UserWrite")) then "readwrite"
+                 elif ($s | index("S3UserRead")) then "read" else "write" end)"'
+
+# load_grants <user>: current grants -> $WORK/grants. Only a policy attached to the user counts:
+# one left behind by a user deleted elsewhere (admin UI, weed shell) is ignored.
+load_grants() {
+  : > "$WORK/grants"
+  user_policies "$1"
+  grep -qx "$POLICY_PREFIX$1" "$WORK/policies" || return 0
+  if wsh "s3.policy -get -name $POLICY_PREFIX$1"; then
+    jq -r "$GRANTS_JQ" "$OUT" > "$WORK/grants" || die "cannot read policy $POLICY_PREFIX$1"
+  else
+    not_found || die "$WSH_ERR"
+  fi
+}
+
+# save_grants <user>: write $WORK/grants as the user's policy (deleted when empty).
+save_grants() {
+  u=$1; pol=$POLICY_PREFIX$u
+  user_policies "$u"
+  if [ ! -s "$WORK/grants" ]; then
+    if grep -qx "$pol" "$WORK/policies"; then
+      wsh "s3.policy.detach -user $u -policy $pol" || die "$WSH_ERR"
+    fi
+    wsh "s3.policy -delete -name $pol" || not_found || die "$WSH_ERR"
+    return 0
+  fi
+  jq -R -s "$POLICY_JQ" "$WORK/grants" > "$WORK/policy.json" || die "cannot build policy"
+  wsh "s3.policy -put -name $pol -file $WORK/policy.json" || die "$WSH_ERR"
+  if ! grep -qx "$pol" "$WORK/policies"; then
+    wsh "s3.policy.attach -user $u -policy $pol" || die "$WSH_ERR"
+  fi
+}
+
+# user_policies <user>: attached policy names -> $WORK/policies (dies if the user is missing)
+user_policies() {
+  wsh "s3.user.show -name $1" || { not_found && die "user $1 not found"; die "$WSH_ERR"; }
+  jq -r '(.policies // [])[]' "$OUT" > "$WORK/policies" || die "bad reply from s3.user.show"
+}
+
+user_exists() {
+  wsh "s3.user.show -name $1" && return 0
+  not_found && return 1
+  die "$WSH_ERR"
+}
+
+# bucket_names -> $WORK/buckets (one per line)
+bucket_names() {
+  wsh "s3.bucket.list" || die "$WSH_ERR"
+  awk 'NF {print $1}' "$OUT" > "$WORK/buckets"
+}
+
+# prune_missing: drop grants on buckets that no longer exist (deleted over S3 or in the admin UI).
+prune_missing() {
+  [ -s "$WORK/grants" ] || return 0
+  bucket_names
+  awk 'NR == FNR {ok[$1] = 1; next} ok[$1]' "$WORK/buckets" "$WORK/grants" > "$WORK/grants.new"
+  mv "$WORK/grants.new" "$WORK/grants"
+}
+
+check_buckets_exist() { # every bucket in $WORK/grants must exist
+  [ -s "$WORK/grants" ] || return 0
+  bucket_names
+  while read -r b _; do
+    grep -qx "$b" "$WORK/buckets" || die "bucket $b does not exist (create it with: s3-user bucket add $b)"
+  done < "$WORK/grants"
+}
+
+# all_policies -> $WORK/allpol_raw: lines "<user>\t<bucket>\t<perm>" for every s3-user-* policy,
+#   $WORK/allpol: the same, only for policies attached to their (existing) user,
+#   $WORK/userlist: the s3.user.list reply, $WORK/policylist: the s3.policy -list reply.
+all_policies() {
+  wsh "s3.user.list" || die "$WSH_ERR"
+  cp "$OUT" "$WORK/userlist"
+  jq -r --arg pre "$POLICY_PREFIX" '.[] | .name as $n | select((.policies // []) | index($pre + $n)) | $n' \
+    "$WORK/userlist" > "$WORK/attached" 2>/dev/null || die "bad reply from s3.user.list"
+  wsh "s3.policy -list" || die "$WSH_ERR"
+  cp "$OUT" "$WORK/policylist"
+  : > "$WORK/allpol_raw"
+  name=
+  while IFS= read -r line; do
+    case $line in
+      "Name: $POLICY_PREFIX"*) name=${line#"Name: $POLICY_PREFIX"} ;;
+      "Name: "*) name= ;;
+      "Content: "*)
+        if [ -n "$name" ]; then
+          printf '%s\n' "${line#Content: }" | jq -r "$GRANTS_JQ" 2>/dev/null \
+            | awk -v u="$name" 'NF == 2 {printf "%s\t%s\t%s\n", u, $1, $2}' >> "$WORK/allpol_raw"
+        fi ;;
+    esac
+  done < "$OUT"
+  awk -F'\t' 'NR == FNR {ok[$1] = 1; next} ok[$1]' "$WORK/attached" "$WORK/allpol_raw" > "$WORK/allpol"
+}
+
+# strip_bucket <bucket>: remove the bucket from every s3-user-* policy, attached or left behind.
+# Keeps going on errors; returns 1 and sets STRIP_FAILED to the users it could not update.
+strip_bucket() {
+  STRIP_FAILED=
+  all_policies
+  awk -F'\t' -v b="$1" '$2 == b {print $1}' "$WORK/allpol_raw" | sort -u > "$WORK/holders"
+  while read -r hu; do
+    if grep -qx "$hu" "$WORK/attached"; then
+      ( load_grants "$hu"; drop_grant "$1"; save_grants "$hu" ) || STRIP_FAILED="$STRIP_FAILED $hu"
+    else
+      # Left behind by a user deleted elsewhere: nothing to keep.
+      wsh "s3.policy -delete -name $POLICY_PREFIX$hu" || not_found || STRIP_FAILED="$STRIP_FAILED $hu"
+    fi
+  done < "$WORK/holders"
+  STRIP_FAILED=${STRIP_FAILED# }
+  [ -z "$STRIP_FAILED" ]
+}
+
+# drop_service_accounts <user>: delete the user's service accounts (made in the admin UI or with
+# weed shell). They have keys of their own and act with the user's permissions, and SeaweedFS
+# keeps them when the user is deleted: they would come back with a new user of the same name.
+# Sets SA_REMOVED to the number deleted.
+drop_service_accounts() {
+  SA_REMOVED=0
+  wsh "s3.serviceaccount.list -user $1" || die "$WSH_ERR"
+  awk -v u="$1" 'NR > 1 && $2 == u {print $1}' "$OUT" > "$WORK/sas"
+  while read -r id; do
+    case $id in ''|*[!A-Za-z0-9:._-]*) die "cannot handle service account id '$id'; delete it in the admin UI" ;; esac
+    wsh "s3.serviceaccount.delete -id $id" || not_found || die "cannot delete service account $id: $WSH_ERR"
+    SA_REMOVED=$((SA_REMOVED + 1))
+  done < "$WORK/sas"
+}
+
+# load_memberships -> $WORK/members: lines "<group>\t<user>" for every IAM group (admin UI / weed shell)
+load_memberships() {
+  wsh "s3.group.list" || die "$WSH_ERR"
+  jq -r '.[].name' "$OUT" > "$WORK/groups" 2>/dev/null || die "bad reply from s3.group.list"
+  : > "$WORK/members"
+  while read -r g; do
+    case $g in ''|*[!A-Za-z0-9_.+=,@-]*) die "cannot handle group name '$g'; manage it in the admin UI" ;; esac
+    wsh "s3.group.show -name $g" || die "$WSH_ERR"
+    jq -r --arg g "$g" '(.members // [])[] | "\($g)\t\(.)"' "$OUT" >> "$WORK/members" \
+      || die "bad reply from s3.group.show"
+  done < "$WORK/groups"
+}
+
+# drop_groups <user>: take the user out of every group. Membership (and so group policies)
+# survives deleting a user in SeaweedFS, and would pass to a new user of the same name.
+drop_groups() {
+  load_memberships
+  awk -F'\t' -v u="$1" '$2 == u {print $1}' "$WORK/members" > "$WORK/ugroups"
+  while read -r g; do
+    wsh "s3.group.remove-user -group $g -user $1" || die "cannot remove $1 from group $g: $WSH_ERR"
+  done < "$WORK/ugroups"
+}
+
+# bucket_has_content <bucket>: 0 if the bucket holds any object or unfinished multipart upload.
+# Walks the bucket through the filer's JSON listing (loopback): directories alone don't count,
+# because SeaweedFS keeps empty prefix folders and an empty .uploads after objects are gone.
+# Paths are kept as JSON strings, one per line, so any object name is safe.
+bucket_has_content() {
+  jq -n --arg p "$BUCKETS_DIR/$1" '$p' > "$WORK/dirs"
+  while [ -s "$WORK/dirs" ]; do
+    d=$(head -n 1 "$WORK/dirs"); sed -i 1d "$WORK/dirs"
+    url=$(printf '%s' "$d" | jq -r 'split("/") | map(@uri) | join("/")')
+    last=
+    while :; do
+      code=$(curl -sS -o "$WORK/page" -w '%{http_code}' -H 'Accept: application/json' \
+        "http://$FILER$url/?limit=1000&lastFileName=$(jq -rn --arg l "$last" '$l | @uri')") \
+        || die "cannot list $d from the filer"
+      [ "$code" = 200 ] || die "cannot list $d from the filer (HTTP $code)"
+      # Content: any entry that is not a directory, and any upload folder in .uploads.
+      jq -e --arg up "$BUCKETS_DIR/$1/.uploads" '(.Entries // [])[]
+          | select(((.Mode / 2147483648) | floor) % 2 == 0 or (.FullPath | startswith($up + "/")))' \
+        "$WORK/page" > /dev/null && return 0
+      jq -c '(.Entries // [])[] | .FullPath' "$WORK/page" >> "$WORK/dirs" || die "bad reply from the filer"
+      [ "$(jq -r '.ShouldDisplayLoadMore' "$WORK/page")" = true ] || break
+      last=$(jq -r '.LastFileName' "$WORK/page")
+    done
+  done
+  return 1
+}
+
+# jq: the buckets a target "<bucket>[/<key>]" (wildcards * and ?) can reach, as a bucket name
+# pattern. SeaweedFS lets * and ? match "/" too, so a wildcard before the first "/" may run on
+# into object keys ("*.txt" covers every .txt object in every bucket): from the first wildcard
+# on, any bucket name could match. Errs on the side of covering too much.
+BPAT_JQ='def bpat: ([index("*"), index("?")] | map(select(. != null)) | min) as $w
+  | if $w == null then split("/")[0]
+    elif (.[:$w] | index("/")) then split("/")[0]
+    else .[:$w] + "*" end;'
+
+# load_public -> $WORK/public: lines "<bucket pattern>\t<access>\t<target>" for anonymous
+# (public) access given as legacy actions of the "anonymous" identity, in the admin UI or with
+# weed shell (s3.anonymous.set, s3.configure). The target is what the action names: an action
+# without one ("Read") covers every bucket ("*"); one with a path ("Read:b/docs/*") covers
+# objects in bucket b, so its bucket pattern is the part before the first "/" (see BPAT_JQ).
+load_public() {
+  : > "$WORK/public"
+  wsh "s3.user.show -name anonymous" || { not_found && return 0; die "$WSH_ERR"; }
+  jq -r "$BPAT_JQ"'[(.actions // [])[] | strings | (index(":")) as $i
+      # A wildcard in the action part ("*:x") can match "Read:<any bucket>/...": every bucket.
+      | if $i and (.[:$i] | test("[*?]") | not) then {t: .[$i + 1:], a: .[:$i]}
+        else {t: "*", a: .} end]
+    | group_by(.t)[] | [(.[0].t | bpat), (map(.a) | unique | join(",")), .[0].t] | @tsv' \
+    "$OUT" > "$WORK/public" || die "bad reply from s3.user.show"
+}
+
+# public_for <bucket>: anonymous access (comma separated) that covers the bucket, also through
+# a pattern ("*", "pa*") or a path in it. $2 = "other": leave out access to exactly this bucket
+# name (clear_public removes that one, but not patterns or paths).
+public_for() {
+  pf=
+  while IFS="$(printf '\t')" read -r pat acc tgt; do
+    [ "${2:-}" != other ] || [ "$tgt" != "$1" ] || continue
+    # shellcheck disable=SC2254
+    case $1 in $pat) pf="$pf${pf:+,}$acc" ;; esac
+  done < "$WORK/public"
+  printf '%s' "$pf" | tr ',' '\n' | sort -u | paste -sd, -
+}
+
+# Principals in a policy: every value of Principal (AWS, Service, CanonicalUser... or a plain
+# string), as SeaweedFS reads them. They match as wildcards (* and ?).
+PRINCIPALS_JQ='
+  def stmts: (.Statement // []) | if type == "array" then .[] else . end | objects;
+  def vals: if type == "object" then [.[]] | flatten | .[] elif type == "array" then .[] else . end | strings;
+  # Matches the anonymous principal "*": only * and at most one ?.
+  def everyone: test("^[*?]+$") and ((gsub("[*]"; "") | length) <= 1);
+  [stmts | select(.Effect == "Allow")] as $allow
+  | ([$allow[] | .Principal? // empty | vals]) as $p
+  # An empty Principal ([] or "") compiles to no pattern, which SeaweedFS applies to everyone.
+  | (($p | any(everyone or . == "")) or ($allow | any(has("NotPrincipal")))
+     or ($allow | any(has("Principal") and ([.Principal | vals] | length) == 0))) as $pub
+  # Patterns match the whole principal ARN; policy variables (${aws:username}) match anyone.
+  | [(if $pub then "PUBLIC" else "POLICY" end),
+     ([$p[] | select(everyone | not) | gsub("\\$\\{[^}]*\\}"; "*") | gsub(","; "?")]
+      | unique | join(","))]'
+
+# load_bucket_policies -> $WORK/bpol: lines "<bucket>\t<PUBLIC|POLICY>\t<user pattern,...>" for
+# buckets with a bucket policy (set in the admin UI or over S3 by someone allowed to). PUBLIC: it
+# allows everyone. The patterns are its principals (wildcards kept).
+# Read from the filer's JSON listing.
+load_bucket_policies() {
+  : > "$WORK/bpol"
+  last=
+  while :; do
+    code=$(curl -sS -o "$WORK/page" -w '%{http_code}' -H 'Accept: application/json' \
+      "http://$FILER$BUCKETS_DIR/?limit=1000&lastFileName=$(jq -rn --arg l "$last" '$l | @uri')") \
+      || die "cannot list $BUCKETS_DIR from the filer"
+    [ "$code" = 200 ] || die "cannot list $BUCKETS_DIR from the filer (HTTP $code)"
+    # A policy that can't be read is still shown, as POLICY.
+    jq -r "def principals: $PRINCIPALS_JQ;"' (.Entries // [])[]
+      | select((.Extended // {})["s3-bucket-policy"] != null)
+      | [(.FullPath | split("/") | last)]
+        + ((try (.Extended["s3-bucket-policy"] | @base64d | fromjson | principals)) // ["POLICY", ""])
+      | @tsv' "$WORK/page" >> "$WORK/bpol" || die "bad reply from the filer"
+    [ "$(jq -r '.ShouldDisplayLoadMore' "$WORK/page")" = true ] || break
+    last=$(jq -r '.LastFileName' "$WORK/page")
+  done
+}
+
+# policy_buckets_for <user>: buckets (comma separated) whose bucket policy names the user, also
+# through a wildcard (e.g. user/car* or arn:aws:iam::000000000000:*). SeaweedFS matches the
+# principal against the user's ARN; a plain name is matched too, to be safe.
+policy_buckets_for() {
+  pb=
+  while IFS="$(printf '\t')" read -r b _ pats; do
+    old_ifs=$IFS; IFS=,
+    for pat in $pats; do
+      # Unquoted: a case pattern, so * and ? match like SeaweedFS's principal wildcards.
+      # shellcheck disable=SC2254
+      case "arn:aws:iam::000000000000:user/$1" in $pat) pb="$pb${pb:+,}$b"; break ;; esac
+      # shellcheck disable=SC2254
+      case $1 in $pat) pb="$pb${pb:+,}$b"; break ;; esac
+    done
+    IFS=$old_ifs
+  done < "$WORK/bpol"
+  printf '%s' "$pb"
+}
+
+# load_anon_policies -> $WORK/anonpol: bucket patterns that policies attached to the
+# "anonymous" identity allow (so: public). Needs all_policies first.
+load_anon_policies() {
+  jq -r '.[] | select(.name == "anonymous") | (.policies // [])[]' "$WORK/userlist" > "$WORK/anonnames" 2>/dev/null || :
+  : > "$WORK/anonpol"
+  name=
+  while IFS= read -r line; do
+    case $line in
+      "Name: "*) name=${line#Name: } ;;
+      "Content: "*)
+        if [ -n "$name" ] && grep -qxF "$name" "$WORK/anonnames"; then
+          printf '%s\n' "${line#Content: }" | jq -r "$BPAT_JQ"'(.Statement // []) | if type == "array" then .[] else . end
+              | objects | select(.Effect == "Allow")
+              # An empty Resource ("" or none left) compiles to no pattern: every resource.
+              # Policy variables (${...}) can expand to anything.
+              | ([.Resource // "*"] | flatten | map(strings | select(. != ""))) as $r
+              | if ($r | length) == 0 then "*" else $r[] end
+              | if test("[$][{]") then "*"
+                elif startswith("arn:aws:s3:::") then .[13:] | bpat
+                elif test("[*?]") then "*" else empty end' \
+            >> "$WORK/anonpol" 2>/dev/null || echo '*' >> "$WORK/anonpol"
+        fi ;;
+    esac
+  done < "$WORK/policylist"
+}
+
+# clear_public <bucket>: remove any anonymous access to the bucket.
+clear_public() {
+  wsh "s3.anonymous.set -bucket $1 -access none" || die "cannot clear public access on $1: $WSH_ERR"
+}
+
+print_keys() { # access secret
+  echo "access key: $1"
+  echo "secret key: $2"
+}
+
+# --- commands --------------------------------------------------------------------------------
+
+cmd_add() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  u=$1; valid_user "$u" || die "invalid user name '$u'"
+  parse_grants "${2:--}"
+  read_secret
+  lock
+  ! user_exists "$u" || die "user $u exists (use passwd / access)"
+  check_buckets_exist
+  # A bucket policy naming this user would give the new user access s3-user doesn't manage.
+  load_bucket_policies
+  bp=$(policy_buckets_for "$u")
+  [ -z "$bp" ] || die "the bucket policy of $bp grants access to the name $u: remove it in the admin UI first"
+  drop_service_accounts "$u"     # left behind by an earlier user of this name
+  drop_groups "$u"
+  ak=$(rand 'A-Z0-9' 20)
+  wsh "s3.user.create -name $u -access_key $ak -secret_key $secret" || die "$WSH_ERR"
+  # Always saved, also with no grants: that removes a policy left behind by an earlier user of
+  # this name deleted outside s3-user, which would otherwise come back on the next grant.
+  DIE_HINT="note: user $u was added WITHOUT permissions; retry with: s3-user access $u $(grants_text)
+access key: $ak
+secret key: $secret"
+  save_grants "$u"
+  DIE_HINT=
+  echo "added $u access=$(grants_text)"
+  print_keys "$ak" "$secret"
+}
+
+cmd_passwd() {
+  [ $# -eq 1 ] || usage
+  u=$1; valid_user "$u" || die "invalid user name '$u'"
+  read_secret
+  lock
+  wsh "s3.user.show -name $u" || { not_found && die "user $u not found"; die "$WSH_ERR"; }
+  old=$(jq -r '(.credentials // [])[].access_key' "$OUT" 2>/dev/null) || die "bad reply from s3.user.show"
+  # Every old key must go. Keys made elsewhere may use more characters than ours; anything that
+  # could not be passed safely to weed shell stops the rotation before it starts.
+  for k in $old; do
+    case $k in ''|*[!A-Za-z0-9._~+/=-]*) die "cannot handle access key '$k'; delete it in the admin UI, then retry" ;; esac
+  done
+  ak=$(rand 'A-Z0-9' 20)
+  wsh "s3.accesskey.create -user $u -access_key $ak -secret_key $secret" || die "$WSH_ERR"
+  DIE_HINT="new key added, but not every old credential is removed yet: retry s3-user passwd $u
+access key: $ak
+secret key: $secret"
+  for k in $old; do
+    wsh "s3.accesskey.delete -user $u -access_key $k" || die "old key $k could not be removed: $WSH_ERR"
+  done
+  drop_service_accounts "$u"
+  DIE_HINT=
+  echo "keys replaced for $u"
+  [ "$SA_REMOVED" -eq 0 ] || echo "removed $SA_REMOVED service account(s) of $u"
+  print_keys "$ak" "$secret"
+}
+
+cmd_access() {
+  [ $# -eq 2 ] || usage
+  u=$1; valid_user "$u" || die "invalid user name '$u'"
+  parse_grants "$2"
+  lock
+  user_exists "$u" || die "user $u not found"
+  check_buckets_exist
+  save_grants "$u"
+  echo "$u access=$(grants_text)"
+}
+
+cmd_grant() {
+  [ $# -eq 3 ] || usage
+  u=$1; b=$2; p=$3
+  valid_user "$u" || die "invalid user name '$u'"
+  valid_bucket "$b" || die "invalid bucket name '$b'"
+  valid_perm "$p" || die "invalid permission '$p' (read, write, readwrite or admin)"
+  lock
+  user_exists "$u" || die "user $u not found"
+  bucket_names
+  grep -qx "$b" "$WORK/buckets" || die "bucket $b does not exist (create it with: s3-user bucket add $b)"
+  load_grants "$u"
+  set_grant "$b" "$p"
+  prune_missing
+  save_grants "$u"
+  echo "$u access=$(grants_text)"
+}
+
+cmd_revoke() {
+  [ $# -eq 2 ] || usage
+  u=$1; b=$2
+  valid_user "$u" || die "invalid user name '$u'"
+  valid_bucket "$b" || die "invalid bucket name '$b'"
+  lock
+  user_exists "$u" || die "user $u not found"
+  load_grants "$u"
+  grep -q "^$b " "$WORK/grants" || die "$u has no permission on $b"
+  drop_grant "$b"
+  prune_missing
+  save_grants "$u"
+  echo "$u access=$(grants_text)"
+}
+
+cmd_status() { # enable|disable user
+  [ $# -eq 2 ] || usage
+  u=$2; valid_user "$u" || die "invalid user name '$u'"
+  lock
+  wsh "s3.user.$1 -name $u" || { not_found && die "user $u not found"; die "$WSH_ERR"; }
+  echo "${1}d $u"
+}
+
+cmd_del() {
+  [ $# -eq 1 ] || usage
+  u=$1; valid_user "$u" || die "invalid user name '$u'"
+  lock
+  user_exists "$u" || die "user $u not found"
+  load_bucket_policies
+  bp=$(policy_buckets_for "$u")
+  drop_service_accounts "$u"
+  drop_groups "$u"
+  wsh "s3.user.delete -name $u" || die "$WSH_ERR"
+  wsh "s3.policy -delete -name $POLICY_PREFIX$u" || not_found \
+    || die "user deleted, but its policy $POLICY_PREFIX$u was not: $WSH_ERR"
+  echo "deleted $u"
+  [ -z "$bp" ] || echo "note: the bucket policy of $bp still names $u; remove it in the admin UI"
+}
+
+cmd_list() {
+  [ $# -eq 0 ] || usage
+  all_policies
+  # Policies other than s3-user-<user> (e.g. attached in the admin UI) are counted, not shown.
+  jq -r --arg pre "$POLICY_PREFIX" '.[] | .name as $n | [$n, .status,
+      ((.policies // []) | map(select(. != ($pre + $n))) | length | tostring)] | @tsv' \
+    "$WORK/userlist" > "$WORK/users" 2>/dev/null || die "bad reply from s3.user.list"
+  wsh "s3.serviceaccount.list" || die "$WSH_ERR"
+  awk 'NR > 1 {print $2}' "$OUT" > "$WORK/saparents"
+  load_memberships
+  load_public
+  load_bucket_policies
+  while IFS="$(printf '\t')" read -r u st other; do
+    acc=$(awk -F'\t' -v u="$u" '$1 == u {printf "%s%s:%s", (n++ ? "," : ""), $2, $3}' "$WORK/allpol")
+    if [ "$u" = anonymous ]; then
+      # The identity SeaweedFS uses for unsigned requests: what it may do is public. Left out
+      # only when it has no public access, policies, service accounts or groups.
+      acc=$(awk -F'\t' '{printf "%s%s:PUBLIC(%s)", (n++ ? "," : ""), $3, $2}' "$WORK/public")
+      [ -n "$acc" ] || [ "$other" != 0 ] || grep -qx anonymous "$WORK/saparents" \
+        || awk -F'\t' '$2 == "anonymous" {f = 1} END {exit !f}' "$WORK/members" || continue
+    fi
+    bp=$(policy_buckets_for "$u")
+    other_bp=; [ -z "$bp" ] || other_bp=" (+bucket policy on $bp)"
+    [ "$other" = 0 ] && other= || other=" (+$other other policies)"
+    sas=$(grep -cx "$u" "$WORK/saparents")
+    [ "$sas" = 0 ] || other="$other (+$sas service accounts)"
+    grps=$(awk -F'\t' -v u="$u" '$2 == u {printf "%s%s", (n++ ? "," : ""), $1}' "$WORK/members")
+    [ -z "$grps" ] || other="$other (groups: $grps)"
+    other="$other$other_bp"
+    printf '%-24s %-9s %s%s\n' "$u" "$st" "${acc:--}" "$other"
+  done < "$WORK/users"
+}
+
+cmd_bucket() {
+  case "${1:-}" in
+    add)
+      [ $# -eq 2 ] || usage
+      b=$2; valid_bucket "$b" || die "invalid bucket name '$b' (3-63 of a-z 0-9 -, not starting or ending with -)"
+      lock
+      bucket_names
+      ! grep -qx "$b" "$WORK/buckets" || die "bucket $b already exists"
+      # Public access set in the admin UI for all buckets, a name pattern or a path, or through
+      # policies or groups of the "anonymous" identity, would make the new bucket public at once.
+      load_public
+      pub=$(public_for "$b" other)
+      [ -z "$pub" ] || die "anonymous (public) $pub access set in the admin UI covers a bucket named $b: remove it there first (see s3-user list)"
+      all_policies
+      load_anon_policies
+      while read -r pat; do
+        # shellcheck disable=SC2254
+        case $b in $pat) die "a policy attached to anonymous (public) allows a bucket named $b: remove it in the admin UI first (see s3-user list)" ;; esac
+      done < "$WORK/anonpol"
+      load_memberships
+      ! awk -F'\t' '$2 == "anonymous" {f = 1} END {exit !f}' "$WORK/members" \
+        || die "anonymous (public) is in a group, whose policies could make $b public: remove it from the group in the admin UI first"
+      # A bucket deleted over S3 or in the admin UI leaves its grants behind: clear them, so the
+      # new bucket starts with no access.
+      strip_bucket "$b" || die "cannot clear old permissions on $b for: $STRIP_FAILED"
+      clear_public "$b"
+      wsh "s3.bucket.create -name $b" || die "$WSH_ERR"
+      echo "created bucket $b" ;;
+    del)
+      [ $# -ge 2 ] && [ $# -le 3 ] || usage
+      b=$2; force=${3:-}
+      valid_bucket "$b" || die "invalid bucket name '$b'"
+      [ -z "$force" ] || [ "$force" = --force ] || usage
+      lock
+      bucket_names
+      if ! grep -qx "$b" "$WORK/buckets"; then
+        # Maybe deleted elsewhere, or an earlier bucket del stopped after the delete: clear
+        # what is left on the name.
+        strip_bucket "$b" || die "bucket $b not found; could not clear old permissions on it for: $STRIP_FAILED"
+        clear_public "$b"
+        die "bucket $b not found (cleared any permissions left on that name)"
+      fi
+      if [ -z "$force" ]; then
+        # Best effort: an upload that lands between this check and the delete is deleted too.
+        ! bucket_has_content "$b" || die "bucket $b is not empty (add --force to delete it with all its objects)"
+      fi
+      # Deleting a big bucket takes a while.
+      WSH_TIMEOUT=3600
+      wsh "s3.bucket.delete -name $b" || die "$WSH_ERR (running bucket del again is safe)"
+      WSH_TIMEOUT=
+      # Then remove it from every user's permissions, so a new bucket with the same name does
+      # not inherit them (bucket add clears them again, in case this step fails).
+      strip_bucket "$b" || die "deleted bucket $b, but could not remove it from the permissions of: $STRIP_FAILED (run: s3-user revoke <user> $b)"
+      clear_public "$b"
+      echo "deleted bucket $b" ;;
+    list)
+      [ $# -eq 1 ] || usage
+      all_policies
+      load_public
+      load_bucket_policies
+      load_anon_policies
+      wsh "s3.bucket.list" || die "$WSH_ERR"
+      printf '%-32s %-14s %s\n' BUCKET SIZE ACCESS
+      awk 'NF {print $1, $2}' "$OUT" | while read -r b size; do
+        acc=$(awk -F'\t' -v b="$b" '$2 == b {printf "%s%s:%s", (n++ ? "," : ""), $1, $3}' "$WORK/allpol")
+        pub=$(public_for "$b")
+        [ -z "$pub" ] || acc="PUBLIC($pub)${acc:+,$acc}"
+        bp=$(awk -F'\t' -v b="$b" '$1 == b {print $2 == "PUBLIC" ? "PUBLIC(policy)" : "POLICY"}' "$WORK/bpol")
+        [ -z "$bp" ] || acc="$bp${acc:+,$acc}"
+        while read -r pat; do
+          # shellcheck disable=SC2254
+          case $b in $pat) acc="PUBLIC(anonymous policy)${acc:+,$acc}"; break ;; esac
+        done < "$WORK/anonpol"
+        printf '%-32s %-14s %s\n' "$b" "${size#size:}" "${acc:--}"
+      done
+      load_memberships
+      grps=$(awk -F'\t' '$2 == "anonymous" {printf "%s%s", (n++ ? "," : ""), $1}' "$WORK/members")
+      [ -z "$grps" ] || echo "note: anonymous (unsigned requests) is in group(s) $grps: whatever they allow is public" ;;
+    *) usage ;;
+  esac
+}
+
+c=${1:-}; [ $# -gt 0 ] && shift
+case "$c" in
+  add) cmd_add "$@" ;;
+  passwd) cmd_passwd "$@" ;;
+  access) cmd_access "$@" ;;
+  grant) cmd_grant "$@" ;;
+  revoke) cmd_revoke "$@" ;;
+  enable|disable) cmd_status "$c" "$@" ;;
+  del) cmd_del "$@" ;;
+  list) cmd_list "$@" ;;
+  bucket) cmd_bucket "$@" ;;
+  *) usage ;;
+esac

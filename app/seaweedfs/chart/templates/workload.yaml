@@ -1,0 +1,70 @@
+{{- $kind := include "seaweedfs.kind" . -}}
+{{- $fullname := include "seaweedfs.fullname" . -}}
+{{- $claims := include "seaweedfs.claims" . | fromYaml -}}
+apiVersion: {{ include "seaweedfs.apiVersion" . }}
+kind: {{ $kind }}
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+spec:
+{{- if eq $kind "Deployment" }}
+  replicas: 1
+  # One pod at a time: single master, LevelDB filer store and an RWO volume.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+  template:
+    {{- include "seaweedfs.podTemplate" . | nindent 4 }}
+{{- else if eq $kind "StatefulSet" }}
+  replicas: 1
+  serviceName: {{ $fullname }}
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: {{ .Values.workload.pvcRetentionWhenDeleted }}
+    whenScaled: Retain
+  template:
+    {{- include "seaweedfs.podTemplate" . | nindent 4 }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    {{- range $name, $c := $claims }}
+    - metadata:
+        name: {{ $name }}
+        {{- with $.Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        {{- include "seaweedfs.pvcSpec" (dict "root" $ "size" $c.size) | nindent 8 }}
+    {{- end }}
+  {{- end }}
+{{- else if eq $kind "Singleton" }}
+  {{- with .Values.workload.singleton.nodeLossRecovery }}
+  nodeLossRecovery:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: {{ .Values.workload.pvcRetentionWhenDeleted }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaims:
+    {{- range $name, $c := $claims }}
+    - metadata:
+        name: {{ $name }}
+        {{- with $.Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      {{- with $c.existingClaim }}
+      claimName: {{ . }}
+      {{- end }}
+      spec:
+        {{- include "seaweedfs.pvcSpec" (dict "root" $ "size" $c.size) | nindent 8 }}
+    {{- end }}
+  {{- end }}
+  template:
+    {{- include "seaweedfs.podTemplate" . | nindent 4 }}
+{{- end }}
