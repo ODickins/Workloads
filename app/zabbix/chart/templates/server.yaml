@@ -1,0 +1,252 @@
+{{- include "zabbix.validate" . -}}
+{{- $fullname := include "zabbix.fullname" . -}}
+{{- $sc := .Values.securityContext -}}
+{{- define "zabbix.serverPod" -}}
+{{- $sc := .Values.securityContext -}}
+{{- $podSc := deepCopy .Values.podSecurityContext -}}
+{{- if .Values.server.icmpPing }}
+{{- $_ := set $podSc "sysctls" (append (default (list) $podSc.sysctls) (dict "name" "net.ipv4.ping_group_range" "value" "0 2147483647")) }}
+{{- end }}
+metadata:
+  {{- include "zabbix.podMetadata" (dict "root" . "component" "server" "defaultContainer" "server") | nindent 2 }}
+spec:
+  {{- include "zabbix.podCommon" (dict "root" . "securityContext" $podSc) | nindent 2 }}
+  initContainers:
+    # Checks database access, then runs upgrade hooks (files/zabbix-db.sh).
+    {{- include "zabbix.dbInitContainer" (dict "root" . "migrate" true "adminState" false) | nindent 4 }}
+    {{- if .Values.agent.enabled }}
+    # The agent's entrypoint writes its plugin configuration into /etc/zabbix: give it a copy.
+    - name: agent-config
+      image: {{ include "zabbix.image" (dict "root" . "image" "agent") | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- with $sc }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      command: ["/bin/sh", "-c", "cp -R /etc/zabbix/. /work/etc-zabbix/"]
+      resources:
+        {{- toYaml .Values.dbInit.resources | nindent 8 }}
+      volumeMounts:
+        - name: agent-etc
+          mountPath: /work/etc-zabbix
+    {{- end }}
+  containers:
+    - name: server
+      image: {{ include "zabbix.image" (dict "root" . "image" "server") | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- with $sc }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- $pre := "" }}
+      {{- if .Values.server.icmpPing }}
+      {{- /* fping without its file capabilities: works with ping_group_range (ICMP datagram sockets). */}}
+      {{- $pre = "cp /usr/sbin/fping /opt/zabbix-fping/fping; " }}
+      {{- end }}
+      command: {{ include "zabbix.wrappedCommand" (dict "pre" $pre) }}
+      args: ["/usr/sbin/zabbix_server", "--foreground", "-c", "/etc/zabbix/zabbix_server.conf"]
+      env:
+        {{- if .Values.server.icmpPing }}
+        - name: ZBX_FPINGLOCATION
+          value: /opt/zabbix-fping/fping
+        {{- end }}
+        {{- if .Values.javaGateway.enabled }}
+        - name: ZBX_JAVAGATEWAY_ENABLE
+          value: "true"
+        - name: ZBX_JAVAGATEWAY
+          value: 127.0.0.1
+        - name: ZBX_JAVAGATEWAYPORT
+          value: "10052"
+        - name: ZBX_STARTJAVAPOLLERS
+          value: {{ .Values.javaGateway.pollers | toString | quote }}
+        {{- end }}
+        {{- if .Values.snmptraps.enabled }}
+        - name: ZBX_ENABLE_SNMP_TRAPS
+          value: "true"
+        - name: ZBX_STARTSNMPTRAPPER
+          value: "1"
+        {{- end }}
+        - name: ZBX_ENABLEGLOBALSCRIPTS
+          value: {{ ternary "1" "0" .Values.server.enableGlobalScripts | quote }}
+        {{- with .Values.server.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - name: trapper
+          containerPort: 10051
+          protocol: TCP
+      # The first start creates the schema in an empty database (a minute or so), and a new
+      # Zabbix version upgrades it: give the server time before probes count.
+      startupProbe:
+        tcpSocket:
+          port: trapper
+        periodSeconds: 5
+        failureThreshold: 360
+      readinessProbe:
+        tcpSocket:
+          port: trapper
+        periodSeconds: 10
+      livenessProbe:
+        tcpSocket:
+          port: trapper
+        periodSeconds: 20
+        failureThreshold: 6
+      {{- with .Values.server.resources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumeMounts:
+        - name: zabbix-db
+          mountPath: /run/zabbix-db
+          readOnly: true
+        {{- with (include "zabbix.dbTlsMounts" . | trim) }}{{ . | nindent 8 }}{{ end }}
+        - name: tmp-server
+          mountPath: /tmp
+        # The entrypoint runs `openssl rehash` here.
+        - name: ssl-ca-internal
+          mountPath: /var/lib/zabbix/ssl/ssl_ca_internal
+        {{- if .Values.server.icmpPing }}
+        - name: fping
+          mountPath: /opt/zabbix-fping
+        {{- end }}
+        {{- if .Values.snmptraps.enabled }}
+        - name: snmptraps
+          mountPath: /var/lib/zabbix/snmptraps
+          readOnly: true
+        {{- end }}
+    {{- if .Values.agent.enabled }}
+    # Monitors the server itself: the default "Zabbix server" host polls 127.0.0.1:10050.
+    - name: agent
+      image: {{ include "zabbix.image" (dict "root" . "image" "agent") | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- with $sc }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      env:
+        - name: ZBX_HOSTNAME
+          value: {{ .Values.agent.hostname | quote }}
+        - name: ZBX_SERVER_HOST
+          value: 127.0.0.1
+        - name: ZBX_LISTENIP
+          value: 127.0.0.1
+        {{- with .Values.agent.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      livenessProbe:
+        exec:
+          command: ["zabbix_get", "-s", "127.0.0.1", "-k", "agent.ping"]
+        initialDelaySeconds: 10
+        periodSeconds: 30
+        failureThreshold: 3
+      {{- with .Values.agent.resources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumeMounts:
+        - name: agent-etc
+          mountPath: /etc/zabbix
+        - name: tmp-agent
+          mountPath: /tmp
+    {{- end }}
+    {{- if .Values.javaGateway.enabled }}
+    # JMX monitoring. Accepts connections from the pod's loopback only.
+    - name: java-gateway
+      image: {{ include "zabbix.image" (dict "root" . "image" "javaGateway") | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- with $sc }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      env:
+        - name: ZBX_LISTEN_IP
+          value: 127.0.0.1
+        - name: ZBX_START_POLLERS
+          value: {{ .Values.javaGateway.pollers | toString | quote }}
+        {{- with .Values.javaGateway.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      livenessProbe:
+        exec:
+          command: ["nc", "-z", "127.0.0.1", "10052"]
+        initialDelaySeconds: 20
+        periodSeconds: 30
+        failureThreshold: 3
+      {{- with .Values.javaGateway.resources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumeMounts:
+        - name: tmp-java-gateway
+          mountPath: /tmp
+    {{- end }}
+    {{- if .Values.snmptraps.enabled }}
+    # snmptrapd: writes received traps to the file the server's SNMP trapper reads.
+    - name: snmptraps
+      image: {{ include "zabbix.image" (dict "root" . "image" "snmptraps") | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- with $sc }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.snmptraps.extraEnv }}
+      env:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        - name: snmptrap
+          containerPort: 1162
+          protocol: UDP
+      livenessProbe:
+        exec:
+          command: ["pgrep", "snmptrapd"]
+        periodSeconds: 30
+      {{- with .Values.snmptraps.resources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumeMounts:
+        - name: snmptraps
+          mountPath: /var/lib/zabbix/snmptraps
+        - name: snmptrapd-config
+          mountPath: /var/lib/zabbix/snmptrapd_config
+        - name: tmp-snmptraps
+          mountPath: /tmp
+    {{- end }}
+  volumes:
+    {{- include "zabbix.dbVolumes" (dict "root" . "migrate" true) | nindent 4 }}
+    {{- $tmp := list "server" }}
+    {{- if .Values.agent.enabled }}{{ $tmp = append $tmp "agent" }}{{ end }}
+    {{- if .Values.javaGateway.enabled }}{{ $tmp = append $tmp "java-gateway" }}{{ end }}
+    {{- if .Values.snmptraps.enabled }}{{ $tmp = append $tmp "snmptraps" }}{{ end }}
+    {{- range $c := $tmp }}
+    - name: tmp-{{ $c }}
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Mi
+    {{- end }}
+    - name: ssl-ca-internal
+      emptyDir:
+        sizeLimit: 1Mi
+    {{- if .Values.server.icmpPing }}
+    - name: fping
+      emptyDir:
+        sizeLimit: 1Mi
+    {{- end }}
+    {{- if .Values.agent.enabled }}
+    - name: agent-etc
+      emptyDir:
+        sizeLimit: 16Mi
+    {{- end }}
+    {{- if .Values.snmptraps.enabled }}
+    # tmpfs: when full, writes fail (new traps are lost) instead of the pod being evicted.
+    - name: snmptraps
+      emptyDir:
+        medium: Memory
+        sizeLimit: {{ .Values.snmptraps.sizeLimit }}
+    - name: snmptrapd-config
+      emptyDir:
+        sizeLimit: 1Mi
+    {{- end }}
+{{- end }}
+{{- include "zabbix.workload" (dict "root" . "name" (printf "%s-server" $fullname) "component" "server" "why" "only one Zabbix server may run against the database (no HA mode)." "template" (include "zabbix.serverPod" .) "claims" dict) }}

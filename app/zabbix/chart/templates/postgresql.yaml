@@ -1,0 +1,225 @@
+{{- define "zabbix.postgresqlStart" -}}
+umask 077
+log() { echo "postgres-start: $*" >&2; }
+trap 'exit 143' TERM INT
+# Readiness needs the role sync of this start (files/postgresql-role.sh writes the marker).
+rm -f /var/run/postgresql/zabbix-role-ready
+# One PostgreSQL per volume: an exclusive lock on the volume (outside PGDATA), held by this
+# shell and the server for their lifetime and released by the kernel when they end. Protects
+# against a second pod on the same node using the same claim (e.g. a helm rollback across a
+# workload.kind change); postmaster.pid alone doesn't, across PID namespaces.
+exec 9>>/var/lib/postgresql/.zabbix-postgres.lock
+n=0
+until flock -n 9; do
+    [ $((n % 30)) -ne 0 ] || log "another PostgreSQL holds this volume (/var/lib/postgresql/.zabbix-postgres.lock): waiting"
+    n=$((n + 1)); sleep 1
+done
+# PGDATA must be a directory strictly below the volume (it may be emptied below).
+pgdata_bad() { log "ERROR: PGDATA ($PGDATA) must be a directory below /var/lib/postgresql (no '.', '..', '//' or trailing '/'): refusing to start"; exit 1; }
+case $PGDATA in
+    */ | *//* | */./* | */../* | */. | */..) pgdata_bad ;;
+    /var/lib/postgresql/?*) ;;
+    *) pgdata_bad ;;
+esac
+if [ -e "$PGDATA" ]; then
+    case $(readlink -f "$PGDATA") in /var/lib/postgresql/?*) ;; *) pgdata_bad ;; esac
+fi
+# First start: .zabbix-initdb-started is written before initdb and then holds the new
+# cluster's system identifier (written as soon as initdb has made global/pg_control, and again
+# by files/postgresql-role.sh); .zabbix-initdb-complete is written by that script once the
+# role and database exist. Both are outside PGDATA. Only the lock holder gets here, and nothing
+# is touched once the complete marker exists.
+started=/var/lib/postgresql/.zabbix-initdb-started complete=/var/lib/postgresql/.zabbix-initdb-complete
+sysid() { pg_controldata "$PGDATA" 2>/dev/null | sed -n 's/^Database system identifier: *//p'; }
+# Did our interrupted first start make the cluster in PGDATA? Yes if its system identifier is
+# the one in the marker. With an empty marker (killed between initdb making pg_control and the
+# identifier being recorded), yes if the cluster was made within 5 minutes after the marker was
+# written: the identifier's upper 32 bits are initdb's time in seconds.
+ours() {
+    id=$(sysid) mark=$(cat "$started")
+    case $id in ''|*[!0-9]*) return 1 ;; esac
+    if [ -n "$mark" ]; then [ "$id" = "$mark" ]; return; fi
+    made=$((id >> 32)) at=$(stat -c %Y "$started") || return 1
+    [ "$made" -ge $((at - 2)) ] && [ "$made" -le $((at + 300)) ]
+}
+if [ ! -e "$complete" ]; then
+    if [ -e "$started" ]; then
+        if [ ! -e "$PGDATA/global/pg_control" ]; then
+            # initdb itself was interrupted: no cluster, so no data.
+            log "the first start was interrupted during initdb: emptying $PGDATA (it holds no data yet) and initialising again"
+            [ ! -d "$PGDATA" ] || find "$PGDATA" -mindepth 1 -delete || exit 1
+        elif ours; then
+            # The cluster our own interrupted first start made.
+            log "the first start was interrupted before the database was complete (cluster $(sysid)): emptying $PGDATA (it holds no data yet) and initialising again"
+            find "$PGDATA" -mindepth 1 -delete || exit 1
+        else
+            log "ERROR: $started is left from an interrupted first start, but $PGDATA holds a database cluster that start didn't make (system identifier $(sysid), marker: '$(cat "$started")'). Nothing is removed. To use this cluster, delete $started; to initialise a new database instead, empty $PGDATA."
+            exit 1
+        fi
+    elif [ -d "$PGDATA" ] && [ -n "$(ls -A "$PGDATA")" ]; then
+        if [ -s "$PGDATA/PG_VERSION" ] && [ -s "$PGDATA/global/pg_control" ] && [ "$(ls "$PGDATA/base" 2>/dev/null | wc -l)" -ge 3 ]; then
+            # Data from before these markers (an older chart version, a restore, an existing claim).
+            log "using the existing database cluster in $PGDATA"
+            : > "$complete" || exit 1
+        else
+            log "ERROR: $PGDATA is not empty but holds no complete database cluster (no global/pg_control, or fewer than 3 databases in base/), and this chart didn't create it. It isn't removed automatically: check what it is, then empty the directory (or use an empty claim) to initialise a new database, or restore the data."
+            exit 1
+        fi
+    fi
+fi
+fresh=
+if [ ! -e "$complete" ]; then
+    : > "$started" || exit 1
+    fresh=1
+fi
+head -c 32 /dev/urandom | base64 > /tmp/superuser-password
+export POSTGRES_PASSWORD_FILE=/tmp/superuser-password
+docker-entrypoint.sh "$@" & pg=$!
+if [ -n "$fresh" ]; then
+    # Record the new cluster's identity in the started marker as soon as initdb has made it.
+    (
+        while kill -0 "$pg" 2>/dev/null && [ ! -e "$complete" ]; do
+            if [ -e "$PGDATA/global/pg_control" ]; then
+                id=$(sysid)
+                if [ -n "$id" ]; then printf '%s\n' "$id" > "$started.tmp" && mv -f "$started.tmp" "$started"; break; fi
+            fi
+            sleep 0.02
+        done
+    ) &
+fi
+# Stop: fast shutdown (SIGINT, the image's STOPSIGNAL), whichever signal the pod gets, repeated
+# until the server ends (during the first start's initdb the entrypoint ignores SIGINT; it takes
+# effect once the server runs).
+stop() { [ -n "${killer:-}" ] || { ( while kill -INT "$pg" 2>/dev/null; do sleep 1; done ) & killer=$!; }; }
+trap stop TERM INT
+/docker-entrypoint-initdb.d/10-zabbix.sh --wait &
+while :; do
+    wait "$pg"; rc=$?
+    kill -0 "$pg" 2>/dev/null || break
+done
+exit $rc
+{{- end }}
+
+{{- define "zabbix.postgresqlPod" -}}
+{{- $b := .Values.database.bundled -}}
+{{- $kind := include "zabbix.kind" . -}}
+metadata:
+  {{- /* No scripts checksum: the database pod doesn't use the scripts ConfigMap. */}}
+  {{- include "zabbix.podMetadata" (dict "root" . "component" "postgresql" "noScriptsChecksum" true) | nindent 2 }}
+spec:
+  {{- include "zabbix.podCommon" (dict "root" . "securityContext" .Values.postgresqlPodSecurityContext) | nindent 2 }}
+  containers:
+    - name: postgresql
+      image: {{ include "zabbix.image" (dict "root" . "image" "postgresql") | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- with .Values.securityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # The bootstrap superuser gets a random password that nobody keeps (used only by initdb).
+      # Zabbix uses its own role (files/postgresql-role.sh): created at the first start, and its
+      # password set from the Secret again at every start, in the background. The shell stays
+      # PID 1 so that script isn't a child of the postmaster, and passes stop signals on.
+      command: {{ list "/bin/sh" "-c" (include "zabbix.postgresqlStart" .) "postgres-start" | toJson }}
+      args: {{ toJson (concat (list "postgres") ($b.args | default list)) }}
+      env:
+        - name: POSTGRES_USER
+          value: postgres
+        # Role and database the initdb script creates for Zabbix (password from the Secret).
+        - name: ZBX_DB_USER
+          value: {{ $b.username | quote }}
+        - name: ZBX_DB_NAME
+          value: {{ $b.database | quote }}
+        {{- with $b.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - name: postgresql
+          containerPort: 5432
+          protocol: TCP
+      startupProbe:
+        exec:
+          command: ["pg_isready", "-h", "127.0.0.1", "-U", {{ $b.username | quote }}, "-d", {{ $b.database | quote }}]
+        periodSeconds: 2
+        failureThreshold: 300
+      readinessProbe:
+        exec:
+          # Accepting connections, and the Zabbix role's password set from the Secret for this start.
+          command: ["/bin/sh", "-c", {{ printf "pg_isready -q -h 127.0.0.1 -U %s -d %s && test -e /var/run/postgresql/zabbix-role-ready" ($b.username | squote) ($b.database | squote) | quote }}]
+        periodSeconds: 10
+      livenessProbe:
+        exec:
+          command: ["pg_isready", "-h", "127.0.0.1", "-U", {{ $b.username | quote }}, "-d", {{ $b.database | quote }}]
+        periodSeconds: 20
+        failureThreshold: 6
+      {{- with $b.resources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumeMounts:
+        # PGDATA is /var/lib/postgresql/<major>/docker (image default), so a later major can
+        # sit next to it for pg_upgrade.
+        - name: data
+          mountPath: /var/lib/postgresql
+        - name: run
+          mountPath: /var/run/postgresql
+        - name: tmp
+          mountPath: /tmp
+        - name: shm
+          mountPath: /dev/shm
+        - name: password
+          mountPath: /run/secrets/postgresql
+          readOnly: true
+        - name: initdb
+          mountPath: /docker-entrypoint-initdb.d
+          readOnly: true
+  volumes:
+    - name: initdb
+      configMap:
+        name: {{ include "zabbix.postgresqlName" . }}-initdb
+        defaultMode: 0555
+    - name: run
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Mi
+    - name: tmp
+      emptyDir:
+        sizeLimit: 256Mi
+    - name: shm
+      emptyDir:
+        medium: Memory
+        sizeLimit: {{ $b.shmSize }}
+    - name: password
+      secret:
+        secretName: {{ include "zabbix.dbSecret" . }}
+        defaultMode: 0440
+        items:
+          - key: password
+            path: password
+    {{- if not $b.persistence.enabled }}
+    - name: data
+      emptyDir: {}
+    {{- else if eq $kind "Deployment" }}
+    - name: data
+      persistentVolumeClaim:
+        claimName: {{ default (printf "%s-data" (include "zabbix.postgresqlName" .)) $b.persistence.existingClaim }}
+    {{- end }}
+{{- end }}
+{{- if eq .Values.database.mode "bundled" }}
+{{- include "zabbix.validate" . -}}
+{{- $name := include "zabbix.postgresqlName" . -}}
+{{- $p := .Values.database.bundled.persistence -}}
+{{- $claims := dict }}
+{{- if $p.enabled }}{{ $_ := set $claims "data" $p }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-initdb
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "postgresql") | nindent 4 }}
+data:
+  10-zabbix.sh: |
+    {{- .Files.Get "files/postgresql-role.sh" | nindent 4 }}
+---
+{{ include "zabbix.workload" (dict "root" . "name" $name "component" "postgresql" "why" "a single PostgreSQL instance on a ReadWriteOnce volume." "template" (include "zabbix.postgresqlPod" .) "claims" $claims) }}
+{{- end }}
