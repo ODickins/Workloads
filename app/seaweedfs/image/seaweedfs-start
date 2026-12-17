@@ -1,0 +1,142 @@
+#!/bin/sh
+# Starts one SeaweedFS role. The chart runs all three in one pod; they talk over the pod's loopback.
+#
+#   seaweedfs-start server   master + volume + filer, all on 127.0.0.1 (data in /data)
+#   seaweedfs-start s3       S3 API on all interfaces, backed by the filer on 127.0.0.1
+#   seaweedfs-start admin    Admin web UI on all interfaces, login required
+#
+# Env (all optional unless noted):
+#   SEAWEEDFS_VOLUME_SIZE_LIMIT_MB  volume size limit; 0 = auto from the data volume's size,
+#                                   chosen once and kept in <data>/.volume-size-limit-mb
+#   SEAWEEDFS_S3_PORT               S3 port (default 8333)
+#   SEAWEEDFS_S3_TLS                true = serve S3 over HTTPS with <tls dir>/tls.crt + tls.key
+#   SEAWEEDFS_S3_DOMAIN_NAME        enables virtual-host style requests ({bucket}.<domain>)
+#   SEAWEEDFS_S3_EXTERNAL_URL       URL clients use, when behind a proxy that changes the host
+#   SEAWEEDFS_PRESTOP_SECONDS       seconds S3 keeps serving after SIGTERM (default 5)
+#   SEAWEEDFS_ADMIN_PORT            admin UI port (default 12535)
+#   SEAWEEDFS_ADMIN_TLS             true = serve the admin UI over HTTPS with the same certificate
+#   SEAWEEDFS_ADMIN_SECRET_DIR      dir with files "username" and "password" (required for admin;
+#                                   default /run/secrets/admin)
+#   SEAWEEDFS_TLS_DIR               certificate dir (default /etc/seaweedfs/tls)
+set -eu
+umask 077
+
+# Fixed: the image's /etc/seaweedfs/filer.toml keeps the filer metadata in /data/filerldb2.
+DATA_DIR=/data
+TLS_DIR=${SEAWEEDFS_TLS_DIR:-/etc/seaweedfs/tls}
+
+log() { printf '{"level":"%s","sender":"seaweedfs-start","message":"%s"}\n' "$1" "$2" >&2; }
+die() { log error "$*"; exit 1; }
+
+is_uint() { case $1 in ''|*[!0-9]*) return 1 ;; esac; [ ${#1} -le 9 ]; }
+is_true() { [ "${1:-false}" = true ]; }
+
+# Same rule as `weed mini`: total size / 100, rounded up to a power of two, clamped to 64-1024 MiB.
+# Small volumes leave enough slots for many buckets (each bucket is its own collection).
+auto_volume_limit() {
+  total=$(df -Pm "$DATA_DIR" | awk 'NR == 2 {print $2}')
+  is_uint "$total" || die "cannot read the size of $DATA_DIR"
+  want=$((total / 100)); mb=64
+  while [ $mb -lt "$want" ] && [ $mb -lt 1024 ]; do mb=$((mb * 2)); done
+  echo $mb
+}
+
+start_server() {
+  limit=${SEAWEEDFS_VOLUME_SIZE_LIMIT_MB:-0}
+  is_uint "$limit" || die "SEAWEEDFS_VOLUME_SIZE_LIMIT_MB must be a whole number"
+  if [ "$limit" -eq 0 ]; then
+    # Keep the first choice: growing the volume later must not change existing volumes' limit.
+    saved=$DATA_DIR/.volume-size-limit-mb
+    if [ -s "$saved" ]; then
+      limit=$(cat "$saved")
+      is_uint "$limit" && [ "$limit" -gt 0 ] || die "$saved is corrupt; delete it to choose again"
+    else
+      limit=$(auto_volume_limit)
+      echo "$limit" > "$saved.tmp" && mv "$saved.tmp" "$saved" || die "cannot write $saved"
+    fi
+  fi
+  log info "volume size limit ${limit} MiB"
+  # -volume.max=0: as many volumes as fit on the disk. Telemetry off: the pod has no egress.
+  exec weed -logtostderr=true server \
+    -dir="$DATA_DIR" -ip=127.0.0.1 -ip.bind=127.0.0.1 \
+    -filer -s3=false -webdav=false \
+    -volume.max=0 -master.volumeSizeLimitMB="$limit" -master.telemetry=false "$@"
+}
+
+start_s3() {
+  port=${SEAWEEDFS_S3_PORT:-8333}
+  is_uint "$port" || die "SEAWEEDFS_S3_PORT must be a number"
+  grace=${SEAWEEDFS_PRESTOP_SECONDS:-5}
+  is_uint "$grace" || die "SEAWEEDFS_PRESTOP_SECONDS must be a whole number"
+  # SeaweedFS turns S3 authentication OFF while it knows no identities and has no -config: a
+  # fresh install (or one whose last user was deleted) would accept anonymous requests. An empty
+  # config file keeps authentication on; users made with s3-user live in the filer and are added.
+  conf=/tmp/seaweedfs-s3
+  rm -rf "$conf"; mkdir -p "$conf"
+  printf '{"identities":[]}\n' > "$conf/s3.json"
+  set -- -filer=127.0.0.1:8888 -ip.bind=0.0.0.0 -port="$port" -config="$conf/s3.json" \
+    -port.iceberg=0 -port.lance=0 -iam=false -preStopSeconds="$grace" "$@"
+  if is_true "${SEAWEEDFS_S3_TLS:-}"; then
+    [ -r "$TLS_DIR/tls.crt" ] && [ -r "$TLS_DIR/tls.key" ] || die "SEAWEEDFS_S3_TLS=true but $TLS_DIR/tls.crt or tls.key is missing"
+    # No -port.https: the S3 port itself serves TLS (and reloads renewed certificates).
+    set -- "$@" -cert.file="$TLS_DIR/tls.crt" -key.file="$TLS_DIR/tls.key"
+  fi
+  [ -z "${SEAWEEDFS_S3_DOMAIN_NAME:-}" ] || set -- "$@" -domainName="$SEAWEEDFS_S3_DOMAIN_NAME"
+  [ -z "${SEAWEEDFS_S3_EXTERNAL_URL:-}" ] || set -- "$@" -externalUrl="$SEAWEEDFS_S3_EXTERNAL_URL"
+  exec weed -logtostderr=true s3 "$@"
+}
+
+# TOML basic string: escape \ and ".
+toml_quote() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
+
+start_admin() {
+  port=${SEAWEEDFS_ADMIN_PORT:-12535}
+  is_uint "$port" || die "SEAWEEDFS_ADMIN_PORT must be a number"
+  secret_dir=${SEAWEEDFS_ADMIN_SECRET_DIR:-/run/secrets/admin}
+  [ -r "$secret_dir/username" ] && [ -r "$secret_dir/password" ] || die "admin credentials not found in $secret_dir"
+  user=$(cat "$secret_dir/username"); pass=$(cat "$secret_dir/password")
+  # Without a password weed admin turns authentication off: never start like that.
+  [ -n "$user" ] || die "admin username is empty"
+  # The login has no brute-force protection upstream: require a long password.
+  [ ${#pass} -ge 16 ] || die "admin password must be at least 16 characters"
+  nl='
+'
+  cr=$(printf '\r')
+  case "$user$pass" in *"$nl"*|*"$cr"*) die "admin username/password must be one line" ;; esac
+  # Other control characters would make security.toml invalid, and weed admin then starts
+  # without authentication.
+  # Printable ASCII only: control characters or bytes that are not valid UTF-8 would make
+  # security.toml unreadable, and weed admin would then start without a login (on loopback).
+  case "$user$pass" in *[!\ -~]*) die "admin username/password must be printable ASCII (no control characters)" ;; esac
+
+  # weed admin reads security.toml from its working directory first. The credentials stay in a
+  # private file on the in-memory /tmp, never in arguments or the environment.
+  conf=/tmp/seaweedfs-admin
+  rm -rf "$conf"; mkdir -p "$conf"
+  {
+    printf '[admin]\nuser = "%s"\npassword = "%s"\n' "$(toml_quote "$user")" "$(toml_quote "$pass")"
+    if is_true "${SEAWEEDFS_ADMIN_TLS:-}"; then
+      [ -r "$TLS_DIR/tls.crt" ] && [ -r "$TLS_DIR/tls.key" ] || die "SEAWEEDFS_ADMIN_TLS=true but $TLS_DIR/tls.crt or tls.key is missing"
+      printf '\n[https.admin]\ncert = "%s"\nkey = "%s"\n' "$TLS_DIR/tls.crt" "$TLS_DIR/tls.key"
+    fi
+  } > "$conf/security.toml"
+  unset user pass
+  # Sessions are signed with a key kept in the data dir and are not tied to the password: a new
+  # key on every start logs everyone out, so changing the password (then restarting) ends
+  # sessions made with the old one.
+  rm -f "$DATA_DIR/admin/.session_key" || die "cannot remove the old session key"
+  cd "$conf"
+  # No -ip: with a password set, weed admin serves the UI on all interfaces and keeps the
+  # unauthenticated worker gRPC port (admin port + 10000) on loopback; -ip would move both.
+  # -port.legacy=0: one port only.
+  exec weed -logtostderr=true admin -master=127.0.0.1:9333 -port="$port" \
+    -port.legacy=0 -dataDir="$DATA_DIR/admin" "$@"
+}
+
+role=${1:-}; [ $# -gt 0 ] && shift
+case "$role" in
+  server) start_server "$@" ;;
+  s3) start_s3 "$@" ;;
+  admin) start_admin "$@" ;;
+  *) echo "usage: seaweedfs-start server|s3|admin [extra weed flags]" >&2; exit 2 ;;
+esac

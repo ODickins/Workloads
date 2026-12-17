@@ -1,0 +1,45 @@
+seaweedfs ({{ .Values.workload.kind }}, {{ include "seaweedfs.apiVersion" . }}) deployed as {{ include "seaweedfs.fullname" . }}.
+
+  kubectl -n {{ .Release.Namespace }} get svc {{ include "seaweedfs.fullname" . }}
+
+S3 API: {{ if .Values.ingress.s3.enabled }}{{ ternary "https" "http" (gt (len .Values.ingress.s3.tls) 0) }}://{{ .Values.ingress.s3.host }}{{ else }}{{ ternary "https" "http" .Values.tls.s3 }}://{{ include "seaweedfs.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.s3.port }}{{ end }}  (path style, any region name)
+{{- if .Values.admin.enabled }}
+Admin UI: {{ if .Values.ingress.admin.enabled }}{{ ternary "https" "http" (gt (len .Values.ingress.admin.tls) 0) }}://{{ .Values.ingress.admin.host }}{{ else }}{{ ternary "https" "http" .Values.tls.admin }}://{{ include "seaweedfs.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.admin.port }}{{ end }}
+  Password: kubectl -n {{ .Release.Namespace }} get secret {{ include "seaweedfs.adminSecret" . }} -o jsonpath='{.data.password}' | base64 -d
+{{- end }}
+
+Manage buckets and users inside the pod ({{ if eq .Values.workload.kind "Singleton" }}pod name: {{ include "seaweedfs.fullname" . }}{{ else }}find it with: kubectl -n {{ .Release.Namespace }} get pod -l app.kubernetes.io/instance={{ .Release.Name }}{{ end }}):
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- s3-user bucket add <bucket>
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- s3-user add <user> <bucket>:<read|write|readwrite|admin>[,...]
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- s3-user grant <user> <bucket> <perm>
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- s3-user revoke <user> <bucket>
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- s3-user passwd <user>
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- s3-user list
+  kubectl -n {{ .Release.Namespace }} exec <pod> -- s3-user bucket list
+Without stdin, add/passwd generate a secret key and print it once. To set your own,
+pipe it in (never as an argument; 16+ characters of A-Z a-z 0-9 + / = . _ -):
+  echo '<secret key>' | kubectl exec -i <pod> -- s3-user passwd <user>
+{{- if and (ne .Values.service.type "ClusterIP") (not .Values.tls.s3) }}
+
+WARNING: service.type is {{ .Values.service.type }} but tls.s3 is off. S3 requests are signed, but
+object data travels unencrypted. Turn on tls.s3, or keep the Service ClusterIP and use an Ingress with TLS.
+{{- end }}
+{{- if and .Values.admin.enabled (ne .Values.service.type "ClusterIP") (not .Values.tls.admin) }}
+
+WARNING: the admin UI is exposed through a {{ .Values.service.type }} Service without TLS: its
+password would cross the network in clear text. Turn on tls.admin, set admin.enabled=false,
+or keep the Service ClusterIP and use an Ingress with TLS.
+{{- end }}
+{{- if and .Values.admin.enabled .Values.networkPolicy.enabled (not .Values.networkPolicy.adminFrom) }}
+
+NOTE: any pod in the cluster may reach the admin UI (networkPolicy.adminFrom is empty), and its
+login has no brute-force protection. Limit adminFrom to your ingress controller or admins.
+{{- end }}
+{{- range $name := list "s3" "admin" }}
+{{- $ing := index $.Values.ingress $name }}
+{{- if and $ing.enabled (eq (len $ing.tls) 0) }}
+
+WARNING: ingress.{{ $name }} has no tls entry. Unless your ingress controller adds TLS by default,
+{{ if eq $name "admin" }}the admin password{{ else }}object data{{ end }} travels over plain HTTP.
+{{- end }}
+{{- end }}

@@ -1,0 +1,7 @@
+apiVersion: v2
+name: seaweedfs
+description: SeaweedFS 4.56 S3 object storage in one pod (master, volume, filer, S3 API and admin web UI), non-root and read-only (CIS aligned), with users, bucket permissions and buckets managed by the s3-user command. Runs as a Deployment, StatefulSet or Singleton.
+type: application
+version: 0.1.0
+# Tag of ghcr.io/odickins/workloads/seaweedfs this chart deploys by default.
+appVersion: "0.1.0"

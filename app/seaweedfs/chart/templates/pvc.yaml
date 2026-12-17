@@ -1,0 +1,20 @@
+{{- if and (eq (include "seaweedfs.kind" .) "Deployment") .Values.persistence.enabled }}
+{{- range $name, $c := include "seaweedfs.claims" . | fromYaml }}
+{{- if not $c.existingClaim }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "seaweedfs.fullname" $ }}-{{ $name }}
+  labels:
+    {{- include "seaweedfs.labels" $ | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    {{- with $.Values.persistence.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- include "seaweedfs.pvcSpec" (dict "root" $ "size" $c.size) | nindent 2 }}
+{{- end }}
+{{- end }}
+{{- end }}
