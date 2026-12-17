@@ -11,6 +11,7 @@ an image from upstream sources when the upstream images can't be used as they ar
 | App | What it is | Chart | Image base |
 |---|---|---|---|
 | [ftp-server](app/ftp-server/README.md) | FTPS + SFTP server with per-user homes and shared group folders, managed with the `ftp-user` command inside the pod | `oci://ghcr.io/odickins/workloads/charts/ftp-server` | [SFTPGo](https://github.com/drakkan/sftpgo) (AGPL-3.0) |
+| [raw](app/raw/README.md) | Empty chart that installs the plain Kubernetes resources listed in values (objects or Helm template strings) as one release | `oci://ghcr.io/odickins/workloads/charts/raw` | None, deploys only what you list |
 | [seaweedfs](app/seaweedfs/README.md) | S3 object storage with per-bucket user permissions and an admin web UI, managed with the `s3-user` command inside the pod | `oci://ghcr.io/odickins/workloads/charts/seaweedfs` | [SeaweedFS](https://github.com/seaweedfs/seaweedfs) (Apache-2.0) |
 | [zabbix](app/zabbix/README.md) | Zabbix 8.0 LTS monitoring: server with agent 2, web frontend, optional Java gateway and SNMP traps; CloudNativePG or bundled PostgreSQL | `oci://ghcr.io/odickins/workloads/charts/zabbix` | Upstream [Zabbix](https://www.zabbix.com) images, no own image (AGPL-3.0) |
 

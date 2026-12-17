@@ -1,0 +1,7 @@
+apiVersion: v2
+name: raw
+description: An empty chart that installs the plain Kubernetes resources you list in values (as YAML objects, or as strings rendered with Helm templating), so any manifests can be managed as one Helm release.
+type: application
+version: 0.1.0
+# This chart deploys no software of its own: appVersion is the chart's version.
+appVersion: "0.1.0"

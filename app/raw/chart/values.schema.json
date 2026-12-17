@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "resources": {
+      "description": "Resources to install: a list, or a map whose keys only name the entries. Each entry is a Kubernetes object or a template string.",
+      "type": ["array", "object", "null"],
+      "items": { "type": ["object", "string"] },
+      "additionalProperties": { "type": ["object", "string", "null"] }
+    },
+    "commonLabels": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "null"] }
+    },
+    "commonAnnotations": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "null"] }
+    }
+  }
+}

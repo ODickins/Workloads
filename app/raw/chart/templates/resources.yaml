@@ -1,0 +1,25 @@
+{{- range $entry := include "raw.entries" . | fromJsonArray }}
+{{- $where := $entry.where }}
+{{- $value := $entry.value }}
+{{- if kindIs "map" $value }}
+{{- include "raw.object" (dict "where" $where "obj" $value "root" $) }}
+{{- else if kindIs "string" $value }}
+{{- $rendered := tpl $value $ | replace "\r\n" "\n" }}
+{{- if regexMatch "(?m)^---[ \\t]*[^ \\t#\\n]" $rendered }}
+{{- fail (printf "%s: put nothing but a comment after a --- document separator" $where) }}
+{{- end }}
+{{- $docs := regexSplit "(?m)^---[ \\t]*(?:#.*)?$" $rendered -1 }}
+{{- range $n, $doc := $docs }}
+{{- if regexMatch "(?m)^[ \\t]*[^#\\s]" $doc }}
+{{- $docWhere := ternary $where (printf "%s (document %d)" $where (add1 $n)) (eq (len $docs) 1) }}
+{{- $obj := fromYaml $doc }}
+{{- if and (hasKey $obj "Error") (not (hasKey $obj "apiVersion")) }}
+{{- fail (printf "%s: not valid YAML: %s" $docWhere $obj.Error) }}
+{{- end }}
+{{- include "raw.object" (dict "where" $docWhere "obj" $obj "root" $) }}
+{{- end }}
+{{- end }}
+{{- else }}
+{{- fail (printf "%s must be a Kubernetes object or a template string, not %s" $where (kindOf $value)) }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,8 @@
+{{- $count := 0 }}
+{{- range $entry := include "raw.entries" . | fromJsonArray }}
+{{- $count = add1 $count }}
+{{- end -}}
+{{ .Release.Name }} manages {{ $count }} resource {{ ternary "entry" "entries" (eq $count 1) }} from .Values.resources.
+List them with:
+
+  helm get manifest {{ .Release.Name }} -n {{ .Release.Namespace }}
