@@ -1,0 +1,334 @@
+# -- Workload that runs the Zabbix server pod and the bundled PostgreSQL pod (if used).
+# The web frontend is always a Deployment (stateless, scalable).
+workload:
+  # Deployment | StatefulSet | Singleton
+  kind: Deployment
+  # Empty = default for the kind: apps/v1 (Deployment, StatefulSet), odickins.github.io/v1 (Singleton)
+  apiVersion: ""
+  # Singleton only (https://github.com/ODickins/SingletonOperator)
+  singleton:
+    # {} = operator default. e.g. { enabled: true, timeoutSeconds: 60 }
+    nodeLossRecovery: {}
+  # StatefulSet + Singleton: Retain | Delete claims when the workload is deleted
+  pvcRetentionWhenDeleted: Retain
+
+# Upstream images (unmodified), pinned by tag and digest. digest: "" = tag only.
+image:
+  pullPolicy: IfNotPresent
+  server:
+    repository: docker.io/zabbix/zabbix-server-pgsql
+    tag: alpine-8.0.0
+    digest: sha256:27a82a0d504e63943697bdccc964e0a8270d7c0176f4f922161bd482eec5b95c
+  web:
+    repository: docker.io/zabbix/zabbix-web-nginx-pgsql
+    tag: alpine-8.0.0
+    digest: sha256:ed54de937d313cabb653464d0b5356c03a325ab44ee67a1784e881962382b113
+  agent:
+    repository: docker.io/zabbix/zabbix-agent2
+    tag: alpine-8.0.0
+    digest: sha256:e345c79a87641601704a1683df3d4b463dd2686aee2c72e8efe18e5b130ceb00
+  javaGateway:
+    repository: docker.io/zabbix/zabbix-java-gateway
+    tag: alpine-8.0.0
+    digest: sha256:ec0303bb4559666df89eaa1c146632923c2bac5bd087be091092fbcbc01ae114
+  snmptraps:
+    repository: docker.io/zabbix/zabbix-snmptraps
+    tag: alpine-8.0.0
+    digest: sha256:7c2797c4139a619d70ea7540a1fa88e05208c29526ac1cd27959af6826f30253
+  # Bundled database, and the "db" init container (psql) in the server and web pods.
+  postgresql:
+    repository: docker.io/library/postgres
+    tag: 18-alpine
+    digest: sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+database:
+  # bundled = one PostgreSQL pod managed by this chart. external = your own PostgreSQL, e.g. a
+  # CloudNativePG cluster. Zabbix 8.0 supports PostgreSQL 15-18.
+  mode: bundled
+
+  external:
+    # Existing Secret with the connection, either:
+    #  - separate keys host, port, dbname, user (or username), password: e.g. the "<cluster>-app"
+    #    Secret CloudNativePG creates, so you just name it here; or
+    #  - a URI under uriKey: postgresql://user:password@host:5432/zabbix?sslmode=verify-full
+    #    (percent-encode special characters in the user, password and database name).
+    existingSecret: ""
+    # auto = separate keys when the Secret has "password", otherwise the URI. Or: fields | uri
+    format: auto
+    uriKey: uri
+    # Connection URI in values (same format). The chart stores it in a Secret. Prefer
+    # existingSecret: values files often end up in Git.
+    uri: ""
+    # Defaults for keys the Secret doesn't have (format fields).
+    host: ""
+    port: 5432
+    database: zabbix
+    user: zabbix
+    tls:
+      # disable | allow | prefer | require | verify-ca | verify-full. Overrides the URI's sslmode.
+      # Empty = the URI's, else libpq's default (prefer: TLS if the server offers it, unverified).
+      # Use verify-full (with caSecret) across untrusted networks.
+      sslmode: ""
+      # Secret with the server's CA certificate. Needed for verify-ca and verify-full.
+      # CloudNativePG: "<cluster>-ca", key ca.crt.
+      caSecret: ""
+      caKey: ca.crt
+      # kubernetes.io/tls Secret (tls.crt, tls.key) for client certificate authentication.
+      # CloudNativePG: a Secret made with `kubectl cnpg certificate`.
+      clientCertSecret: ""
+
+  bundled:
+    database: zabbix
+    username: zabbix
+    # Existing Secret with key "password". Empty = generated once and kept (helm lookup).
+    # With GitOps tools that render without cluster access (Argo CD, helm template), set this:
+    # otherwise every render makes a new password, which no longer matches the database.
+    existingSecret: ""
+    persistence:
+      enabled: true
+      storageClassName: ""
+      accessModes: [ReadWriteOnce]
+      annotations: {}
+      size: 10Gi
+      # Deployment + Singleton only.
+      existingClaim: ""
+    # Extra `postgres` settings, e.g. ["-c", "shared_buffers=256MB"].
+    args: []
+    extraEnv: []
+    # Memory-backed /dev/shm for PostgreSQL's shared memory segments.
+    shmSize: 256Mi
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "2"
+        memory: 1Gi
+
+  # PostgreSQL schema for the Zabbix tables.
+  schema: public
+
+# Init container ("db") in the server pod: checks database access before the server starts,
+# then runs upgrade hooks (none yet: the place for future steps such as Zabbix 8 -> 9). See
+# files/zabbix-db.sh and the README's upgrade notes. The web pod runs the same check.
+# Turned off, the init container only prepares the connection settings.
+dbInit:
+  enabled: true
+  # Seconds to wait for the database to accept connections (the bundled one needs a moment on
+  # first start). Errors that waiting can't fix (e.g. a wrong password) fail at once.
+  timeoutSeconds: 300
+  # ConfigMap with extra hook scripts (*.sh), run after the chart's own, in name order.
+  hooksConfigMap: ""
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 500m
+      memory: 128Mi
+
+# Zabbix's built-in Admin account. The frontend ships with Admin / zabbix: the web pod replaces
+# that with the password from the Secret on first start (over the API, see
+# files/admin-password.sh) and is only marked ready once it did.
+admin:
+  setPassword: true
+  # Existing Secret with the password under passwordKey (printable ASCII, 8+ characters, and
+  # it must pass Zabbix's password policy). Empty = generated once and kept (helm lookup).
+  # Used only while Admin still has the default password: change it in the UI afterwards.
+  # With GitOps tools that render without cluster access, set this.
+  existingSecret: ""
+  passwordKey: password
+
+server:
+  # Trapper port: agents (active checks), proxies and zabbix_sender connect here.
+  service:
+    # ClusterIP is enough for agents and proxies inside the cluster. LoadBalancer/NodePort to
+    # reach it from outside: then use PSK or certificates on agents and proxies (configured per
+    # host / proxy in the UI), as the trapper protocol is otherwise unencrypted.
+    type: ClusterIP
+    port: 10051
+    loadBalancerIP: ""
+    externalTrafficPolicy: Cluster
+    annotations: {}
+  # ICMP checks (icmpping, simple checks, network discovery). The image's fping relies on file
+  # capabilities, which the restricted policy doesn't allow, so the pod copies fping to a plain
+  # file at start and sets the "safe" sysctl net.ipv4.ping_group_range, which lets non-root
+  # processes ping with ICMP datagram sockets.
+  icmpPing: true
+  # Global scripts (Administration > Scripts) run commands on the server, as the server user,
+  # in the pod that holds the database password in its environment. Off by default; turn on
+  # only if you need them (and limit who may run them).
+  enableGlobalScripts: false
+  # Extra server settings as env vars (ZBX_<OPTION>, see the zabbix-server image), e.g.
+  # - { name: ZBX_CACHESIZE, value: 256M }
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+
+# zabbix-agent2 next to the server, for the "Zabbix server" host of the default configuration
+# (which expects an agent at 127.0.0.1:10050). Listens on the pod's loopback only.
+agent:
+  enabled: true
+  hostname: Zabbix server
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+# Java gateway for JMX monitoring, next to the server, on the pod's loopback (127.0.0.1:10052).
+javaGateway:
+  enabled: false
+  pollers: 5
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+# SNMP trap receiver next to the server; it writes traps to a file the server reads. Traps are
+# accepted from anyone that reaches the port (limit with networkPolicy.snmptrapsFrom).
+snmptraps:
+  enabled: false
+  # Own Service (<fullname>-snmptraps), so it can be exposed without exposing the trapper port.
+  # The container listens on 1162/udp.
+  service:
+    type: ClusterIP
+    port: 162
+    loadBalancerIP: ""
+    # Local keeps the trap sender's address (Zabbix matches traps to hosts by it).
+    externalTrafficPolicy: Local
+    annotations: {}
+  # Size of the trap file volume (tmpfs: counts against the snmptraps container's memory
+  # limit). The file is not rotated: once it is full, new traps are lost until the pod restarts
+  # (a few hundred bytes per trap).
+  sizeLimit: 64Mi
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 500m
+      memory: 128Mi
+
+web:
+  replicas: 1
+  timezone: UTC
+  # Name shown in the frontend's title and top left. Empty = none.
+  serverName: ""
+  service:
+    type: ClusterIP
+    port: 80
+    annotations: {}
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  adminPasswordResources:
+    requests:
+      cpu: 5m
+      memory: 16Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+
+# Ingress for the web frontend. It terminates TLS (e.g. with cert-manager) and forwards plain
+# HTTP to the pod.
+ingress:
+  enabled: false
+  className: ""
+  host: ""            # e.g. zabbix.example.com
+  annotations: {}
+  # e.g. [{ secretName: zabbix-example-com-tls, hosts: [zabbix.example.com] }]
+  tls: []
+
+networkPolicy:
+  enabled: true
+  # Who may connect. [] = anyone. e.g. for the frontend:
+  # - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } }
+  webFrom: []
+  # Agents with active checks, proxies, zabbix_sender. The web pods are always allowed.
+  trapperFrom: []
+  snmptrapsFrom: []
+  # Where the database is, for external mode. [] = any address (port from databasePort).
+  # e.g. a CloudNativePG cluster "zabbix-db" in the same namespace as the release (its
+  # <cluster>-app Secret can only be used from there):
+  # - podSelector: { matchLabels: { cnpg.io/cluster: zabbix-db } }
+  # For a cluster in another namespace, use a URI Secret with the full host name
+  # (zabbix-db-rw.<namespace>.svc) and add a namespaceSelector to the same entry:
+  # - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: <namespace> } }
+  #   podSelector: { matchLabels: { cnpg.io/cluster: zabbix-db } }
+  databaseTo: []
+  databasePort: 5432
+  # DNS (port 53) to any destination. Set false if your cluster resolves names differently.
+  allowDNS: true
+  # What the server may reach: the hosts it monitors. NetworkPolicy egress rules, added as they
+  # are. The default allows Zabbix agents (10050/tcp) and SNMP (161/udp) anywhere. Add what your
+  # checks and alerts use, e.g. 443/tcp for HTTP agent items and webhooks, 587/tcp for e-mail,
+  # 10052/tcp... for JMX targets, 623/udp for IPMI. ICMP can't be expressed in a NetworkPolicy:
+  # whether pings pass depends on the CNI plugin.
+  serverEgress:
+    - ports:
+        - port: 10050
+          protocol: TCP
+        - port: 161
+          protocol: UDP
+  # true = the server may connect anywhere (serverEgress is then not needed).
+  serverAllowAllEgress: false
+
+# Zabbix pods (server, web): the images' zabbix user.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1997
+  runAsGroup: 1995
+  fsGroup: 1995
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+# Bundled PostgreSQL pod: the image's postgres user.
+postgresqlPodSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 70
+  runAsGroup: 70
+  fsGroup: 70
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+# Every container.
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  privileged: false
+  capabilities:
+    drop: [ALL]
+
+podLabels: {}
+podAnnotations: {}
+terminationGracePeriodSeconds: 60
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
