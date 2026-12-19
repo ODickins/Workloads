@@ -49,6 +49,24 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- default (printf "%s-admin" (include "ftp-server.fullname" .)) .Values.admin.existingSecret }}
 {{- end }}
 
+{{/* The generated admin Secret's data (base64, as stored): the existing Secret's when there is one,
+     else admin.username and a new random password. Returned as JSON. The result is kept on the root
+     context for the rest of the render, so the Secret and its checksum/admin annotation always
+     agree: rendering it twice would draw two different passwords, and the checksum would hash one
+     that is never saved (then change on the next upgrade, restarting the pod for nothing). */}}
+{{- define "ftp-server.adminData" -}}
+{{- if not (hasKey $ "ftpServerAdminData") }}
+{{- $name := include "ftp-server.adminSecret" . }}
+{{- $existing := include "ftp-server.lookup" (dict "root" . "apiVersion" "v1" "kind" "Secret" "ns" .Release.Namespace "name" $name) | fromJson }}
+{{- $data := $existing.data | default dict }}
+{{- /* hasKey, not default: a stored value is kept even if empty, never rotated on each upgrade */}}
+{{- $_ := set $ "ftpServerAdminData" (dict
+      "username" (ternary (get $data "username") (.Values.admin.username | b64enc) (hasKey $data "username"))
+      "password" (ternary (get $data "password") (randAlphaNum 32 | b64enc) (hasKey $data "password"))) }}
+{{- end }}
+{{- toJson (get $ "ftpServerAdminData") }}
+{{- end }}
+
 {{- define "ftp-server.tlsSecret" -}}
 {{- default (printf "%s-tls" (include "ftp-server.fullname" .)) .Values.tls.existingSecret }}
 {{- end }}
@@ -213,7 +231,7 @@ metadata:
   annotations:
     checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     {{- if not .Values.admin.existingSecret }}
-    checksum/admin: {{ include (print $.Template.BasePath "/secret-admin.yaml") . | sha256sum }}
+    checksum/admin: {{ include "ftp-server.adminData" . | sha256sum }}
     {{- end }}
     {{- with .Values.podAnnotations }}
     {{- toYaml . | nindent 4 }}

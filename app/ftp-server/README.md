@@ -112,7 +112,7 @@ The same command does both:
 
 ```powershell
 helm upgrade --install ftp-server oci://ghcr.io/odickins/workloads/charts/ftp-server `
-  --version 0.2.0 -n ftp-server -f values.yaml
+  --version 0.2.1 -n ftp-server -f values.yaml
 ```
 
 The notes printed after install list the management commands. They also warn about risky
@@ -194,3 +194,7 @@ Clients connect with:
 docker build -t ftp-server:dev image
 Invoke-Pester ./tests -Output Detailed     # builds and tests the image in local Docker
 ```
+
+Set `$env:FTP_TEST_KUBE_CONTEXT` to a kube context (e.g. a kind cluster with the Singleton CRD)
+to also install the chart (Docker is still needed) as each workload kind, in throwaway namespaces, and check that an
+upgrade with the same values changes nothing.
