@@ -70,3 +70,9 @@ NOTE: the database uses the existing claim {{ .Values.database.bundled.persisten
 workload.kind, don't roll it back with helm rollback (or --atomic): the rollback would start the
 old database workload next to the new one (see the README, Changing workload.kind).
 {{- end }}
+{{- if .Values.zzTestOnlyLookups }}
+
+WARNING: zzTestOnlyLookups is set. It is for the chart's tests only: it replaces what the chart's
+safety checks read from the cluster (claims, workloads, pods), so they can't protect your data.
+Remove it from your values (with --reuse-values: --set zzTestOnlyLookups=null).
+{{- end }}

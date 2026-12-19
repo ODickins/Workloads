@@ -110,6 +110,22 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- end }}
 {{- end }}
 
+{{/* helm lookup for the cluster-state guards, as JSON (an empty map when the object is
+     missing or there is no cluster, as with helm template). Call with
+     (dict "root" $ "apiVersion" <a> "kind" <k> "ns" <namespace> "name" <name, "" = list>).
+     The chart's tests have no cluster: they set the undocumented value
+     zzTestOnlyLookups."<apiVersion>/<kind>/<namespace>/<name>" to stand in for the cluster's answer.
+     Never set it in a real install: it hides the real objects from the guards. */}}
+{{- define "zabbix.lookup" -}}
+{{- $fake := .root.Values.zzTestOnlyLookups | default dict }}
+{{- $key := printf "%s/%s/%s/%s" .apiVersion .kind .ns .name }}
+{{- if hasKey $fake $key }}
+{{- toJson (get $fake $key) }}
+{{- else }}
+{{- toJson (lookup .apiVersion .kind .ns .name) }}
+{{- end }}
+{{- end }}
+
 {{/* Changing workload.kind between StatefulSet and Deployment/Singleton on an installed release
      with the bundled database would start PostgreSQL on a new, empty volume (the claim names
      differ: data-<pg>-0 vs <pg>-data), and Zabbix would create a new schema there. Refuse when
@@ -122,12 +138,12 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- $pg := include "zabbix.postgresqlName" . }}
 {{- if eq $kind "StatefulSet" }}
 {{- $claim := printf "%s-data" $pg }}
-{{- if lookup "v1" "PersistentVolumeClaim" .Release.Namespace $claim }}
+{{- if (include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "PersistentVolumeClaim" "ns" .Release.Namespace "name" $claim) | fromJson) }}
 {{- fail (printf "workload.kind is StatefulSet, but the PersistentVolumeClaim %s of a Deployment or Singleton install exists: the StatefulSet would start PostgreSQL on a new, empty volume. Keep the previous workload.kind, or move the data first (README, Changing workload.kind)." $claim) }}
 {{- end }}
 {{- else }}
 {{- $claim := printf "data-%s-0" $pg }}
-{{- if lookup "v1" "PersistentVolumeClaim" .Release.Namespace $claim }}
+{{- if (include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "PersistentVolumeClaim" "ns" .Release.Namespace "name" $claim) | fromJson) }}
 {{- fail (printf "workload.kind is %s, but the PersistentVolumeClaim %s of a StatefulSet install exists: the %s would start PostgreSQL on a new, empty volume. Keep workload.kind=StatefulSet, or set database.bundled.persistence.existingClaim=%s (README, Changing workload.kind)." $kind $claim $kind $claim) }}
 {{- end }}
 {{- end }}
@@ -142,7 +158,8 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
        - any database pod of this release exists that the new workload doesn't own, also while
          it is terminating (deletions and scale-downs take a while; the operator and the
          ReplicaSet don't wait for that), or
-       - the old StatefulSet would delete its claims with it.
+       - the old StatefulSet would delete its claims with it, or the claim is owned by a
+         Singleton (retainOnDelete: false), which Helm would delete with the kind change.
      Needs cluster access (helm lookup), like zabbix.validateKindSwitch. */}}
 {{- define "zabbix.validateClaimHandover" -}}
 {{- $p := .Values.database.bundled.persistence }}
@@ -155,7 +172,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- $wait := printf "kubectl -n %s wait --for=delete pod -l %s --timeout=10m" $ns $sel }}
 {{- $then := printf "then wait until the pod is gone (%s) and upgrade again (README, Changing workload.kind)" $wait }}
 {{- if ne $kind "StatefulSet" }}
-{{- with (lookup "apps/v1" "StatefulSet" $ns $pg) }}
+{{- with (include "zabbix.lookup" (dict "root" $ "apiVersion" "apps/v1" "kind" "StatefulSet" "ns" $ns "name" $pg) | fromJson) }}
 {{- if or (not (hasKey .spec "replicas")) (gt (int .spec.replicas) 0) }}
 {{- fail (printf "database.bundled.persistence.existingClaim is set, but the StatefulSet %s still runs: two PostgreSQL servers would use the same data. Run: kubectl -n %s scale statefulset %s %s --replicas=0; %s." $pg $ns $pg $srv $then) }}
 {{- end }}
@@ -165,22 +182,34 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- end }}
 {{- end }}
 {{- if ne $kind "Deployment" }}
-{{- with (lookup "apps/v1" "Deployment" $ns $pg) }}
+{{- with (include "zabbix.lookup" (dict "root" $ "apiVersion" "apps/v1" "kind" "Deployment" "ns" $ns "name" $pg) | fromJson) }}
 {{- if or (not (hasKey .spec "replicas")) (gt (int .spec.replicas) 0) }}
 {{- fail (printf "database.bundled.persistence.existingClaim is set, but the Deployment %s still runs: two PostgreSQL servers would use the same data. Run: kubectl -n %s scale deployment %s %s --replicas=0; %s." $pg $ns $pg $srv $then) }}
 {{- end }}
 {{- end }}
 {{- end }}
 {{- if and (ne $kind "Singleton") ($.Capabilities.APIVersions.Has "odickins.github.io/v1/Singleton") }}
-{{- with (lookup "odickins.github.io/v1" "Singleton" $ns $pg) }}
+{{- with (include "zabbix.lookup" (dict "root" $ "apiVersion" "odickins.github.io/v1" "kind" "Singleton" "ns" $ns "name" $pg) | fromJson) }}
 {{- if not (dig "spec" "suspend" false .) }}
 {{- fail (printf "database.bundled.persistence.existingClaim is set, but the Singleton %s is not suspended: two PostgreSQL servers would use the same data. Run: kubectl -n %s patch singleton %s %s --type merge -p '{\"spec\":{\"suspend\":true}}'; %s." $pg $ns $pg $srv $then) }}
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /* A Singleton deletes a claim with it when its storage entry has retainOnDelete: false
+       (pvcRetentionWhenDeleted: Delete): the claim then has an owner reference to it, and
+       Helm deletes the Singleton when the kind changes. */}}
+{{- if ne $kind "Singleton" }}
+{{- with (include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "PersistentVolumeClaim" "ns" $ns "name" $p.existingClaim) | fromJson) }}
+{{- range (.metadata.ownerReferences | default list) }}
+{{- if eq .kind "Singleton" }}
+{{- fail (printf "the PersistentVolumeClaim %s is owned by the Singleton %s (workload.pvcRetentionWhenDeleted: Delete): upgrading deletes that Singleton, and Kubernetes would delete the claim, and the data, with it. First upgrade once more with the previous values (workload.kind=Singleton, no existingClaim) and workload.pvcRetentionWhenDeleted=Retain; the operator then removes the owner reference (this prints nothing once it has: kubectl -n %s get pvc %s -o jsonpath='{.metadata.ownerReferences}')." $p.existingClaim .name $ns $p.existingClaim) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- /* Pods of the new workload: Deployment pods belong to a ReplicaSet. */}}
 {{- $owner := get (dict "Deployment" "ReplicaSet" "StatefulSet" "StatefulSet" "Singleton" "Singleton") $kind }}
-{{- range (lookup "v1" "Pod" $ns "").items }}
+{{- range (dig "items" list (include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "Pod" "ns" $ns "name" "") | fromJson)) }}
 {{- $l := .metadata.labels | default dict }}
 {{- if and (eq (get $l "app.kubernetes.io/instance") $.Release.Name) (eq (get $l "app.kubernetes.io/component") "postgresql") }}
 {{- $kinds := list }}
@@ -242,16 +271,22 @@ labels:
   {{- with $root.Values.podLabels }}
   {{- toYaml . | nindent 2 }}
   {{- end }}
+{{- /* Built first: an empty "annotations:" would be null, which the Singleton CRD refuses
+       under server-side apply. */}}
+{{- $annotations := "" }}
+{{- with .defaultContainer }}
+{{- $annotations = printf "%s\nkubectl.kubernetes.io/default-container: %s" $annotations . }}
+{{- end }}
+{{- if not .noScriptsChecksum }}
+{{- $annotations = printf "%s\nchecksum/scripts: %s" $annotations (include (print $root.Template.BasePath "/configmap.yaml") $root | sha256sum) }}
+{{- end }}
+{{- with $root.Values.podAnnotations }}
+{{- $annotations = printf "%s\n%s" $annotations (toYaml .) }}
+{{- end }}
+{{- with trim $annotations }}
 annotations:
-  {{- with .defaultContainer }}
-  kubectl.kubernetes.io/default-container: {{ . }}
-  {{- end }}
-  {{- if not .noScriptsChecksum }}
-  checksum/scripts: {{ include (print $root.Template.BasePath "/configmap.yaml") $root | sha256sum }}
-  {{- end }}
-  {{- with $root.Values.podAnnotations }}
-  {{- toYaml . | nindent 2 }}
-  {{- end }}
+  {{- . | nindent 2 }}
+{{- end }}
 {{- end }}
 
 {{/* The "db" init container. Call with (dict "root" $ "migrate" bool "adminState" bool). */}}
@@ -426,7 +461,9 @@ annotations:
 {{- end }}
 
 {{/* Workload (Deployment | StatefulSet | Singleton) around a pod template. Call with
-     (dict "root" $ "name" <name> "component" <c> "template" <yaml> "claims" <map name->persistence>). */}}
+     (dict "root" $ "name" <name> "component" <c> "template" <yaml> "claims" <map name->persistence>
+      "mountPaths" <map name->path>). mountPaths (where the pod mounts each claim) is used for
+     a Singleton's spec.storage. */}}
 {{- define "zabbix.workload" -}}
 {{- $root := .root -}}
 {{- $kind := include "zabbix.kind" $root -}}
@@ -477,22 +514,31 @@ spec:
   nodeLossRecovery:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: {{ $root.Values.workload.pvcRetentionWhenDeleted }}
   {{- with .claims }}
-  volumeClaims:
+  {{- $paths := $.mountPaths }}
+  # The operator creates each claim {{ $.name }}-<name> (or uses claimName, or a claim
+  # of that name labelled for this Singleton), adds the pod volume <name> and mounts it at mountPath in every container and
+  # init container, so the template has no volume for it. accessModes is always set: an
+  # omitted one means ReadWriteOncePod, which claims made by an older operator
+  # (ReadWriteOnce) would report as ClaimSpecDiffers.
+  storage:
     {{- range $name, $p := . }}
-    - metadata:
-        name: {{ $name }}
-        {{- with $p.annotations }}
-        annotations:
-          {{- toYaml . | nindent 10 }}
-        {{- end }}
+    - name: {{ $name }}
+      size: {{ toString $p.size | quote }}
+      mountPath: {{ required (printf "zabbix.workload: no mount path for claim %s" $name) (get $paths $name) }}
+      retainOnDelete: {{ ne $root.Values.workload.pvcRetentionWhenDeleted "Delete" }}
+      accessModes:
+        {{- toYaml $p.accessModes | nindent 8 }}
+      {{- with $p.storageClassName }}
+      storageClassName: {{ . }}
+      {{- end }}
       {{- with $p.existingClaim }}
       claimName: {{ . }}
       {{- end }}
-      spec:
-        {{- include "zabbix.pvcSpec" (dict "p" $p) | nindent 8 }}
+      {{- with $p.annotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     {{- end }}
   {{- end }}
   template:

@@ -159,6 +159,9 @@ spec:
       volumeMounts:
         # PGDATA is /var/lib/postgresql/<major>/docker (image default), so a later major can
         # sit next to it for pg_upgrade.
+        {{- /* Keep /var/lib/postgresql in step with the "mountPaths" given to zabbix.workload
+               below (a Singleton's storage entry). This is the pod's only container and it has
+               no init containers, so a Singleton mounts the claim nowhere else. */}}
         - name: data
           mountPath: /var/lib/postgresql
         - name: run
@@ -221,5 +224,5 @@ data:
   10-zabbix.sh: |
     {{- .Files.Get "files/postgresql-role.sh" | nindent 4 }}
 ---
-{{ include "zabbix.workload" (dict "root" . "name" $name "component" "postgresql" "why" "a single PostgreSQL instance on a ReadWriteOnce volume." "template" (include "zabbix.postgresqlPod" .) "claims" $claims) }}
+{{ include "zabbix.workload" (dict "root" . "name" $name "component" "postgresql" "why" "a single PostgreSQL instance on a ReadWriteOnce volume." "template" (include "zabbix.postgresqlPod" .) "claims" $claims "mountPaths" (dict "data" "/var/lib/postgresql")) }}
 {{- end }}

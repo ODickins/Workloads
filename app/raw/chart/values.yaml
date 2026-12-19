@@ -1,0 +1,39 @@
+# Resources to install, as a list, or as a map whose keys only name the entries (installed in
+# key order; set a key to null in a later values file to drop it). Each entry is either:
+#   - a Kubernetes object (a YAML map with apiVersion, kind and metadata.name), installed as
+#     written, plus commonLabels / commonAnnotations; or
+#   - a string: a Helm template (rendered with tpl, so {{ .Release.Name }}, {{ .Values.x }} and
+#     the like work) holding one or more YAML documents, installed as rendered and checked like
+#     an object. commonLabels / commonAnnotations are added to these too.
+# Objects without metadata.namespace go into the release namespace (helm -n).
+#
+# Example (list):
+#   resources:
+#     - apiVersion: v1
+#       kind: ConfigMap
+#       metadata:
+#         name: app-settings
+#       data:
+#         LOG_LEVEL: info
+#     - |
+#       apiVersion: v1
+#       kind: Secret
+#       metadata:
+#         name: {{ .Release.Name }}-token
+#       stringData:
+#         token: {{ .Values.token | quote }}
+#
+# Example (map, easy to extend or override from several values files):
+#   resources:
+#     settings:
+#       apiVersion: v1
+#       kind: ConfigMap
+#       metadata:
+#         name: app-settings
+#       data:
+#         LOG_LEVEL: info
+resources: ~
+
+# Labels and annotations added to every resource. A resource's own value wins on a clash.
+commonLabels: {}
+commonAnnotations: {}

@@ -31,3 +31,9 @@ their real IP (externalTrafficPolicy={{ .Values.service.externalTrafficPolicy }}
 All clients then share one IP: one attacker can get everyone banned, and the per-IP limit
 applies to all clients together.
 {{- end }}
+{{- if .Values.zzTestOnlyLookups }}
+
+WARNING: zzTestOnlyLookups is set. It is for the chart's tests only: it replaces what the chart's
+safety checks read from the cluster (claims, workloads, pods), so they can't protect your data.
+Remove it from your values (with --reuse-values: --set zzTestOnlyLookups=null).
+{{- end }}

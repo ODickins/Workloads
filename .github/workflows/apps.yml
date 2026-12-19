@@ -192,7 +192,8 @@ jobs:
           $range = if ($previous) { "$previous..$tag" } else { $tag }
           $changes = git log --format='- %s (%h)' $range -- "app/$env:APP"
           $imageRow = if ('${{ steps.v.outputs.has_image }}' -eq 'true') { "``${{ steps.v.outputs.image }}:${{ steps.v.outputs.app_version }}``" }
-                      else { "upstream images pinned in the chart's values.yaml (app ${{ steps.v.outputs.app_version }})" }
+                      elseif (Select-String -Path "app/$env:APP/chart/values.yaml" -Pattern '^\s*(image|repository):' -Quiet) { "upstream images pinned in the chart's values.yaml (app ${{ steps.v.outputs.app_version }})" }
+                      else { "none: the chart deploys only the resources in your values" }
           $notes = @"
           ## $env:APP ${{ steps.v.outputs.chart_version }}
 

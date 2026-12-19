@@ -224,6 +224,25 @@ wildcard DNS name and certificate.
   runs one pod (`Recreate`). For failover between nodes use `workload.kind: Singleton`
   (see the [repo README](../../README.md#conventions)). This chart is not a replicated
   SeaweedFS cluster: back up the volume.
+- **Singleton storage:** the claim `seaweedfs-data` (or the `existingClaim`) becomes
+  the Singleton's `spec.storage` entry, mounted at `/data`; `persistence.*` and
+  `workload.pvcRetentionWhenDeleted` map onto it as described in the
+  [repo README](../../README.md#singleton-storage). The operator mounts the claim into every
+  container of the pod, so with a Singleton the `s3` container, which only talks to the filer
+  and never needs the data, gets it too: the chart mounts it read-only there. `server` and
+  `admin` use it as with the other kinds. For a new install on storage that supports it,
+  `persistence.accessModes: [ReadWriteOncePod]` also keeps any other pod off the claim.
+- **Switching `workload.kind`** on an installed release: stop the old pod first and wait until
+  it is gone. Deployment → Singleton: label the claim once the old pod is gone (the operator
+  won't use it otherwise; the Singleton waits with `ClaimNameConflict`):
+  ```powershell
+  kubectl -n seaweedfs label pvc seaweedfs-data odickins.github.io/singleton=seaweedfs
+  ```
+  Singleton → Deployment: set `persistence.data.existingClaim: seaweedfs-data` (Helm won't
+  adopt a claim it didn't make). With `pvcRetentionWhenDeleted: Delete` the chart refuses this
+  while the Singleton owns the claim: upgrade once more as a Singleton with `Retain` first. A
+  StatefulSet's claim (`data-seaweedfs-0`) moves the same way, with `existingClaim`. Details:
+  [repo README](../../README.md#switching-an-installed-release-to-or-from-singleton).
 - **Volume size limit:** SeaweedFS stores objects in volume files and gives each bucket its
   own. With `server.volumeSizeLimitMB: 0` the limit is chosen at first start from the size of
   the filesystem behind `/data` (size / 100, 64-1024 MiB, like `weed mini`) and then kept, so a

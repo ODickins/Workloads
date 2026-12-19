@@ -33,6 +33,9 @@
                 CA: checks that the frontend uses TLS and the certificate too.
       cnpg      the same database through a CloudNativePG-style Secret (separate keys).
     Plus: database check failures (credentials, URIs, TLS, hooks), and chart rendering checks.
+    The chart's cluster guards (workload.kind switches, claim handover) are tested without a
+    cluster: their helm lookups are fed fake objects through the chart's test-only value
+    zzTestOnlyLookups.
 
     Needs: Docker, helm, Pester 5+ (Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser).
 
@@ -187,8 +190,8 @@ BeforeAll {
 
     # --- Chart rendering ---
 
-    function Invoke-Helm([string[]]$Set = @(), [string]$Release = 't') {
-        $a = @('template', $Release, $Chart)
+    function Invoke-Helm([string[]]$Set = @(), [string]$Release = 't', [string[]]$Extra = @()) {
+        $a = @('template', $Release, $Chart) + $Extra
         foreach ($s in $Set) { $a += @('--set', $s) }
         $out = helm @a 2>&1
         $text = Join-Output $out
@@ -1558,6 +1561,28 @@ Describe 'Chart' {
     BeforeAll {
         $script:Default = Invoke-Helm
         function Get-Rendered([string[]]$Set = @(), [string]$Release = 't') { Invoke-Helm $Set $Release }
+        # Keys rendered without a value ("key:" with nothing under it), as "line: text". Kubernetes
+        # reads them as null, which a CRD refuses under server-side apply. Block scalar bodies
+        # (scripts, config files) are skipped.
+        function Get-NullKeys([string]$Text) {
+            $lines = $Text -split "`r?`n"
+            $block = -1
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                $l = $lines[$i]
+                $ind = $l.Length - $l.TrimStart().Length
+                if ($block -ge 0) { if ($l.Trim() -eq '' -or $ind -gt $block) { continue } else { $block = -1 } }
+                if ($l -match '^\s*(- )?[^\s#].*:\s*[|>][+-]?\s*$') { $block = $ind; continue }
+                if ($l -notmatch '^(?<ind>\s*)(?<dash>- )?(?<key>[^\s#-][^#]*?):\s*$') { continue }
+                $col = $Matches.ind.Length + "$($Matches.dash)".Length
+                $j = $i + 1
+                while ($j -lt $lines.Count -and ($lines[$j].Trim() -eq '' -or $lines[$j].TrimStart().StartsWith('#'))) { $j++ }
+                $next = if ($j -lt $lines.Count) { $lines[$j] } else { '---' }
+                $nind = $next.Length - $next.TrimStart().Length
+                if ($next.StartsWith('---') -or $nind -lt $col -or ($nind -eq $col -and -not $next.TrimStart().StartsWith('- '))) {
+                    "$($i + 1): $($l.Trim())"
+                }
+            }
+        }
     }
 
     It 'renders with defaults' {
@@ -1667,8 +1692,23 @@ Describe 'Chart' {
         switch ($Kind) {
             'Deployment'  { $r.Text | Should -Match 'kind: PersistentVolumeClaim'; $pg | Should -Match 'claimName: t-zabbix-postgresql-data' }
             'StatefulSet' { $pg | Should -Match 'volumeClaimTemplates:'; $pg | Should -Match 'whenDeleted: Retain'; $r.Text | Should -Not -Match 'kind: PersistentVolumeClaim' }
-            'Singleton'   { $pg | Should -Match 'volumeClaims:'; $pg | Should -Not -Match 'strategy:'; $srv | Should -Not -Match 'volumeClaims:' }
+            'Singleton'   {
+                $pg | Should -Match '(?m)^  storage:$'; $pg | Should -Not -Match 'strategy:'
+                $srv | Should -Not -Match '(?m)^  storage:'
+                $r.Text | Should -Not -Match 'volumeClaims|persistentVolumeClaimRetentionPolicy|kind: PersistentVolumeClaim'
+            }
         }
+    }
+
+    It 'renders no null values as <_>' -ForEach 'Deployment', 'StatefulSet', 'Singleton' {
+        foreach ($set in @(@(), @('database.bundled.persistence.enabled=false', 'admin.setPassword=false'),
+                @('snmptraps.enabled=true', 'javaGateway.enabled=true', 'podAnnotations.a=b'),
+                @('database.mode=external', 'database.external.existingSecret=s', 'agent.enabled=false'))) {
+            $r = Get-Rendered (@("workload.kind=$_") + $set)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty -Because ($set -join ' ')
+        }
+        Get-NullKeys "a:`n  b:`nc: 1`n" | Should -Be '2: b:'   # the check itself works
     }
 
     It 'gives StatefulSets headless Services as serviceName' {
@@ -1712,7 +1752,123 @@ Describe 'Chart' {
         $pg = Get-Manifest $r.Docs 'Singleton' 't-zabbix-postgresql'
         $pg.spec.nodeLossRecovery.enabled | Should -Be 'true'
         $pg.spec.nodeLossRecovery.timeoutSeconds | Should -Be '60'
-        $pg.spec.persistentVolumeClaimRetentionPolicy.whenDeleted | Should -Be 'Delete'
+        $pg.spec.storage[0].retainOnDelete | Should -Be 'false'
+        $srv = Get-Manifest $r.Docs 'Singleton' 't-zabbix-server'
+        $srv.spec.nodeLossRecovery.enabled | Should -Be 'true'
+        foreach ($w in $pg, $srv) {
+            @($w.spec.Keys) | Should -Not -Contain 'persistentVolumeClaimRetentionPolicy'
+            @($w.spec.Keys) | Should -Not -Contain 'volumeClaims'
+        }
+    }
+
+    It 'gives the database Singleton its claim as a storage entry (<Retention>)' -ForEach @(
+        @{ Retention = 'Retain'; Keep = 'true' }, @{ Retention = 'Delete'; Keep = 'false' }
+    ) {
+        $r = Get-Rendered @('workload.kind=Singleton', "workload.pvcRetentionWhenDeleted=$Retention",
+            'database.bundled.persistence.size=20Gi', 'database.bundled.persistence.storageClassName=fast',
+            'database.bundled.persistence.annotations.backup=daily')
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $pg = Get-Manifest $r.Docs 'Singleton' 't-zabbix-postgresql'
+        @($pg.spec.storage).Count | Should -Be 1
+        $s = $pg.spec.storage[0]
+        @($s.Keys) -join ',' | Should -Be 'name,size,mountPath,retainOnDelete,accessModes,storageClassName,annotations'
+        $s.name | Should -Be 'data'   # claim t-zabbix-postgresql-data, as with a Deployment
+        $s.size | Should -Be '20Gi'
+        $s.mountPath | Should -Be '/var/lib/postgresql'
+        $s.retainOnDelete | Should -Be $Keep
+        # Always explicit: the operator's default (ReadWriteOncePod) would not match older claims.
+        @($s.accessModes) -join ',' | Should -Be 'ReadWriteOnce'
+        $s.storageClassName | Should -Be 'fast'
+        $s.annotations.backup | Should -Be 'daily'
+        # The operator adds the pod volume; the template must not declare one of the same name.
+        @($pg.spec.template.spec.volumes | ForEach-Object { $_.name }) | Should -Not -Contain 'data'
+        # It mounts the claim into every container: postgresql is the only one, and its own
+        # mount at mountPath is kept as written.
+        @(Get-PodContainers $pg | ForEach-Object { $_.name }) -join ',' | Should -Be 'postgresql'
+        $m = @((Get-ContainerSpec $pg 'postgresql').Container.volumeMounts | Where-Object { $_.name -eq 'data' })
+        @($m | ForEach-Object { $_.mountPath }) -join ',' | Should -Be $s.mountPath
+        # The server pod has no claims.
+        @((Get-Manifest $r.Docs 'Singleton' 't-zabbix-server').spec.Keys) | Should -Not -Contain 'storage'
+    }
+
+    It 'takes over database.bundled.persistence.existingClaim with claimName' {
+        $r = Get-Rendered @('workload.kind=Singleton', 'database.bundled.persistence.existingClaim=data-t-zabbix-postgresql-0',
+            'database.bundled.persistence.accessModes={ReadWriteOncePod}')
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $s = (Get-Manifest $r.Docs 'Singleton' 't-zabbix-postgresql').spec.storage[0]
+        @($s.Keys) -join ',' | Should -Be 'name,size,mountPath,retainOnDelete,accessModes,claimName'
+        $s.claimName | Should -Be 'data-t-zabbix-postgresql-0'
+        $s.retainOnDelete | Should -Be 'true'
+        $s.size | Should -Be '10Gi'
+        @($s.accessModes) -join ',' | Should -Be 'ReadWriteOncePod'
+    }
+
+    It 'renders no storage for a Singleton without persistence or with an external database' {
+        $r = Get-Rendered @('workload.kind=Singleton', 'database.bundled.persistence.enabled=false')
+        $pg = Get-Manifest $r.Docs 'Singleton' 't-zabbix-postgresql'
+        @($pg.spec.Keys) | Should -Not -Contain 'storage'
+        ($pg.spec.template.spec.volumes | Where-Object { $_.name -eq 'data' }).Keys | Should -Contain 'emptyDir'
+        $r = Get-Rendered @('workload.kind=Singleton', 'database.mode=external', 'database.external.existingSecret=pg-app')
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        @((Get-Manifest $r.Docs 'Singleton' 't-zabbix-server').spec.Keys) | Should -Not -Contain 'storage'
+        $r.Text | Should -Not -Match 'volumeClaims|persistentVolumeClaimRetentionPolicy'
+    }
+
+    # The guards that look at the cluster (zabbix.validateKindSwitch, zabbix.validateClaimHandover).
+    # helm template has no cluster: their lookups are fed by the chart's test-only value
+    # zzTestOnlyLookups (see zabbix.lookup), as a cluster would answer.
+    Context 'cluster guards' {
+        BeforeAll {
+            # Renders with these objects "in the cluster" (key: apiVersion/kind/namespace/name).
+            function Get-WithCluster([hashtable]$Objects, [string[]]$Set = @()) {
+                $f = Join-Path $TestDrive "lookups-$([guid]::NewGuid().ToString('N')).json"
+                @{ zzTestOnlyLookups = $Objects } | ConvertTo-Json -Depth 20 | Set-Content $f
+                Invoke-Helm $Set 't' @('-f', $f, '--api-versions', 'odickins.github.io/v1/Singleton')
+            }
+        }
+
+        It 'refuses <Why>' -ForEach @(
+            @{ Why = 'StatefulSet, but the PersistentVolumeClaim t-zabbix-postgresql-data'; Set = @('workload.kind=StatefulSet')
+               Objects = @{ 'v1/PersistentVolumeClaim/default/t-zabbix-postgresql-data' = @{ metadata = @{ name = 'x' } } } }
+            @{ Why = 'Singleton, but the PersistentVolumeClaim data-t-zabbix-postgresql-0'; Set = @('workload.kind=Singleton')
+               Objects = @{ 'v1/PersistentVolumeClaim/default/data-t-zabbix-postgresql-0' = @{ metadata = @{ name = 'x' } } } }
+            @{ Why = 'the StatefulSet t-zabbix-postgresql still runs'; Set = @('database.bundled.persistence.existingClaim=data-t-zabbix-postgresql-0')
+               Objects = @{ 'apps/v1/StatefulSet/default/t-zabbix-postgresql' = @{ spec = @{ replicas = 1 } } } }
+            @{ Why = 'deletes its claims when it is deleted'; Set = @('database.bundled.persistence.existingClaim=data-t-zabbix-postgresql-0')
+               Objects = @{ 'apps/v1/StatefulSet/default/t-zabbix-postgresql' = @{ spec = @{ replicas = 0; persistentVolumeClaimRetentionPolicy = @{ whenDeleted = 'Delete' } } } } }
+            @{ Why = 'the Deployment t-zabbix-postgresql still runs'; Set = @('workload.kind=Singleton', 'database.bundled.persistence.existingClaim=t-zabbix-postgresql-data')
+               Objects = @{ 'apps/v1/Deployment/default/t-zabbix-postgresql' = @{ spec = @{ replicas = 1 } } } }
+            @{ Why = 'the Singleton t-zabbix-postgresql is not suspended'; Set = @('database.bundled.persistence.existingClaim=t-zabbix-postgresql-data')
+               Objects = @{ 'odickins.github.io/v1/Singleton/default/t-zabbix-postgresql' = @{ spec = @{ template = @{} } } } }
+            @{ Why = 'the database pod old-pg-0 of the previous workload still exists'; Set = @('database.bundled.persistence.existingClaim=data-t-zabbix-postgresql-0')
+               Objects = @{ 'v1/Pod/default/' = @{ items = @(@{ metadata = @{ name = 'old-pg-0'; labels = @{ 'app.kubernetes.io/instance' = 't'; 'app.kubernetes.io/component' = 'postgresql' }
+                   ownerReferences = @(@{ kind = 'StatefulSet'; name = 'x'; uid = 'u' }) } }) } } }
+            @{ Why = 'PersistentVolumeClaim t-zabbix-postgresql-data is owned by the Singleton t-zabbix-postgresql'; Set = @('database.bundled.persistence.existingClaim=t-zabbix-postgresql-data')
+               Objects = @{ 'v1/PersistentVolumeClaim/default/t-zabbix-postgresql-data' = @{ metadata = @{ name = 't-zabbix-postgresql-data'
+                   ownerReferences = @(@{ apiVersion = 'odickins.github.io/v1'; kind = 'Singleton'; name = 't-zabbix-postgresql'; uid = 'u' }) } } } }
+        ) {
+            $r = Get-WithCluster $Objects $Set
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match ([regex]::Escape($Why))
+        }
+
+        It 'allows <What>' -ForEach @(
+            @{ What = 'Deployment -> Singleton on the same claim (the operator waits for the label)'; Set = @('workload.kind=Singleton')
+               Objects = @{ 'v1/PersistentVolumeClaim/default/t-zabbix-postgresql-data' = @{ metadata = @{ name = 'x' } } } }
+            @{ What = 'Singleton -> Deployment once suspended and the claim released'; Set = @('database.bundled.persistence.existingClaim=t-zabbix-postgresql-data')
+               Objects = @{ 'odickins.github.io/v1/Singleton/default/t-zabbix-postgresql' = @{ spec = @{ suspend = $true } }
+                            'v1/PersistentVolumeClaim/default/t-zabbix-postgresql-data' = @{ metadata = @{ name = 'x' } } } }
+            @{ What = 'StatefulSet -> Singleton once scaled down, its pod gone'; Set = @('workload.kind=Singleton', 'database.bundled.persistence.existingClaim=data-t-zabbix-postgresql-0')
+               Objects = @{ 'apps/v1/StatefulSet/default/t-zabbix-postgresql' = @{ spec = @{ replicas = 0 } }
+                            'v1/Pod/default/' = @{ items = @(@{ metadata = @{ name = 't-zabbix-postgresql'; labels = @{ 'app.kubernetes.io/instance' = 't'; 'app.kubernetes.io/component' = 'postgresql' }
+                   ownerReferences = @(@{ kind = 'Singleton'; name = 'x'; uid = 'u' }) } }) } } }
+            @{ What = 'an upgrade that stays a Singleton with a Singleton-owned claim'; Set = @('workload.kind=Singleton', 'database.bundled.persistence.existingClaim=t-zabbix-postgresql-data')
+               Objects = @{ 'v1/PersistentVolumeClaim/default/t-zabbix-postgresql-data' = @{ metadata = @{ name = 'x'
+                   ownerReferences = @(@{ apiVersion = 'odickins.github.io/v1'; kind = 'Singleton'; name = 't-zabbix-postgresql'; uid = 'u' }) } } } }
+        ) {
+            $r = Get-WithCluster $Objects $Set
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+        }
     }
 
     It 'renders the bundled database mode' {
@@ -1811,6 +1967,7 @@ Describe 'Chart' {
         @{ Set = @('database.bundled.username=Bad-Name'); Why = 'lowercase identifier' }
         @{ Set = @('database.bundled.username=postgres'); Why = 'must not be postgres' }
         @{ Set = @('workload.kind=StatefulSet', 'database.bundled.persistence.existingClaim=x'); Why = 'not supported with StatefulSet' }
+        @{ Set = @('workload.kind=Singleton', 'workload.pvcRetentionWhenDeleted=Delete', 'database.bundled.persistence.existingClaim=x'); Why = 'would delete that claim with the Singleton' }
         @{ Set = @('database.schema=a;b'); Why = 'plain identifier' }
         @{ Set = @('dbInit.timeoutSeconds=soon'); Why = 'whole number of seconds' }
         @{ Set = @('ingress.enabled=true'); Why = 'ingress.host is required' }
@@ -1832,6 +1989,7 @@ Describe 'Chart' {
         @{ Set = @('snmptraps.enabled=true', 'snmptraps.service.type=LoadBalancer'); Why = 'new traps are lost' }
         @{ Set = @('server.enableGlobalScripts=true'); Why = 'enableGlobalScripts is true' }
         @{ Set = @('database.bundled.persistence.existingClaim=old-data'); Why = 'helm rollback' }
+        @{ Set = @('zzTestOnlyLookups.x=1'); Why = 'zzTestOnlyLookups is set' }
     ) {
         $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default')
         foreach ($s in $Set) { $a += @('--set', $s) }

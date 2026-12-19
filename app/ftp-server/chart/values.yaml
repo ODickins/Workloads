@@ -4,11 +4,16 @@ workload:
   kind: Deployment
   # Empty = default for the kind: apps/v1 (Deployment, StatefulSet), odickins.github.io/v1 (Singleton)
   apiVersion: ""
-  # Singleton only (https://github.com/ODickins/SingletonOperator)
+  # Singleton only (https://github.com/ODickins/SingletonOperator v1 with spec.storage). The
+  # operator creates the claims (<workload>-<name>) and mounts each one into every container
+  # and init container of the pod. A claim made by another kind is only used once labelled
+  # for the Singleton (repo README: Singleton storage).
   singleton:
     # {} = operator default. e.g. { enabled: true, timeoutSeconds: 60 }
     nodeLossRecovery: {}
   # StatefulSet + Singleton: Retain | Delete claims when the workload is deleted
+  # (Singleton: the storage entries' retainOnDelete true | false). Delete can't be combined
+  # with an existingClaim for a Singleton.
   pvcRetentionWhenDeleted: Retain
 
 image:
@@ -104,6 +109,9 @@ extraEnv: []
 persistence:
   enabled: true
   storageClassName: ""
+  # Always set on the claims. [ReadWriteOncePod] also keeps any second pod (debug pod, backup
+  # job) on the same node off the claim; it needs storage that supports it (most CSI drivers)
+  # and applies to new claims only: an existing claim's access modes can't change.
   accessModes: [ReadWriteOnce]
   annotations: {}
   # SQLite database + SFTP host keys. Separate from data so full user storage can't break the database.

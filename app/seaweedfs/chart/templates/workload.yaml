@@ -47,22 +47,14 @@ spec:
   nodeLossRecovery:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: {{ .Values.workload.pvcRetentionWhenDeleted }}
   {{- if .Values.persistence.enabled }}
-  volumeClaims:
+  {{- $paths := include "seaweedfs.mountPaths" . | fromYaml }}
+  # Claim {{ $fullname }}-data (or existingClaim), mounted in every container:
+  # server and admin use it, s3 mounts it read-only. The operator adds the pod volume, so the
+  # template has none for it.
+  storage:
     {{- range $name, $c := $claims }}
-    - metadata:
-        name: {{ $name }}
-        {{- with $.Values.persistence.annotations }}
-        annotations:
-          {{- toYaml . | nindent 10 }}
-        {{- end }}
-      {{- with $c.existingClaim }}
-      claimName: {{ . }}
-      {{- end }}
-      spec:
-        {{- include "seaweedfs.pvcSpec" (dict "root" $ "size" $c.size) | nindent 8 }}
+    {{- include "seaweedfs.singletonStorage" (dict "root" $ "name" $name "claim" $c "mountPath" (get $paths $name)) | nindent 4 }}
     {{- end }}
   {{- end }}
   template:
