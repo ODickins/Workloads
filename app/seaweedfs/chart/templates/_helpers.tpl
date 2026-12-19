@@ -95,10 +95,49 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if and (eq $kind "Singleton") (eq .Values.workload.pvcRetentionWhenDeleted "Delete") .Values.persistence.data.existingClaim }}
 {{- fail "pvcRetentionWhenDeleted: Delete with an existingClaim would delete that claim with the Singleton" }}
 {{- end }}
+{{- include "seaweedfs.validateOwnedClaim" . }}
 {{- if and .Values.admin.enabled (not .Values.admin.existingSecret) (not .Values.admin.username) }}{{ fail "admin.username must not be empty" }}{{ end }}
 {{- if and .Values.ingress.s3.enabled (not .Values.ingress.s3.host) }}{{ fail "ingress.s3.host is required" }}{{ end }}
 {{- if and .Values.ingress.admin.enabled (not .Values.admin.enabled) }}{{ fail "ingress.admin needs admin.enabled" }}{{ end }}
 {{- if and .Values.ingress.admin.enabled (not .Values.ingress.admin.host) }}{{ fail "ingress.admin.host is required" }}{{ end }}
+{{- end }}
+
+{{/* helm lookup for the cluster-state guard (ownedClaimGuard), as JSON (an empty map when the object is
+     missing or there is no cluster, as with helm template). Call with
+     (dict "root" $ "apiVersion" <a> "kind" <k> "ns" <namespace> "name" <name, "" = list>).
+     The chart's tests have no cluster: they set the undocumented value
+     zzTestOnlyLookups."<apiVersion>/<kind>/<namespace>/<name>" to stand in for the cluster's answer.
+     Never set it in a real install: it hides the real objects from the guards. */}}
+{{- define "seaweedfs.lookup" -}}
+{{- $fake := .root.Values.zzTestOnlyLookups | default dict }}
+{{- $key := printf "%s/%s/%s/%s" .apiVersion .kind .ns .name }}
+{{- if hasKey $fake $key }}
+{{- toJson (get $fake $key) }}
+{{- else }}
+{{- toJson (lookup .apiVersion .kind .ns .name) }}
+{{- end }}
+{{- end }}
+
+{{/* Switching from a Singleton to another kind with an existingClaim: a claim the Singleton owns
+     (retainOnDelete: false, from pvcRetentionWhenDeleted: Delete) has an owner reference to it,
+     and Helm deletes the Singleton with the kind change, so Kubernetes would delete the claim,
+     and the data, with it. Refuse. Needs cluster access (helm lookup): renders without it
+     (helm template, --dry-run=client) skip the check. */}}
+{{- define "seaweedfs.validateOwnedClaim" -}}
+{{- if and .Values.persistence.enabled (ne (include "seaweedfs.kind" .) "Singleton") }}
+{{- range $name := list "data" }}
+{{- $claim := get (get $.Values.persistence $name) "existingClaim" }}
+{{- if $claim }}
+{{- with (include "seaweedfs.lookup" (dict "root" $ "apiVersion" "v1" "kind" "PersistentVolumeClaim" "ns" $.Release.Namespace "name" $claim) | fromJson) }}
+{{- range (dig "metadata" "ownerReferences" list .) }}
+{{- if eq .kind "Singleton" }}
+{{- fail (printf "the PersistentVolumeClaim %s is owned by the Singleton %s (workload.pvcRetentionWhenDeleted: Delete): upgrading deletes that Singleton, and Kubernetes would delete the claim, and the data, with it. First upgrade once more with the previous values (workload.kind=Singleton, no existingClaim) and workload.pvcRetentionWhenDeleted=Retain; the operator then removes the owner reference (this prints nothing once it has: kubectl -n %s get pvc %s -o jsonpath='{.metadata.ownerReferences}')." $claim .name $.Release.Namespace $claim) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 
 {{/* PVC spec. Call with (dict "root" $ "size" "10Gi"). */}}
@@ -116,6 +155,38 @@ resources:
 {{/* Claims as name -> values, for the loops in workload.yaml and pvc.yaml. */}}
 {{- define "seaweedfs.claims" -}}
 {{- toYaml (dict "data" .Values.persistence.data) }}
+{{- end }}
+
+{{/* Where the containers mount each claim, as name -> path. */}}
+{{- define "seaweedfs.mountPaths" -}}
+{{- toYaml (dict "data" "/data") }}
+{{- end }}
+
+{{/* One Singleton spec.storage entry. The operator creates the claim <singleton>-<name> (or
+     uses claimName), adds the pod volume <name> and mounts it at mountPath in every container
+     and init container. It uses an existing claim only if that claim is labelled
+     odickins.github.io/singleton=<singleton> (e.g. one left by a Deployment of the same name).
+     accessModes is always set: an omitted one means ReadWriteOncePod to the operator, which
+     claims made by an older operator (ReadWriteOnce) would then report as ClaimSpecDiffers.
+     Call with (dict "root" $ "name" <name> "claim" <persistence.<name>> "mountPath" <path>). */}}
+{{- define "seaweedfs.singletonStorage" -}}
+{{- $p := .root.Values.persistence -}}
+- name: {{ .name }}
+  size: {{ toString .claim.size | quote }}
+  mountPath: {{ .mountPath }}
+  retainOnDelete: {{ ne .root.Values.workload.pvcRetentionWhenDeleted "Delete" }}
+  accessModes:
+    {{- toYaml $p.accessModes | nindent 4 }}
+  {{- with $p.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  {{- with .claim.existingClaim }}
+  claimName: {{ . }}
+  {{- end }}
+  {{- with $p.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- end }}
 
 {{/* Settings shared by every container. Call with (dict "root" $ "resources" <map>). */}}
@@ -140,7 +211,8 @@ resources:
 {{- end }}
 {{- end }}
 
-{{/* Pod template (metadata + spec). PVC volumes are added here only for Deployment or when persistence is off. */}}
+{{/* Pod template (metadata + spec). PVC volumes are added here only for Deployment or when persistence is off
+     (StatefulSet and Singleton add their own, named like the claims). */}}
 {{- define "seaweedfs.podTemplate" -}}
 {{- $kind := include "seaweedfs.kind" . -}}
 {{- include "seaweedfs.validate" . -}}
@@ -199,6 +271,7 @@ spec:
         periodSeconds: 20
         failureThreshold: 3
       volumeMounts:
+        {{- /* /data: keep in step with seaweedfs.mountPaths (the Singleton's storage entry). */}}
         - name: data
           mountPath: /data
         - name: tmp-server
@@ -232,6 +305,15 @@ spec:
         periodSeconds: 20
         failureThreshold: 3
       volumeMounts:
+        {{- if and (eq $kind "Singleton") .Values.persistence.enabled }}
+        {{- /* A Singleton mounts its storage into every container, this one included, though
+               the S3 gateway only talks to the filer over loopback and never needs the data.
+               Read-only here, so the internet-facing container can't change the data even if
+               it is compromised (the operator keeps this mount as written). */}}
+        - name: data
+          mountPath: /data
+          readOnly: true
+        {{- end }}
         - name: tmp-s3
           mountPath: /tmp
         {{- if .Values.tls.s3 }}

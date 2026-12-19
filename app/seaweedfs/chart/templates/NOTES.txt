@@ -43,3 +43,9 @@ WARNING: ingress.{{ $name }} has no tls entry. Unless your ingress controller ad
 {{ if eq $name "admin" }}the admin password{{ else }}object data{{ end }} travels over plain HTTP.
 {{- end }}
 {{- end }}
+{{- if .Values.zzTestOnlyLookups }}
+
+WARNING: zzTestOnlyLookups is set. It is for the chart's tests only: it replaces what the chart's
+safety checks read from the cluster (claims, workloads, pods), so they can't protect your data.
+Remove it from your values (with --reuse-values: --set zzTestOnlyLookups=null).
+{{- end }}

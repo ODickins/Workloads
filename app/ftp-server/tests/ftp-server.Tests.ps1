@@ -13,7 +13,10 @@
 
     Covered: container hardening, ftp-user (add/list/passwd/groups/del/group/ban), group folder
     sharing, isolation between users and groups (incl. path traversal), password reset,
-    group changes, deletion, brute-force protection, and state surviving a restart.
+    group changes, deletion, brute-force protection, state surviving a restart, and the
+    chart's workload kinds (Singleton storage entries). The chart's cluster guard (a claim owned by
+    a Singleton) is tested without a cluster: its helm lookup is fed fake objects through the
+    chart's test-only value zzTestOnlyLookups.
 
     Needs: Docker, helm, Pester 5+ (Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser).
 
@@ -524,5 +527,202 @@ Describe 'Restart' {
 
     It 'still keeps the admin password out of the environment' {
         docker exec $Server sh -c "tr '\0' '\n' < /proc/1/environ" | Should -Not -Match 'ADMIN_PASSWORD'
+    }
+}
+
+Describe 'Chart' {
+    BeforeAll {
+        function Get-Rendered([string[]]$Set = @(), [string]$Values) {
+            $a = @('template', 't', "$Root/chart")
+            foreach ($x in $Set) { $a += @('--set', $x) }
+            if ($Values) { $a += @('-f', $Values) }
+            $out = helm @a 2>&1
+            [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = ((@($out) | ForEach-Object { "$_" }) -join "`n") }
+        }
+        # Raw text of the one document of this kind.
+        function Get-Doc([string]$Text, [string]$Kind) {
+            $d = @(($Text -split '(?m)^---\s*$') | Where-Object { $_ -match "(?m)^kind: $Kind\s*$" })
+            $d.Count | Should -Be 1 -Because "one $Kind"
+            $d[0]
+        }
+        # The lines indented below the line $Line (matched in full), joined with LF; $null if absent.
+        function Get-Block([string]$Doc, [string]$Line) {
+            $lines = $Doc -split "`r?`n"
+            $i = [array]::IndexOf($lines, $Line)
+            if ($i -lt 0) { return $null }
+            $ind = $Line.Length - $Line.TrimStart().Length
+            $out = foreach ($l in $lines[($i + 1)..($lines.Count - 1)]) {
+                if ($l.Trim() -and ($l.Length - $l.TrimStart().Length) -le $ind) { break }
+                $l
+            }
+            ($out -join "`n").TrimEnd()
+        }
+        function Get-Storage([string[]]$Set = @()) {
+            $r = Get-Rendered (@('workload.kind=Singleton') + $Set)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-Block (Get-Doc $r.Text 'Singleton') '  storage:'
+        }
+        function Format-Expected([string]$s) { ($s -replace "`r", '').TrimEnd() }
+        # Keys rendered without a value ("key:" with nothing under it), as "line: text". Kubernetes
+        # reads them as null, which a CRD refuses under server-side apply. Block scalar bodies
+        # (scripts, config files) are skipped.
+        function Get-NullKeys([string]$Text) {
+            $lines = $Text -split "`r?`n"
+            $block = -1
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                $l = $lines[$i]
+                $ind = $l.Length - $l.TrimStart().Length
+                if ($block -ge 0) { if ($l.Trim() -eq '' -or $ind -gt $block) { continue } else { $block = -1 } }
+                if ($l -match '^\s*(- )?[^\s#].*:\s*[|>][+-]?\s*$') { $block = $ind; continue }
+                if ($l -notmatch '^(?<ind>\s*)(?<dash>- )?(?<key>[^\s#-][^#]*?):\s*$') { continue }
+                $col = $Matches.ind.Length + "$($Matches.dash)".Length
+                $j = $i + 1
+                while ($j -lt $lines.Count -and ($lines[$j].Trim() -eq '' -or $lines[$j].TrimStart().StartsWith('#'))) { $j++ }
+                $next = if ($j -lt $lines.Count) { $lines[$j] } else { '---' }
+                $nind = $next.Length - $next.TrimStart().Length
+                if ($next.StartsWith('---') -or $nind -lt $col -or ($nind -eq $col -and -not $next.TrimStart().StartsWith('- '))) {
+                    "$($i + 1): $($l.Trim())"
+                }
+            }
+        }
+    }
+
+    It 'renders no null values as <_>' -ForEach 'Deployment', 'StatefulSet', 'Singleton' {
+        foreach ($set in @(@(), @('persistence.enabled=false'), @('ftps.enabled=false', 'sftp.enabled=true'),
+                @('persistence.data.existingClaim=x', 'persistence.state.existingClaim=y'))) {
+            if ($_ -eq 'StatefulSet' -and $set -match 'existingClaim') { continue }
+            $r = Get-Rendered (@("workload.kind=$_") + $set)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty -Because ($set -join ' ')
+        }
+        Get-NullKeys "a:`n  b:`nc: 1`n" | Should -Be '2: b:'   # the check itself works
+    }
+
+    It 'renders as <_>' -ForEach 'Deployment', 'StatefulSet', 'Singleton' {
+        $r = Get-Rendered "workload.kind=$_"
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Match "(?m)^kind: $_$"
+    }
+
+    It 'gives a Singleton both claims as storage entries, mounted where sftpgo mounts them' {
+        Get-Storage | Should -Be (Format-Expected @'
+    - name: data
+      size: "10Gi"
+      mountPath: /srv/sftpgo
+      retainOnDelete: true
+      accessModes:
+        - ReadWriteOnce
+    - name: state
+      size: "1Gi"
+      mountPath: /var/lib/sftpgo
+      retainOnDelete: true
+      accessModes:
+        - ReadWriteOnce
+'@)
+        # sftpgo, the only container, mounts each claim at its entry's mountPath (kept as written).
+        $doc = Get-Doc (Get-Rendered 'workload.kind=Singleton').Text 'Singleton'
+        Get-Block $doc '      initContainers:' | Should -BeNullOrEmpty
+        $mounts = Get-Block $doc '          volumeMounts:'
+        $mounts | Should -Match '(?m)^\s+- name: state\n\s+mountPath: /var/lib/sftpgo$'
+        $mounts | Should -Match '(?m)^\s+- name: data\n\s+mountPath: /srv/sftpgo$'
+        ([regex]::Matches((Get-Block $doc '      containers:'), '(?m)^        - name: ')).Count | Should -Be 1 -Because 'sftpgo is the only container'
+    }
+
+    It 'maps the persistence values onto the storage entries' {
+        Get-Storage 'workload.pvcRetentionWhenDeleted=Delete', 'persistence.storageClassName=fast',
+            'persistence.accessModes={ReadWriteOncePod}', 'persistence.annotations.backup=daily',
+            'persistence.data.size=50Gi', 'persistence.state.size=2Gi' | Should -Be (Format-Expected @'
+    - name: data
+      size: "50Gi"
+      mountPath: /srv/sftpgo
+      retainOnDelete: false
+      accessModes:
+        - ReadWriteOncePod
+      storageClassName: fast
+      annotations:
+        backup: daily
+    - name: state
+      size: "2Gi"
+      mountPath: /var/lib/sftpgo
+      retainOnDelete: false
+      accessModes:
+        - ReadWriteOncePod
+      storageClassName: fast
+      annotations:
+        backup: daily
+'@)
+    }
+
+    It 'takes over existing claims with claimName' {
+        Get-Storage 'persistence.data.existingClaim=old-data', 'persistence.state.existingClaim=old-state' | Should -Be (Format-Expected @'
+    - name: data
+      size: "10Gi"
+      mountPath: /srv/sftpgo
+      retainOnDelete: true
+      accessModes:
+        - ReadWriteOnce
+      claimName: old-data
+    - name: state
+      size: "1Gi"
+      mountPath: /var/lib/sftpgo
+      retainOnDelete: true
+      accessModes:
+        - ReadWriteOnce
+      claimName: old-state
+'@)
+    }
+
+    It 'leaves the claim volumes to the operator and drops the old API' {
+        $r = Get-Rendered 'workload.kind=Singleton', 'workload.pvcRetentionWhenDeleted=Delete'
+        $doc = Get-Doc $r.Text 'Singleton'
+        $vols = [regex]::Matches((Get-Block $doc '      volumes:'), '(?m)^        - name: (\S+)$') | ForEach-Object { $_.Groups[1].Value }
+        $vols | Should -Not -Contain 'data'
+        $vols | Should -Not -Contain 'state'
+        $vols | Should -Contain 'tmp'
+        $r.Text | Should -Not -Match 'volumeClaims|persistentVolumeClaimRetentionPolicy|kind: PersistentVolumeClaim'
+    }
+
+    It 'uses emptyDir and no storage without persistence' {
+        $doc = Get-Doc (Get-Rendered 'workload.kind=Singleton', 'persistence.enabled=false').Text 'Singleton'
+        $doc | Should -Not -Match '(?m)^  storage:'
+        Get-Block $doc '      volumes:' | Should -Match '- name: data\n\s+emptyDir: \{\}'
+    }
+
+
+    # helm template has no cluster: the guard's lookup is fed by the chart's test-only value
+    # zzTestOnlyLookups (see ftp-server.lookup), as a cluster would answer.
+    It 'refuses to leave a Singleton that owns an existingClaim' {
+        function Write-Lookups($Owners) {
+            $f = Join-Path $TestDrive 'lookups.json'
+            @{ zzTestOnlyLookups = @{ 'v1/PersistentVolumeClaim/default/old-data' = @{
+                metadata = @{ name = 'old-data'; ownerReferences = @($Owners) } } } } |
+                ConvertTo-Json -Depth 10 | Set-Content $f
+            $f
+        }
+        $owned = Write-Lookups @{ apiVersion = 'odickins.github.io/v1'; kind = 'Singleton'; name = 't-ftp-server'; uid = 'u1' }
+        $r = Get-Rendered 'persistence.data.existingClaim=old-data' -Values $owned
+        $r.ExitCode | Should -Not -Be 0
+        $r.Text | Should -Match 'PersistentVolumeClaim old-data is owned by the Singleton t-ftp-server'
+        # Released (pvcRetentionWhenDeleted: Retain): the switch goes ahead.
+        $free = Write-Lookups @()
+        (Get-Rendered 'persistence.data.existingClaim=old-data' -Values $free).ExitCode | Should -Be 0
+        # Owned by something else: not this guard's business (the old StatefulSet guards cover it).
+        $other = Write-Lookups @{ apiVersion = 'apps/v1'; kind = 'ReplicaSet'; name = 'x'; uid = 'u2' }
+        (Get-Rendered 'persistence.data.existingClaim=old-data' -Values $other).ExitCode | Should -Be 0
+        # Staying a Singleton: the operator handles its own claim.
+        (Get-Rendered 'workload.kind=Singleton', 'persistence.data.existingClaim=old-data' -Values $owned).ExitCode | Should -Be 0
+        # The test-only value is flagged loudly if it ever reaches a real install.
+        (helm install n "$Root/chart" --dry-run=client -n default -f $free 2>&1) -join "`n" | Should -Match 'zzTestOnlyLookups is set'
+        (helm install n "$Root/chart" --dry-run=client -n default 2>&1) -join "`n" | Should -Not -Match 'zzTestOnlyLookups'
+    }
+
+    It 'refuses <Why>' -ForEach @(
+        @{ Set = @('workload.kind=Singleton', 'workload.pvcRetentionWhenDeleted=Delete', 'persistence.data.existingClaim=x'); Why = 'would delete that claim' }
+        @{ Set = @('workload.kind=Singleton', 'persistence.data.existingClaim=x', 'persistence.state.existingClaim=x'); Why = 'must differ' }
+        @{ Set = @('workload.kind=StatefulSet', 'persistence.state.existingClaim=x'); Why = 'not supported with StatefulSet' }
+    ) {
+        $r = Get-Rendered $Set
+        $r.ExitCode | Should -Not -Be 0
+        $r.Text | Should -Match $Why
     }
 }

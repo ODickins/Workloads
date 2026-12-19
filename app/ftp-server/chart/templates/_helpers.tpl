@@ -104,6 +104,48 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if and (eq $kind "Singleton") (eq .Values.workload.pvcRetentionWhenDeleted "Delete") (or .Values.persistence.state.existingClaim .Values.persistence.data.existingClaim) }}
 {{- fail "pvcRetentionWhenDeleted: Delete with an existingClaim would delete that claim with the Singleton" }}
 {{- end }}
+{{- include "ftp-server.validateOwnedClaim" . }}
+{{- if and (eq $kind "Singleton") .Values.persistence.state.existingClaim (eq .Values.persistence.state.existingClaim .Values.persistence.data.existingClaim) }}
+{{- fail "persistence.state.existingClaim and persistence.data.existingClaim must differ (a Singleton refuses two storage entries with one claim)" }}
+{{- end }}
+{{- end }}
+
+{{/* helm lookup for the cluster-state guard (ownedClaimGuard), as JSON (an empty map when the object is
+     missing or there is no cluster, as with helm template). Call with
+     (dict "root" $ "apiVersion" <a> "kind" <k> "ns" <namespace> "name" <name, "" = list>).
+     The chart's tests have no cluster: they set the undocumented value
+     zzTestOnlyLookups."<apiVersion>/<kind>/<namespace>/<name>" to stand in for the cluster's answer.
+     Never set it in a real install: it hides the real objects from the guards. */}}
+{{- define "ftp-server.lookup" -}}
+{{- $fake := .root.Values.zzTestOnlyLookups | default dict }}
+{{- $key := printf "%s/%s/%s/%s" .apiVersion .kind .ns .name }}
+{{- if hasKey $fake $key }}
+{{- toJson (get $fake $key) }}
+{{- else }}
+{{- toJson (lookup .apiVersion .kind .ns .name) }}
+{{- end }}
+{{- end }}
+
+{{/* Switching from a Singleton to another kind with an existingClaim: a claim the Singleton owns
+     (retainOnDelete: false, from pvcRetentionWhenDeleted: Delete) has an owner reference to it,
+     and Helm deletes the Singleton with the kind change, so Kubernetes would delete the claim,
+     and the data, with it. Refuse. Needs cluster access (helm lookup): renders without it
+     (helm template, --dry-run=client) skip the check. */}}
+{{- define "ftp-server.validateOwnedClaim" -}}
+{{- if and .Values.persistence.enabled (ne (include "ftp-server.kind" .) "Singleton") }}
+{{- range $name := list "state" "data" }}
+{{- $claim := get (get $.Values.persistence $name) "existingClaim" }}
+{{- if $claim }}
+{{- with (include "ftp-server.lookup" (dict "root" $ "apiVersion" "v1" "kind" "PersistentVolumeClaim" "ns" $.Release.Namespace "name" $claim) | fromJson) }}
+{{- range (dig "metadata" "ownerReferences" list .) }}
+{{- if eq .kind "Singleton" }}
+{{- fail (printf "the PersistentVolumeClaim %s is owned by the Singleton %s (workload.pvcRetentionWhenDeleted: Delete): upgrading deletes that Singleton, and Kubernetes would delete the claim, and the data, with it. First upgrade once more with the previous values (workload.kind=Singleton, no existingClaim) and workload.pvcRetentionWhenDeleted=Retain; the operator then removes the owner reference (this prints nothing once it has: kubectl -n %s get pvc %s -o jsonpath='{.metadata.ownerReferences}')." $claim .name $.Release.Namespace $claim) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 
 {{/* PVC spec. Call with (dict "root" $ "size" "10Gi"). */}}
@@ -123,7 +165,40 @@ resources:
 {{- toYaml (dict "state" .Values.persistence.state "data" .Values.persistence.data) }}
 {{- end }}
 
-{{/* Pod template (metadata + spec). PVC volumes are added here only for Deployment or when persistence is off. */}}
+{{/* Where the sftpgo container mounts each claim, as name -> path. */}}
+{{- define "ftp-server.mountPaths" -}}
+{{- toYaml (dict "state" "/var/lib/sftpgo" "data" "/srv/sftpgo") }}
+{{- end }}
+
+{{/* One Singleton spec.storage entry. The operator creates the claim <singleton>-<name> (or
+     uses claimName), adds the pod volume <name> and mounts it at mountPath in every container
+     and init container. It uses an existing claim only if that claim is labelled
+     odickins.github.io/singleton=<singleton> (e.g. one left by a Deployment of the same name).
+     accessModes is always set: an omitted one means ReadWriteOncePod to the operator, which
+     claims made by an older operator (ReadWriteOnce) would then report as ClaimSpecDiffers.
+     Call with (dict "root" $ "name" <name> "claim" <persistence.<name>> "mountPath" <path>). */}}
+{{- define "ftp-server.singletonStorage" -}}
+{{- $p := .root.Values.persistence -}}
+- name: {{ .name }}
+  size: {{ toString .claim.size | quote }}
+  mountPath: {{ .mountPath }}
+  retainOnDelete: {{ ne .root.Values.workload.pvcRetentionWhenDeleted "Delete" }}
+  accessModes:
+    {{- toYaml $p.accessModes | nindent 4 }}
+  {{- with $p.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  {{- with .claim.existingClaim }}
+  claimName: {{ . }}
+  {{- end }}
+  {{- with $p.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+
+{{/* Pod template (metadata + spec). PVC volumes are added here only for Deployment or when persistence is off
+     (StatefulSet and Singleton add their own, named like the claims). */}}
 {{- define "ftp-server.podTemplate" -}}
 {{- $kind := include "ftp-server.kind" . -}}
 {{- include "ftp-server.validate" . -}}
@@ -217,6 +292,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       volumeMounts:
+        {{- /* Keep these paths in step with ftp-server.mountPaths (the Singleton's storage
+               entries). A Singleton keeps these mounts as written and adds no others: sftpgo
+               is the pod's only container. */}}
         - name: state
           mountPath: /var/lib/sftpgo
         - name: data

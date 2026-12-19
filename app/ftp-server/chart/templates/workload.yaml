@@ -47,22 +47,14 @@ spec:
   nodeLossRecovery:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: {{ .Values.workload.pvcRetentionWhenDeleted }}
   {{- if .Values.persistence.enabled }}
-  volumeClaims:
+  {{- $paths := include "ftp-server.mountPaths" . | fromYaml }}
+  # Claims {{ $fullname }}-<name> (or existingClaim), mounted where the sftpgo container,
+  # the pod's only container, already mounts them. The operator adds the
+  # pod volumes, so the template has none for them.
+  storage:
     {{- range $name, $c := $claims }}
-    - metadata:
-        name: {{ $name }}
-        {{- with $.Values.persistence.annotations }}
-        annotations:
-          {{- toYaml . | nindent 10 }}
-        {{- end }}
-      {{- with $c.existingClaim }}
-      claimName: {{ . }}
-      {{- end }}
-      spec:
-        {{- include "ftp-server.pvcSpec" (dict "root" $ "size" $c.size) | nindent 8 }}
+    {{- include "ftp-server.singletonStorage" (dict "root" $ "name" $name "claim" $c "mountPath" (get $paths $name)) | nindent 4 }}
     {{- end }}
   {{- end }}
   template:

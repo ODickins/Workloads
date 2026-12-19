@@ -51,6 +51,94 @@ Every app follows these rules:
 - **Line endings:** shell scripts and Dockerfiles are LF (`.gitattributes`), so images built on
   Windows still work.
 
+### Singleton storage
+
+With `workload.kind: Singleton` a chart renders the operator's `spec.storage` (see
+[Declaring a Singleton](https://github.com/ODickins/SingletonOperator/blob/main/docs/declaring-a-singleton.md#specstorage)).
+The chart's values stay the same for every kind and map onto each storage entry:
+
+| Chart value | `spec.storage` entry |
+|---|---|
+| claim name (`data`, `state`, ...) | `name`; the operator's claim is `<workload>-<name>` |
+| `persistence.*.size` | `size` |
+| `persistence.storageClassName` | `storageClassName` (left out when empty: the cluster default) |
+| `persistence.accessModes` | `accessModes`, always set (default `[ReadWriteOnce]`) |
+| `persistence.annotations` | `annotations` |
+| `persistence.*.existingClaim` | `claimName`: take over a claim made by another kind (see below) |
+| `workload.pvcRetentionWhenDeleted`: `Retain` / `Delete` | `retainOnDelete`: `true` / `false` |
+| where the app's main container mounts the claim | `mountPath` |
+
+In zabbix these values are under `database.bundled.persistence` (the bundled PostgreSQL's claim);
+the Zabbix server itself has no claim.
+
+- **Every container gets the claim.** The operator mounts each claim at `mountPath` in every
+  container and init container of the pod, not only in those that use it. A container's own
+  mount at that path is kept as written, so a chart gives containers that never need the data
+  a `readOnly: true` mount there. Each app's README lists what its pod mounts.
+- **Access modes:** the chart always sets them, so a Singleton behaves like a Deployment or
+  StatefulSet with the same values, and claims made with `[ReadWriteOnce]` match their entry.
+  For a new install on storage that supports it (most CSI drivers), `[ReadWriteOncePod]` also
+  keeps a second pod on the same node (a debug pod, a backup job) off the claim. An existing
+  claim's access modes can't change: setting them later only makes the Singleton report
+  `ClaimSpecDiffers`.
+- **`Delete` and `existingClaim`** can't be combined: `retainOnDelete: false` would give your own
+  claim an owner reference to the Singleton, and it would be deleted with it.
+
+#### Switching an installed release to or from Singleton
+
+A Deployment's claim and the operator's claim have the same name (`<workload>-<name>`), but
+neither kind takes over the other's claim by itself. Stop the old pod first (scale the
+Deployment to 0, or suspend the Singleton) and wait until it is gone, so two pods never use the
+data at once. Back up first.
+
+- **Deployment → Singleton:** Helm deletes the Deployment and keeps its claims
+  (`helm.sh/resource-policy: keep`). The operator mounts only a claim labelled for its
+  Singleton; until then the Singleton reports `ClaimNameConflict` and its pod doesn't start.
+  Label each claim once the old pod is gone:
+
+  ```powershell
+  kubectl -n <namespace> label pvc <workload>-<name> odickins.github.io/singleton=<workload>
+  ```
+
+- **Singleton → Deployment:** the Deployment would create claims that already exist, and Helm
+  refuses an object it didn't make, so set each `existingClaim` to the Singleton's claim
+  (`<workload>-<name>`). With `pvcRetentionWhenDeleted: Delete` the claims are owned by the
+  Singleton and would be deleted with it, so the chart refuses the switch: first upgrade once
+  more as a Singleton with `pvcRetentionWhenDeleted: Retain` (the operator then removes the
+  owner references), then switch.
+- **StatefulSet ↔ the others:** a StatefulSet's claims are named `<name>-<workload>-0`. To move
+  them to a Deployment or Singleton, set `existingClaim` to them (and label them for a
+  Singleton, as above); StatefulSets always create their own claims.
+
+The chart's guards that look at the cluster (claims owned by a Singleton, and in zabbix the
+other kind's claims and pods) need cluster access: `helm template` and `--dry-run=client`
+skip them.
+
+#### Upgrading from an operator build with `spec.volumeClaims`
+
+The new operator's CRD drops `spec.volumeClaims` and `spec.persistentVolumeClaimRetentionPolicy`,
+and the old CRD has no `spec.storage`, so there is no order that keeps the pods running: plan
+the operator upgrade and the chart upgrades together and expect each Singleton with storage to
+be down until its release is upgraded.
+
+1. Upgrade the operator (and its CRD). Each existing Singleton with storage loses its claims
+   from the spec: the operator recreates its pod, and the new pod is refused because its
+   template still mounts a volume (`data`) that no longer exists. It stays down.
+2. Upgrade each release with the new chart right away. Its `spec.storage` names the same claims
+   (`<workload>-<name>`), which still carry the `odickins.github.io/singleton` label, so the pod
+   starts on the same data.
+
+Upgrading the chart first doesn't help: the old CRD drops `spec.storage` in the same way. The
+data is safe throughout: the claims keep their names and labels. Owner references from
+`pvcRetentionWhenDeleted: Delete` are released while the Singleton has no storage and added
+again by the chart upgrade. Claims made by the old operator keep `[ReadWriteOnce]`, which is
+what the chart sets by default, so nothing is reported. To check a release afterwards:
+
+```powershell
+(kubectl -n <namespace> get singleton <name> -o json | ConvertFrom-Json).status.conditions |
+  Where-Object type -eq StorageBound
+```
+
 ## Usage
 
 Commands are shown for PowerShell; adjust paths for other shells.

@@ -112,7 +112,7 @@ The same command does both:
 
 ```powershell
 helm upgrade --install ftp-server oci://ghcr.io/odickins/workloads/charts/ftp-server `
-  --version 0.1.0 -n ftp-server -f values.yaml
+  --version 0.2.0 -n ftp-server -f values.yaml
 ```
 
 The notes printed after install list the management commands. They also warn about risky
@@ -165,6 +165,25 @@ Clients connect with:
 - **Single node at a time:** the server keeps its users in SQLite on a ReadWriteOnce volume, so it
   runs one pod (`Recreate`). For failover between nodes use `workload.kind: Singleton`
   (see the [repo README](../../README.md#conventions)).
+- **Singleton storage:** the claims `ftp-server-state` and `ftp-server-data` (or the
+  `existingClaim`s) become the Singleton's `spec.storage` entries, mounted at `/var/lib/sftpgo`
+  and `/srv/sftpgo`; `persistence.*` and `workload.pvcRetentionWhenDeleted` map onto them as
+  described in the [repo README](../../README.md#singleton-storage). The operator mounts each
+  claim into every container of the pod; this pod has only the `sftpgo` container, which uses
+  both. For a new install on storage that supports it, `persistence.accessModes:
+  [ReadWriteOncePod]` also keeps any other pod off the claims.
+- **Switching `workload.kind`** on an installed release: stop the old pod first and wait until
+  it is gone. Deployment → Singleton: label both claims once the old pod is gone (the operator
+  won't use them otherwise; the Singleton waits with `ClaimNameConflict`):
+  ```powershell
+  kubectl -n ftp-server label pvc ftp-server-state ftp-server-data odickins.github.io/singleton=ftp-server
+  ```
+  Singleton → Deployment: set `persistence.state.existingClaim: ftp-server-state` and
+  `persistence.data.existingClaim: ftp-server-data` (Helm won't adopt claims it didn't make).
+  With `pvcRetentionWhenDeleted: Delete` the chart refuses this while the Singleton owns the
+  claims: upgrade once more as a Singleton with `Retain` first. StatefulSet claims
+  (`state-ftp-server-0`, `data-ftp-server-0`) move the same way, with `existingClaim`. Details:
+  [repo README](../../README.md#switching-an-installed-release-to-or-from-singleton).
 - **Admin password:** generated into the `ftp-server-admin` Secret and used only by `ftp-user`
   over the pod's loopback. With GitOps tools that render without cluster access, provide it
   through `admin.existingSecret`.

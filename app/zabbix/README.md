@@ -269,6 +269,15 @@ helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
 
 The database password is generated into the `zabbix-postgresql` Secret and kept across upgrades.
 
+The database Singleton's one `spec.storage` entry is the claim `zabbix-postgresql-data` (or
+`existingClaim`), mounted at `/var/lib/postgresql`; `persistence.*` and
+`workload.pvcRetentionWhenDeleted` map onto it as described in the
+[repo README](../../README.md#singleton-storage). The operator mounts a claim into every
+container of the pod, and the database pod has only the `postgresql` container (the role
+script runs inside it), so nothing else sees the data. The server Singleton has no storage.
+For a new install on storage that supports it, `database.bundled.persistence.accessModes:
+[ReadWriteOncePod]` also keeps any other pod (a debug pod, a backup job) off the claim.
+
 With GitOps tools that render without cluster access (Argo CD, `helm template`), create the
 Secrets yourself and set `database.bundled.existingSecret` and `admin.existingSecret`: otherwise
 every render makes new passwords.
@@ -305,8 +314,9 @@ before it deletes the old one, so otherwise two PostgreSQL servers can run on th
 once (on one node a ReadWriteOnce volume doesn't prevent that), which corrupts it. The chart
 refuses an `existingClaim` upgrade while the old workload would still run a pod, while any
 database pod of the release that the new workload doesn't own still exists (terminating ones
-included), and while the old StatefulSet would delete its claims (`whenDeleted: Delete`). Back
-up first (see Backups).
+included), while the old StatefulSet would delete its claims (`whenDeleted: Delete`), and while
+the claim is owned by a Singleton (`pvcRetentionWhenDeleted: Delete`) that the upgrade deletes.
+Back up first (see Backups).
 
 Every switch below ends with the same wait before the upgrade:
 
@@ -331,6 +341,13 @@ kubectl -n zabbix wait --for=delete pod -l app.kubernetes.io/instance=zabbix,app
   Singletons (with `pvcRetentionWhenDeleted: Retain`, the default, the claim stays):
   ```powershell
   kubectl -n zabbix patch singleton zabbix-postgresql zabbix-server --type merge -p '{"spec":{"suspend":true}}'
+  ```
+  With `pvcRetentionWhenDeleted: Delete` the claim is owned by the Singleton
+  (`retainOnDelete: false`) and would be deleted with it, so the chart refuses the switch. Upgrade
+  once more with `workload.kind: Singleton` and `pvcRetentionWhenDeleted: Retain` first; the
+  operator then removes the owner reference (this prints nothing once it has):
+  ```powershell
+  kubectl -n zabbix get pvc zabbix-postgresql-data -o jsonpath='{.metadata.ownerReferences}'
   ```
 - **Deployment → Singleton:** both use `zabbix-postgresql-data`, so no `existingClaim` is
   needed. Upgrade with `workload.kind: Singleton`; Helm deletes the Deployment but keeps the
