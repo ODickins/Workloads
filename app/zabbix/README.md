@@ -63,7 +63,11 @@ server, web frontend or database.
   doesn't use Zabbix's HA mode), so the server pod has one replica and is replaced with
   `Recreate`; `workload.kind: Singleton` adds failover between nodes.
 - **Web pod.** The frontend is stateless (sessions live in the database), so it is a separate
-  Deployment you can scale and roll independently of the server.
+  Deployment you can scale and roll independently of the server. When a web pod stops (rollout,
+  scale-down, drain), a preStop sleep of `web.preStopSleepSeconds` (20 s) keeps it serving while
+  Endpoints, Ingress controllers and load balancers stop routing to it; only then do nginx and
+  PHP-FPM get SIGTERM. It needs Kubernetes 1.30+ (the kubelet's built-in sleep action); set it
+  to 0 to turn it off, and keep it below `terminationGracePeriodSeconds` (60 s).
 - **Read-only images.** The server and frontend images' entrypoints render their configuration
   at start. The server's needs nothing writable but `/tmp`; the frontend and agent rewrite files
   in `/etc`, so init containers copy those directories to `emptyDir`s first.
@@ -226,7 +230,7 @@ The same command does both:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.3.0 -n zabbix -f values.yaml
+  --version 0.2.0 -n zabbix -f values.yaml
 ```
 
 The first start creates the schema in the empty database (about a minute). The web pod becomes
@@ -285,7 +289,7 @@ ingress:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.3.0 -n zabbix -f values.yaml
+  --version 0.2.0 -n zabbix -f values.yaml
 ```
 
 The database password is generated into the `zabbix-postgresql` Secret and kept across upgrades.
@@ -350,7 +354,7 @@ kubectl -n zabbix wait --for=delete pod -l app.kubernetes.io/instance=zabbix,app
   ```powershell
   kubectl -n zabbix scale statefulset zabbix-postgresql zabbix-server --replicas=0
   # ...wait as above...
-  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.3.0 -n zabbix -f values.yaml `
+  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.2.0 -n zabbix -f values.yaml `
     --set workload.kind=Deployment --set database.bundled.persistence.existingClaim=data-zabbix-postgresql-0
   ```
   Keep `existingClaim` set from then on. (For a Singleton, the claim must also be labelled for
@@ -466,7 +470,7 @@ nodeAgent:
 ```powershell
 kubectl label namespace zabbix pod-security.kubernetes.io/enforce=privileged --overwrite
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.3.0 -n zabbix -f values.yaml --timeout 15m
+  --version 0.2.0 -n zabbix -f values.yaml --timeout 15m
 ```
 
 ### Pod Security: a deliberate exception
@@ -1756,24 +1760,25 @@ notes warn about it.
 
 ## Upgrades
 
-- **0.3.0 → 0.4.0** adds the Zabbix templates: `kubernetesMonitoring.templates` (the built-in
-  templates, off by default), `templates.import`, `templates.link` and `templates.folder` (see
-  [Templates](#templates)). An existing install renders the same, apart from the chart version
-  label and, with `kubernetesMonitoring`, `list nodes` added to its ClusterRole. Going back to an
-  earlier chart after the built-ins moved the cluster's host `k8s-<clusterName>` to "Kubernetes
-  Cluster by HTTP (extended)": first turn `kubernetesMonitoring.templates.enabled` off on this
-  chart and upgrade (the register Job moves the host back to "Kubernetes Cluster by HTTP"), or
-  unlink the wrapper from the host without clearing (Data collection > Hosts > the host >
-  Templates: Unlink, not Unlink and clear). Otherwise the earlier chart's register Job fails on
-  every upgrade: it links "Kubernetes Cluster by HTTP", which the wrapper links already
-  ("would be linked twice").
-- **0.2.0 → 0.3.0** adds remote mode, the proxy and `kubernetesMonitoring` (all off by default:
-  an existing install renders the same, apart from the chart version label and, with
-  `nodeAgent`, the setup Job's script, which learnt remote mode).
-- **0.1.0 → 0.2.0** restarts the server and web pods once: their `checksum/scripts`
-  annotation changes, because in 0.1.0 it hashed the whole scripts ConfigMap, whose
-  `helm.sh/chart` label carries the chart version, and from 0.2.0 on it hashes the scripts only.
-  Later chart version bumps alone don't restart them; changed scripts or settings still do.
+- **0.1.0 → 0.2.0** adds node agents (`nodeAgent`), remote mode (the proxy and
+  `kubernetesMonitoring`) and the Zabbix templates (`kubernetesMonitoring.templates`,
+  `templates.import`, `templates.link`, `templates.folder`; see [Templates](#templates)), all off
+  by default. It restarts the server and web pods once:
+  - their `checksum/scripts` annotation changes, because in 0.1.0 it hashed the whole scripts
+    ConfigMap, whose `helm.sh/chart` label carries the chart version, and from 0.2.0 on it hashes
+    the scripts only. Later chart version bumps alone don't restart them; changed scripts or
+    settings still do;
+  - the web pods gain a preStop sleep of `web.preStopSleepSeconds` (20 s), so a load balancer
+    stops sending them requests before they shut down. An install upgraded with `--reuse-values`
+    keeps no sleep until the value is set.
+
+  Going back to 0.1.0 after the built-in templates moved the cluster's host
+  `k8s-<clusterName>` to "Kubernetes Cluster by HTTP (extended)": first turn
+  `kubernetesMonitoring.templates.enabled` off and upgrade (the register Job moves the host back
+  to "Kubernetes Cluster by HTTP"), or unlink the wrapper from the host without clearing (Data
+  collection > Hosts > the host > Templates: Unlink, not Unlink and clear). An earlier chart
+  with remote mode would otherwise fail its register Job on every upgrade: it links
+  "Kubernetes Cluster by HTTP", which the wrapper links already ("would be linked twice").
 - **Zabbix versions:** a new chart version may move the images to a newer Zabbix. Patch releases
   (8.0.x) need no database changes. On a new major release (e.g. 9.0) the server upgrades the
   database schema by itself when it starts; that can take long on a big database (the startup
