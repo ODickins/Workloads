@@ -109,6 +109,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- if not .Values.agent.hostname }}{{ fail "agent.hostname must not be empty" }}{{ end }}
 {{- include "zabbix.validateNodeAgent" . }}
 {{- include "zabbix.validateProxy" . }}
+{{- include "zabbix.validateTemplates" . }}
 {{- range $k := list "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
 {{- if hasKey $.Values.podLabels $k }}{{ fail (printf "podLabels must not set %s (used by the selectors)" $k) }}{{ end }}
 {{- end }}
@@ -295,6 +296,11 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- /* Unset (null) means false for these, as before. */}}
 {{- range $k := list "takeOverPsk" "rotatePsk" "allowInsecureHttp" }}
 {{- include "zabbix.checkBool" (dict "root" $ "path" (printf "nodeAgent.autoregistration.%s" $k) "nilOk" true) }}
+{{- end }}
+{{- /* Added after the first chart versions: unset means false, so values from before (helm
+       upgrade --reuse-values) still render. */}}
+{{- range $path := list "kubernetesMonitoring.templates.enabled" "templates.folder.enabled" }}
+{{- include "zabbix.checkBool" (dict "root" $ "path" $path "nilOk" true) }}
 {{- end }}
 {{- end }}
 
@@ -1044,5 +1050,334 @@ spec:
 {{- atoi $port }}
 {{- else }}
 {{- ternary "443" "80" (hasPrefix "https://" $url) }}
+{{- end }}
+{{- end }}
+
+{{/* --- Zabbix templates (kubernetesMonitoring.templates, templates) --- */}}
+
+{{/* The templates values as JSON, with what an older values file (helm upgrade --reuse-values)
+     lacks filled in: {"builtin": bool, "import": map, "link": map, "job": map, "folder": map}.
+     Call with $. */}}
+{{- define "zabbix.templates.values" -}}
+{{- $t := .Values.templates | default dict }}
+{{- if not (kindIs "map" $t) }}{{ fail "templates must be a map (see values.yaml): import, link, job, folder" }}{{ end }}
+{{- $km := .Values.kubernetesMonitoring | default dict }}
+{{- $kt := get $km "templates" | default dict }}
+{{- if not (kindIs "map" $kt) }}{{ fail "kubernetesMonitoring.templates must be a map (see values.yaml): { enabled: true }" }}{{ end }}
+{{- $folder := get $t "folder" | default dict }}
+{{- if not (kindIs "map" $folder) }}{{ fail "templates.folder must be a map (see values.yaml), not null or a single value; to turn it off set templates.folder.enabled=false" }}{{ end }}
+{{- $job := get $t "job" | default dict }}
+{{- if not (kindIs "map" $job) }}{{ fail "templates.job must be a map (see values.yaml)" }}{{ end }}
+{{- /* values.yaml's defaults, for the keys the values lack: a release from an earlier chart
+       version upgraded with --reuse-values has no templates section at all. Per key, only when
+       it is missing (or null): a value given is kept as it is, 0, false and {} included (merge
+       would take those for empty and put the default back, e.g. backoffLimit 0 or resources
+       without limits). */}}
+{{- $jobDefaults := dict "timeoutSeconds" 600 "backoffLimit" 2 "resources" (dict "requests" (dict "cpu" "10m" "memory" "32Mi") "limits" (dict "cpu" "500m" "memory" "128Mi")) }}
+{{- $folderDefaults := dict "enabled" false "volume" dict "subPath" "" "rescanInterval" 0 "resources" (dict "requests" (dict "cpu" "5m" "memory" "16Mi") "limits" (dict "cpu" "200m" "memory" "128Mi")) }}
+{{- $job = deepCopy $job }}
+{{- range $k, $v := $jobDefaults }}{{ if or (not (hasKey $job $k)) (kindIs "invalid" (get $job $k)) }}{{ $_ := set $job $k $v }}{{ end }}{{ end }}
+{{- $folder = deepCopy $folder }}
+{{- range $k, $v := $folderDefaults }}{{ if or (not (hasKey $folder $k)) (kindIs "invalid" (get $folder $k)) }}{{ $_ := set $folder $k $v }}{{ end }}{{ end }}
+{{- $import := get $t "import" | default dict }}
+{{- if not (kindIs "map" $import) }}{{ fail "templates.import must be a map of file name -> template file content (e.g. { my_app.yaml: <content> })" }}{{ end }}
+{{- $link := get $t "link" | default dict }}
+{{- if not (kindIs "map" $link) }}{{ fail "templates.link must be a map of host name -> list of template names (e.g. { k8s-prod: [\"Kubernetes Cluster by HTTP (extended)\"] })" }}{{ end }}
+{{- /* A volume source set to null in a later values file (to switch sources) is left out. */}}
+{{- if kindIs "map" (get $folder "volume") }}
+{{- $vol := dict }}
+{{- range $k, $v := $folder.volume }}{{ if not (kindIs "invalid" $v) }}{{ $_ := set $vol $k $v }}{{ end }}{{ end }}
+{{- $folder = merge (dict "volume" $vol) (omit $folder "volume") }}
+{{- end }}
+{{- dict "builtin" (eq (toString (get $kt "enabled")) "true") "import" $import "link" $link "job" $job "folder" $folder | toJson }}
+{{- end }}
+
+{{/* Where the template import Job and the template-sync container reach the Zabbix API: "local"
+     (this release's frontend: server and web on), "central" (remote mode with
+     nodeAgent.autoregistration.apiUrl) or empty (no API). */}}
+{{- define "zabbix.templates.apiMode" -}}
+{{- if and .Values.server.enabled .Values.web.enabled }}local
+{{- else if and .Values.proxy.enabled (include "zabbix.centralApiUrl" .) }}central
+{{- end }}
+{{- end }}
+
+{{/* The API URL for the template import Job and the template-sync container. */}}
+{{- define "zabbix.templates.apiUrl" -}}
+{{- if eq (include "zabbix.templates.apiMode" .) "central" }}
+{{- include "zabbix.centralApiUrl" . }}
+{{- else }}
+{{- printf "http://%s-web.%s.svc:%v/api_jsonrpc.php" (include "zabbix.fullname" .) .Release.Namespace .Values.web.service.port }}
+{{- end }}
+{{- end }}
+
+{{/* The cluster's host (k8s-<clusterName>) when the proxy register Job creates it (remote mode:
+     proxy.register with kubernetesMonitoring), else empty. The register Job runs after the
+     template import Job, so on a first install the host doesn't exist yet when the import Job
+     runs: the register Job links this host's templates.link entries, after it has created (or
+     updated) the host; the import Job only checks that those templates exist. */}}
+{{- define "zabbix.templates.registerHost" -}}
+{{- if and .Values.proxy.enabled .Values.proxy.register.enabled .Values.kubernetesMonitoring.enabled (eq (include "zabbix.templates.apiMode" .) "central") }}
+{{- printf "k8s-%s" (toString .Values.clusterName) }}
+{{- end }}
+{{- end }}
+
+{{/* The template names that templates.link gives for that host, as JSON ([] when none). */}}
+{{- define "zabbix.templates.registerLinks" -}}
+{{- $h := include "zabbix.templates.registerHost" . }}
+{{- $t := include "zabbix.templates.values" . | fromJson }}
+{{- if and $h (hasKey $t.link $h) }}{{ get $t.link $h | toJson }}{{ else }}[]{{ end }}
+{{- end }}
+
+{{/* "true" when something asks the template import Job for work (built-ins, import or link),
+     whether or not there is an API for it. */}}
+{{- define "zabbix.templates.wanted" -}}
+{{- $t := include "zabbix.templates.values" . | fromJson }}
+{{- if or $t.builtin (gt (len $t.import) 0) (gt (len $t.link) 0) }}true{{ end }}
+{{- end }}
+
+{{/* "true" when the template import Job is rendered: work for it, and an API. */}}
+{{- define "zabbix.templates.job" -}}
+{{- if and (include "zabbix.templates.wanted" .) (include "zabbix.templates.apiMode" .) }}true{{ end }}
+{{- end }}
+
+{{/* The pod the template-sync container runs in (templates.folder.enabled): "server" (full
+     mode) or "proxy" (remote mode with the central API); empty when off. */}}
+{{- define "zabbix.templates.sync" -}}
+{{- $t := include "zabbix.templates.values" . | fromJson }}
+{{- if eq (toString $t.folder.enabled) "true" }}
+{{- $mode := include "zabbix.templates.apiMode" . }}
+{{- if eq $mode "local" }}server
+{{- else if eq $mode "central" }}proxy
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* The file names of the user's templates (templates.import keys), sorted, as JSON. */}}
+{{- define "zabbix.templates.userFiles" -}}
+{{- $t := include "zabbix.templates.values" . | fromJson }}
+{{- keys $t.import | sortAlpha | toJson }}
+{{- end }}
+
+{{/* The built-in template files, in import order (the PVC template before the wrapper that
+     links it), as JSON; [] when kubernetesMonitoring.templates is off. */}}
+{{- define "zabbix.templates.builtinFiles" -}}
+{{- $t := include "zabbix.templates.values" . | fromJson }}
+{{- if $t.builtin }}{{ list "kubernetes_pvc_usage.yaml" "kubernetes_cluster_extended.yaml" | toJson }}{{ else }}[]{{ end }}
+{{- end }}
+
+{{/* The template-sync container's scripts (its own ConfigMap: the server pod's checksum/scripts
+     must not change for it). */}}
+{{- define "zabbix.templates.syncConfigMapData" -}}
+template-sync.sh: |
+  {{- .Files.Get "files/template-sync.sh" | nindent 2 }}
+zabbix-api.sh: |
+  {{- .Files.Get "files/zabbix-api.sh" | nindent 2 }}
+{{- end }}
+
+{{/* The folder the template-sync container reads: the volume's mount plus templates.folder.subPath. */}}
+{{- define "zabbix.templates.syncDir" -}}
+{{- $t := include "zabbix.templates.values" . | fromJson }}
+{{- $sub := trimSuffix "/" (toString ($t.folder.subPath | default "")) }}
+{{- if $sub }}{{ printf "/var/lib/zabbix-templates/%s" $sub }}{{ else }}/var/lib/zabbix-templates{{ end }}
+{{- end }}
+
+{{/* Pod annotation for the pod with the template-sync container (empty without it): the sync
+     script is read at start, so a change restarts the pod. Call with $. */}}
+{{- define "zabbix.templates.syncAnnotation" -}}
+{{- if include "zabbix.templates.sync" . }}
+{{- printf "checksum/template-sync: %s" (include "zabbix.templates.syncConfigMapData" . | sha256sum) }}
+{{- end }}
+{{- end }}
+
+{{/* The template-sync container (templates.folder). Call with (dict "root" $ "claims" <map
+     claim name -> mount path>): with a Singleton, the operator mounts the pod's claims into
+     every container, so this one gets a read-only mount of each at the same path. */}}
+{{- define "zabbix.templates.syncContainer" -}}
+{{- $claims := .claims | default dict }}
+{{- with .root }}
+{{- $t := include "zabbix.templates.values" . | fromJson }}
+{{- $central := eq (include "zabbix.templates.apiMode" .) "central" }}
+{{- $token := include "zabbix.nodeAgent.apiTokenSecret" . }}
+{{- $ca := and $central (include "zabbix.centralApiCaSecret" .) }}
+# Imports the templates of templates.folder over the Zabbix API at start (and with
+# rescanInterval when they change); it never fails the pod (files/template-sync.sh).
+- name: template-sync
+  image: {{ include "zabbix.image" (dict "root" . "image" "curl") | quote }}
+  imagePullPolicy: {{ .Values.image.pullPolicy }}
+  {{- with .Values.securityContext }}
+  securityContext:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  command: ["/bin/sh", "/opt/zabbix-template-sync/template-sync.sh"]
+  env:
+    - name: ZBX_API_URL
+      value: {{ include "zabbix.templates.apiUrl" . | quote }}
+    - name: ZBX_TEMPLATE_DIR
+      value: {{ include "zabbix.templates.syncDir" . | quote }}
+    - name: ZBX_RESCAN_INTERVAL
+      value: {{ toString ($t.folder.rescanInterval | default 0) | quote }}
+    {{- if $token }}
+    - name: ZBX_API_TOKEN_FILE
+      value: /run/secrets/zabbix-template-sync/token
+    {{- else }}
+    - name: ZBX_ADMIN_PASSWORD_FILE
+      value: /run/secrets/zabbix-template-sync/password
+    {{- end }}
+    {{- if $ca }}
+    - name: ZBX_API_CA_FILE
+      value: /run/secrets/zabbix-template-sync-ca/ca.crt
+    {{- end }}
+  {{- with $t.folder.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  volumeMounts:
+    - name: template-sync-scripts
+      mountPath: /opt/zabbix-template-sync
+      readOnly: true
+    - name: template-folder
+      mountPath: /var/lib/zabbix-templates
+      readOnly: true
+    - name: template-sync-credentials
+      mountPath: /run/secrets/zabbix-template-sync
+      readOnly: true
+    {{- if $ca }}
+    - name: template-sync-ca
+      mountPath: /run/secrets/zabbix-template-sync-ca
+      readOnly: true
+    {{- end }}
+    - name: tmp-template-sync
+      mountPath: /tmp
+    {{- if eq (include "zabbix.kind" .) "Singleton" }}
+    {{- range $name, $path := $claims }}
+    # The operator mounts this claim into every container: read-only here.
+    - name: {{ $name }}
+      mountPath: {{ $path }}
+      readOnly: true
+    {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}
+
+{{/* The template-sync container's volumes. Call with $. */}}
+{{- define "zabbix.templates.syncVolumes" -}}
+{{- $t := include "zabbix.templates.values" . | fromJson }}
+{{- $central := eq (include "zabbix.templates.apiMode" .) "central" }}
+{{- $token := include "zabbix.nodeAgent.apiTokenSecret" . }}
+{{- $ca := and $central (include "zabbix.centralApiCaSecret" .) }}
+- name: template-sync-scripts
+  configMap:
+    name: {{ include "zabbix.fullname" . }}-template-sync
+    defaultMode: 0555
+# templates.folder.volume, as given.
+- name: template-folder
+  {{- toYaml $t.folder.volume | nindent 2 }}
+- name: template-sync-credentials
+  secret:
+    {{- if $token }}
+    secretName: {{ $token }}
+    defaultMode: 0440
+    items:
+      - key: {{ .Values.nodeAgent.autoregistration.apiTokenSecret.key }}
+        path: token
+    {{- else }}
+    secretName: {{ include "zabbix.adminSecret" . }}
+    defaultMode: 0440
+    items:
+      - key: {{ .Values.admin.passwordKey }}
+        path: password
+    {{- end }}
+{{- if $ca }}
+- name: template-sync-ca
+  secret:
+    secretName: {{ $ca }}
+    defaultMode: 0444
+    items:
+      - key: {{ .Values.nodeAgent.autoregistration.caSecret.key }}
+        path: ca.crt
+{{- end }}
+# In memory: requests with the password or token, and the template files' requests.
+- name: tmp-template-sync
+  emptyDir:
+    medium: Memory
+    sizeLimit: 16Mi
+{{- end }}
+
+{{/* Fails on templates values that would render a broken import. Renders nothing. */}}
+{{- define "zabbix.validateTemplates" -}}
+{{- $t := include "zabbix.templates.values" . | fromJson }}
+{{- $mode := include "zabbix.templates.apiMode" . }}
+{{- if and $t.builtin (not .Values.kubernetesMonitoring.nodeProxy) }}
+{{- fail "kubernetesMonitoring.templates.enabled imports \"Kubernetes PVC usage by HTTP\", which reads each kubelet's /stats/summary through the API server: it needs kubernetesMonitoring.nodeProxy=true (get nodes/proxy). Turn nodeProxy on, or the built-in templates off" }}
+{{- end }}
+{{- if and $t.builtin .Values.proxy.enabled .Values.proxy.register.enabled (ne (toString .Values.proxy.register.template) "Kubernetes Cluster by HTTP") }}
+{{- fail (printf "proxy.register.template is %q, but with kubernetesMonitoring.templates.enabled the register Job links \"Kubernetes Cluster by HTTP (extended)\" to the cluster's host (it links \"Kubernetes Cluster by HTTP\" and the PVC usage template). Remove proxy.register.template and link other templates to the host with templates.link (templates.link.k8s-%s: the register Job links them once it has created the host), or turn kubernetesMonitoring.templates off" (toString .Values.proxy.register.template) (toString .Values.clusterName)) }}
+{{- end }}
+{{- /* The wrapper in templates.link of the cluster's host, linked by the register Job, with the
+       built-ins off: that Job links "Kubernetes Cluster by HTTP" to the host itself (or moves
+       the host back to it from the wrapper), and Zabbix then refuses the wrapper, which links
+       it, on every run ("would be linked twice"). */}}
+{{- $regLinks := include "zabbix.templates.registerLinks" . | fromJsonArray }}
+{{- if and (not $t.builtin) (or (has "Kubernetes Cluster by HTTP (extended)" $regLinks) (has "Kubernetes Cluster by HTTP extended" $regLinks)) }}
+{{- fail (printf "templates.link.%s links the chart's \"Kubernetes Cluster by HTTP (extended)\" to the cluster's host, but kubernetesMonitoring.templates.enabled is false: the proxy register Job then links \"Kubernetes Cluster by HTTP\" (which the wrapper links) to the host itself, and Zabbix refuses the wrapper next to it (\"would be linked twice\") on every run. Set kubernetesMonitoring.templates.enabled: true instead (it imports the wrapper and links it in place of \"Kubernetes Cluster by HTTP\"), and remove the wrapper from templates.link.%s" (include "zabbix.templates.registerHost" .) (include "zabbix.templates.registerHost" .)) }}
+{{- end }}
+{{- range $name, $content := $t.import }}
+{{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$" $name) }}{{ fail (printf "templates.import: %q is not a usable file name: letters, digits, \".\", \"_\" and \"-\" (e.g. my_app.yaml; .xml or .json for those formats)" $name) }}{{ end }}
+{{- if not (kindIs "string" $content) }}{{ fail (printf "templates.import.%s must be the template file's content as a string (e.g. helmfile readFile, or helm --set-file)" $name) }}{{ end }}
+{{- if not (trim $content) }}{{ fail (printf "templates.import.%s is empty" $name) }}{{ end }}
+{{- end }}
+{{- range $host, $list := $t.link }}
+{{- if not (kindIs "slice" $list) }}{{ fail (printf "templates.link.%s must be a list of template names" $host) }}{{ end }}
+{{- if not $list }}{{ fail (printf "templates.link.%s is empty: give it the template names to link, or remove it" $host) }}{{ end }}
+{{- range $list }}{{ if or (not (kindIs "string" .)) (not .) }}{{ fail (printf "templates.link.%s must contain template names (non-empty strings)" $host) }}{{ end }}{{ end }}
+{{- end }}
+{{- $job := $t.job }}
+{{- if not (regexMatch "^[0-9]{1,5}$" (toString (get $job "timeoutSeconds"))) }}{{ fail "templates.job.timeoutSeconds must be a whole number of seconds" }}{{ end }}
+{{- if not (regexMatch "^[0-3]$" (toString (get $job "backoffLimit"))) }}{{ fail (printf "templates.job.backoffLimit must be a whole number from 0 to 3 (got %v): each retry of the Job signs in as Admin once (without an API token), and after 5 failed logins in a row Zabbix blocks Admin's logins for a while" (get $job "backoffLimit")) }}{{ end }}
+{{- $tokenSecret := include "zabbix.nodeAgent.apiTokenSecret" . }}
+{{- $adminOk := or $tokenSecret .Values.admin.setPassword .Values.admin.existingSecret }}
+{{- if include "zabbix.templates.wanted" . }}
+{{- if and (eq $mode "local") (not $adminOk) }}
+{{- fail "the template import Job (kubernetesMonitoring.templates, templates.import, templates.link) needs credentials for the Zabbix API: set nodeAgent.autoregistration.apiTokenSecret (an API token of a Super admin, recommended), or let it sign in as Admin with the admin Secret (admin.setPassword or admin.existingSecret)" }}
+{{- end }}
+{{- end }}
+{{- $f := $t.folder }}
+{{- if eq (toString $f.enabled) "true" }}
+{{- $v := $f.volume }}
+{{- if not (and (kindIs "map" $v) $v) }}{{ fail "templates.folder.enabled needs templates.folder.volume: the folder's volume source, e.g. { configMap: { name: zabbix-templates } } or { persistentVolumeClaim: { claimName: zabbix-templates, readOnly: true } }" }}{{ end }}
+{{- if hasKey $v "name" }}{{ fail "templates.folder.volume is the volume source only (e.g. { configMap: { name: x } }), without a name: the chart names the volume" }}{{ end }}
+{{- if ne (len $v) 1 }}{{ fail (printf "templates.folder.volume must have exactly one volume source (configMap, persistentVolumeClaim, projected, ...), got %s" (keys $v | sortAlpha | join ", ")) }}{{ end }}
+{{- /* The volume types the "restricted" Pod Security Standard allows (the pod must stay within it). */}}
+{{- $allowed := list "configMap" "secret" "persistentVolumeClaim" "projected" "emptyDir" "downwardAPI" "csi" "ephemeral" }}
+{{- range $k, $_ := $v }}{{ if not (has $k $allowed) }}{{ fail (printf "templates.folder.volume: %s is not allowed: the pod runs under the \"restricted\" Pod Security Standard, which allows only %s volumes. Put the templates in a ConfigMap, or on a claim (persistentVolumeClaim; e.g. a local or hostPath PersistentVolume made by an administrator)" $k (join ", " $allowed)) }}{{ end }}{{ end }}
+{{- $sub := toString ($f.subPath | default "") }}
+{{- if and $sub (or (hasPrefix "/" $sub) (regexMatch "(^|/)\\.\\.(/|$)" $sub) (not (regexMatch "^[A-Za-z0-9._/-]+$" $sub))) }}{{ fail (printf "templates.folder.subPath must be a relative path inside the volume (letters, digits, \".\", \"_\", \"-\", \"/\"; no \"..\"), got %q" $sub) }}{{ end }}
+{{- if not (regexMatch "^[0-9]{1,6}$" (toString ($f.rescanInterval | default 0))) }}{{ fail (printf "templates.folder.rescanInterval must be a whole number of seconds (0 = only when the pod starts), got %v" $f.rescanInterval) }}{{ end }}
+{{- if not $mode }}
+{{- if .Values.server.enabled }}
+{{- fail "templates.folder.enabled imports through this release's web frontend (its API), which web.enabled=false leaves out: turn templates.folder off and import the templates elsewhere" }}
+{{- else }}
+{{- fail "templates.folder.enabled needs a Zabbix API: in remote mode the central server's, nodeAgent.autoregistration.apiUrl and apiTokenSecret (with proxy.enabled; the template-sync container runs in the proxy pod). Without them, import the templates on the central server yourself" }}
+{{- end }}
+{{- end }}
+{{- /* In the proxy pod, the container needs an egress rule to the central API: without
+       apiEgress that is the API's port to any address, which would undo the peers that keep the
+       {$KUBE.API.TOKEN} token from reaching anything else. */}}
+{{- $km := .Values.kubernetesMonitoring }}
+{{- $peers := and (eq $mode "central") .Values.networkPolicy.enabled $km.enabled (or $km.apiServerPeers $km.stateMetricsPeers $km.nodeExporterPeers) }}
+{{- /* A rule of apiEgress without "to" allows its ports to any address too. */}}
+{{- if and $peers .Values.nodeAgent.autoregistration.apiEgress }}
+{{- range $i, $r := .Values.nodeAgent.autoregistration.apiEgress }}
+{{- if not (and (kindIs "map" $r) (get $r "to")) }}
+{{- fail (printf "nodeAgent.autoregistration.apiEgress[%d] has no \"to\": with templates.folder.enabled it is the template-sync container's rule in the proxy pod, and a rule without \"to\" allows its ports to any address, which undoes kubernetesMonitoring.apiServerPeers, stateMetricsPeers and nodeExporterPeers (they keep the {$KUBE.API.TOKEN} token from reaching anything else). Give every rule the central API's address, e.g. {to: [{ipBlock: {cidr: 192.0.2.10/32}}], ports: [{port: %s, protocol: TCP}]}" $i (include "zabbix.centralApiPort" $)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and $peers (not .Values.nodeAgent.autoregistration.apiEgress) }}
+{{- fail (printf "templates.folder.enabled runs the template-sync container in the proxy pod, whose NetworkPolicy must then let it reach the central server's API: without nodeAgent.autoregistration.apiEgress that rule allows port %s to any address, which undoes kubernetesMonitoring.apiServerPeers, stateMetricsPeers and nodeExporterPeers (they keep the {$KUBE.API.TOKEN} token from reaching anything else). Set nodeAgent.autoregistration.apiEgress to the central API's address, e.g. [{to: [{ipBlock: {cidr: 192.0.2.10/32}}], ports: [{port: %s, protocol: TCP}]}]" (include "zabbix.centralApiPort" .) (include "zabbix.centralApiPort" .)) }}
+{{- end }}
+{{- if and (eq $mode "local") (not $adminOk) }}
+{{- fail "templates.folder.enabled needs credentials for the Zabbix API: set nodeAgent.autoregistration.apiTokenSecret (an API token of a Super admin, recommended), or let it sign in as Admin with the admin Secret (admin.setPassword or admin.existingSecret)" }}
+{{- end }}
 {{- end }}
 {{- end }}

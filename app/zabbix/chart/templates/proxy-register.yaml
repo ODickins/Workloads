@@ -4,7 +4,8 @@
 {{- $name := include "zabbix.proxyName" . -}}
 {{- $k8s := .Values.kubernetesMonitoring.enabled -}}
 {{- $caSecret := include "zabbix.centralApiCaSecret" . -}}
-# The register Job's script, in its own ConfigMap (only with the Job).
+# The register Job's script and the API client it sources, in their own ConfigMap (only with
+# the Job).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -14,6 +15,8 @@ metadata:
 data:
   proxy-register.sh: |
     {{- .Files.Get "files/proxy-register.sh" | nindent 4 }}
+  zabbix-api.sh: |
+    {{- .Files.Get "files/zabbix-api.sh" | nindent 4 }}
 ---
 # Registers the proxy (and with kubernetesMonitoring the cluster's host) on the central Zabbix
 # server over its API (files/proxy-register.sh). After every install and upgrade, before the node
@@ -84,8 +87,23 @@ spec:
               value: {{ toJson (printf "k8s-%s" (toString .Values.clusterName)) | quote }}
             - name: ZBX_HOST_GROUP
               value: {{ toJson (toString $p.register.hostGroup) | quote }}
+            {{- if (include "zabbix.templates.values" . | fromJson).builtin }}
+            # kubernetesMonitoring.templates: the wrapper (imported by the template import Job,
+            # which runs first); a host linked to the vendor template directly moves to it.
+            - name: ZBX_TEMPLATE
+              value: {{ toJson "Kubernetes Cluster by HTTP (extended)" | quote }}
+            - name: ZBX_TEMPLATE_REPLACES
+              value: {{ toJson "Kubernetes Cluster by HTTP" | quote }}
+            {{- else }}
             - name: ZBX_TEMPLATE
               value: {{ toJson (toString $p.register.template) | quote }}
+            {{- end }}
+            {{- with include "zabbix.templates.registerLinks" . | fromJsonArray }}
+            # templates.link of the cluster's host, linked after it is created or updated (the
+            # template import Job runs first, when the host may not exist yet). JSON strings.
+            - name: ZBX_EXTRA_TEMPLATES
+              value: {{ $l := list }}{{ range . }}{{ $l = append $l (toJson (toString .)) }}{{ end }}{{ join "\n" $l | quote }}
+            {{- end }}
             - name: ZBX_KUBE_API_URL
               value: {{ toJson "https://kubernetes.default.svc" | quote }}
             - name: ZBX_KUBE_TOKEN_FILE

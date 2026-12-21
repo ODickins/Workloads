@@ -63,6 +63,8 @@
 {{- $np := .Values.networkPolicy }}
 {{- $bundled := eq .Values.database.mode "bundled" }}
 {{- $setupMode := include "zabbix.nodeAgent.setupMode" . }}
+{{- $importMode := ternary (include "zabbix.templates.apiMode" .) "" (eq (include "zabbix.templates.job" .) "true") }}
+{{- $sync := include "zabbix.templates.sync" . }}
 {{- if .Values.server.enabled }}
 # Server pod: trapper (and SNMP traps) in; database, DNS and the monitored hosts out. The
 # containers in the pod (agent, Java gateway) talk over loopback, which no policy applies to.
@@ -129,6 +131,16 @@ spec:
     {{- if .Values.kubernetesMonitoring.enabled }}
     {{- include "zabbix.np.kubernetes" . | nindent 4 }}
     {{- end }}
+    {{- if eq $sync "server" }}
+    # The template-sync container (templates.folder): the frontend's API.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" . "component" "web") | nindent 14 }}
+      ports:
+        - port: 8080
+          protocol: TCP
+    {{- end }}
     {{- end }}
 {{- end }}
 {{- if .Values.web.enabled }}
@@ -162,6 +174,26 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "zabbix.selectorLabels" (dict "root" $ "component" "node-agent-setup") | nindent 14 }}
+    {{- end }}
+    {{- if eq $importMode "local" }}
+    # The template import Job (Zabbix API).
+    - ports:
+        - port: 8080
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" $ "component" "template-import") | nindent 14 }}
+    {{- end }}
+    {{- if eq $sync "server" }}
+    # The server pod's template-sync container (templates.folder; Zabbix API).
+    - ports:
+        - port: 8080
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" $ "component" "server") | nindent 14 }}
     {{- end }}
   egress:
     {{- include "zabbix.np.database" . | nindent 4 }}
@@ -199,6 +231,36 @@ spec:
   policyTypes: [Ingress, Egress]
   egress:
     {{- if eq $setupMode "local" }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" . "component" "web") | nindent 14 }}
+      ports:
+        - port: 8080
+          protocol: TCP
+    {{- else }}
+    {{- include "zabbix.np.centralApi" . | nindent 4 }}
+    {{- end }}
+    {{- if $np.allowDNS }}
+    {{- include "zabbix.np.dns" . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- if $importMode }}
+---
+# The template import Job: nothing in; the {{ if eq $importMode "local" }}frontend's{{ else }}central server's{{ end }} API and DNS out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "zabbix.fullname" . }}-template-import
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "template-import") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "zabbix.selectorLabels" (dict "root" . "component" "template-import") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    {{- if eq $importMode "local" }}
     - to:
         - podSelector:
             matchLabels:
@@ -301,6 +363,10 @@ spec:
     {{- if .Values.kubernetesMonitoring.enabled }}
     {{- include "zabbix.np.kubernetes" . | nindent 4 }}
     {{- end }}
+    {{- end }}
+    {{- if eq $sync "proxy" }}
+    # The template-sync container (templates.folder):
+    {{- include "zabbix.np.centralApi" . | nindent 4 }}
     {{- end }}
 {{- if $p.register.enabled }}
 ---

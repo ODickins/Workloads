@@ -27,11 +27,14 @@ capabilities.
 - **Kubernetes monitoring (opt-in):** `kubernetesMonitoring.enabled: true` gives Zabbix's
   "Kubernetes Cluster by HTTP" template the API access it needs (see
   [Kubernetes monitoring](#kubernetes-monitoring)).
+- **Zabbix templates (opt-in):** imported over the Zabbix API by a hook Job (the chart's PVC
+  usage templates, your own files, links to hosts) or from a mounted folder by a sidecar (see
+  [Templates](#templates)).
 
 | | |
 |---|---|
 | Chart | `oci://ghcr.io/odickins/workloads/charts/zabbix` |
-| Images | Upstream, unmodified, pinned by tag and digest in [chart/values.yaml](chart/values.yaml): `zabbix/zabbix-server-pgsql`, `zabbix-web-nginx-pgsql`, `zabbix-agent2`, `zabbix-java-gateway`, `zabbix-snmptraps`, `zabbix-proxy-sqlite3` (`alpine-8.0.0`), `postgres:18-alpine`, `curlimages/curl` (hook Jobs) |
+| Images | Upstream, unmodified, pinned by tag and digest in [chart/values.yaml](chart/values.yaml): `zabbix/zabbix-server-pgsql`, `zabbix-web-nginx-pgsql`, `zabbix-agent2`, `zabbix-java-gateway`, `zabbix-snmptraps`, `zabbix-proxy-sqlite3` (`alpine-8.0.0`), `postgres:18-alpine`, `curlimages/curl` (hook Jobs, template-sync) |
 | Versions | The chart's `appVersion` is the Zabbix version it deploys. Pin the chart with `--version`. |
 
 This app builds no image of its own. The upstream images run under the restricted policy as they
@@ -909,7 +912,8 @@ Kubernetes, and nothing more:
   pod runs as it) and its long-lived token in the Secret `<release>-zabbix-kubernetes-token`
   (`kubernetes.io/service-account-token`);
 - the ClusterRole and ClusterRoleBinding `<namespace>-<release>-zabbix-kubernetes` with exactly
-  `list endpoints`, `get nodes/proxy` and `get` on the non-resource URLs `/livez` and `/readyz`.
+  `list endpoints`, `list nodes` (for the PVC usage template, [Templates](#templates)), `get
+  nodes/proxy` and `get` on the non-resource URLs `/livez` and `/readyz`.
   **`nodes/proxy` is close to node-level access**: it reaches every kubelet's API through the API
   server (on some Kubernetes versions a `get` there is enough for more than metrics, such as
   exec over WebSocket). `kubernetesMonitoring.nodeProxy: false` leaves it out, and with it the
@@ -993,7 +997,13 @@ offers:
   10050/TCP out to any address), in remote mode `proxy.serverEgress` (the central server's port)
   and `proxy.egress`. Give those peers too, or the narrowing above can be sidestepped. With
   `proxy.egress` set, the proxy's default rules (these peers included) are replaced: put the peers
-  in your rules (the render refuses the peers next to `proxy.egress`).
+  in your rules (the render refuses the peers next to `proxy.egress`). In remote mode the
+  template-sync container (`templates.folder`) runs in the proxy pod and adds a rule to the
+  central server's API: by default that API's port (443 for `https://`) to any address, which
+  would undo these peers. So with any of the peers set (and `networkPolicy.enabled`), the render
+  refuses `templates.folder` unless `nodeAgent.autoregistration.apiEgress` narrows that rule to
+  the central API's address (every rule with a non-empty `to`), e.g.
+  `[{ to: [{ ipBlock: { cidr: 192.0.2.10/32 } }], ports: [{ port: 443, protocol: TCP }] }]`.
 - **`kubernetesMonitoring.nodeProxy: false`** on multi-tenant clusters: a leaked token then only
   lists endpoints and reads `/livez` and `/readyz` (no kubelet resource metrics).
 - **Deny the names outside kube-state-metrics' namespace** with an admission policy, which closes
@@ -1026,6 +1036,291 @@ offers:
     policyName: kube-state-metrics-names
     validationActions: [Deny]
   ```
+
+## Templates
+
+"Templates" here are **Zabbix templates** (items, triggers and discovery rules that Zabbix links
+to hosts), not Helm templates. Zabbix has no file-based provisioning for them: the chart imports
+them over the Zabbix API (`configuration.import`), in two ways:
+
+- a **Job** (`<release>-zabbix-template-import`, a post-install/post-upgrade hook that runs
+  before `proxy.register` and the node agents' setup Job) imports the built-in templates
+  (`kubernetesMonitoring.templates.enabled`) and `templates.import`, then links
+  `templates.link`;
+- a **template-sync container** imports every template file of a mounted folder
+  (`templates.folder`): [Templates from a folder](#templates-from-a-folder).
+
+Both need a Zabbix API: in full mode this release's frontend (`http://<release>-zabbix-web:<port>`
+inside the cluster), in remote mode the central server's (`nodeAgent.autoregistration.apiUrl`
+with `apiTokenSecret`). They authenticate like the node agents' setup Job: with
+`nodeAgent.autoregistration.apiTokenSecret` (an API token of a Super admin; recommended), or in
+full mode by signing in as Admin with the admin Secret's password. Without an API (remote mode
+without `apiUrl`) the Job isn't rendered and the notes list what to import by hand
+(Data collection > Templates > Import); `templates.folder` is refused there.
+
+**Without an API token, mind Admin's lockout.** Zabbix blocks Admin's logins for a while
+(`login_block`, 30 s by default) after 5 failed logins in a row, counted across runs and
+containers until one succeeds, and that blocks you in the UI too. With a wrong admin Secret
+(e.g. Admin's password changed in the UI), each attempt of the template import Job fails one
+login: 1 + `templates.job.backoffLimit` (1 + 2 = 3 attempts by default) per `helm upgrade`, plus those of the
+node agents' setup Job (1 + `nodeAgent.setup.backoffLimit`) in the same upgrade, and one per
+start of the template-sync container (it then waits for the Secret to change). One upgrade with
+both Jobs is enough to block Admin. Fix the Secret after the first failed run, or better, give
+them an API token (`nodeAgent.autoregistration.apiTokenSecret`): a refused token doesn't count
+against Admin.
+
+Every import uses the same rules: templates, items, discovery rules, triggers, graphs, web
+scenarios, value maps and template dashboards are created and updated; **items, discovery rules,
+triggers and graphs that a file no longer has are deleted from its template** (so a file is the
+whole truth about its template); templates, template groups and template links are never
+deleted. Importing an unchanged file changes nothing, and history is kept across updates (items
+are matched by their key). The Job runs after every install and upgrade; a change to what it
+imports (`checksum/templates`) also shows in `helm diff`.
+
+### PVC usage (kubernetesMonitoring.templates)
+
+Zabbix's "Kubernetes Cluster by HTTP" knows a PersistentVolumeClaim's requested size and phase
+(from kube-state-metrics), not how full it is. `kubernetesMonitoring.templates.enabled: true`
+imports two templates from the chart (`files/zabbix-templates/`):
+
+- **Kubernetes PVC usage by HTTP**: a script item lists the nodes (`list nodes`, added to the
+  ClusterRole) and reads each kubelet's `/stats/summary` through the API server (`get
+  nodes/proxy`, so it needs `kubernetesMonitoring.nodeProxy: true`; the render fails
+  otherwise), and discovers every claim mounted by a running pod. Per claim: capacity,
+  available, used, free % and free inodes %, with triggers for free space below
+  `{$KUBE.PVC.PFREE.WARN}` (20 %) and `{$KUBE.PVC.PFREE.CRIT}` (10 %), inodes below
+  `{$KUBE.PVC.INODES.PFREE.CRIT}` (10 %), and "full within `{$KUBE.PVC.FULL.TIMELEFT}`" (24h,
+  extrapolated from the last 6 hours, once it has 10 values). The macros take the context `<namespace>/<claim>`, e.g.
+  `{$KUBE.PVC.PFREE.WARN:"monitoring/data-prometheus-0"}` = 5, and
+  `{$KUBE.PVC.FILTER.NAMESPACE.MATCHES}` / `NOT_MATCHES` and `{$KUBE.PVC.FILTER.PVC.MATCHES}` /
+  `NOT_MATCHES` filter the discovery. A node whose stats can't be read is reported by its own
+  trigger, and the other nodes' claims are still updated. It uses the host macros of
+  "Kubernetes Cluster by HTTP" (`{$KUBE.API.URL}`, `{$KUBE.API.TOKEN}`,
+  `{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}`), so it needs nothing more on the cluster's host.
+  Only volume plugins that report stats are seen: most CSI drivers, `emptyDir` and `local`
+  PersistentVolumes do; `hostPath` volumes don't, so neither do claims of provisioners that
+  make hostPath PersistentVolumes, such as Rancher's local-path-provisioner (kind's and k3s's
+  default `local-path` StorageClass). "Will be full" compares the growth with the space the
+  claim's processes can fill (used + available: the capacity less what the filesystem
+  reserves, e.g. ext4's 5 % for root), from the discovery (`{#USABLE}`, rounded down to MiB).
+  The discovery's preprocessing keeps only namespace, claim, node and usable space, and
+  discards an unchanged list for up to an hour (`DISCARD_UNCHANGED_HEARTBEAT`): it is processed
+  when a claim appears, goes or moves, and at least hourly, not every minute. A claim no longer
+  seen is disabled after an hour and deleted after 7 days, counted when the discovery is
+  processed (so up to an hour later). The script item's
+  timeout is `{$KUBE.PVC.TIMEOUT}` (30s; one run reads every node: raise it for many nodes).
+  The template also defines `{$KUBE.API.URL}`, `{$KUBE.API.TOKEN}`, `{$KUBE.HTTP.PROXY}` and
+  `{$HTTP.TLS.VERIFY}`, so it works on a host without the vendor template; next to it, the
+  vendor template's defaults usually win (Zabbix takes the template with the lowest id): set
+  them on the host.
+- **Kubernetes Cluster by HTTP (extended)** (technical name `Kubernetes Cluster by HTTP
+  extended`: Zabbix doesn't allow parentheses there): a wrapper with no items of its own that
+  links "Kubernetes Cluster by HTTP" and "Kubernetes PVC usage by HTTP". **Link this one to the
+  cluster's host** instead of the vendor template.
+
+"Kubernetes Cluster by HTTP" itself ships with Zabbix and must be there: the Job fails before it
+imports anything otherwise ("import Kubernetes Cluster by HTTP first"). The chart's templates are
+the truth: edits made to them in the frontend are overwritten by the next upgrade. Change a
+threshold with a host macro, or link your own template next to them.
+
+**Several clusters, one central server (remote mode).** The built-in templates are shared: every
+cluster's Job imports them into the same central server, and an import deletes the items,
+triggers and discovery rules its file doesn't have (with their history on every host). So each
+built-in file carries a revision, the template tag `chart-template-revision` (a whole number
+that the chart raises whenever it changes the file), and the Job skips a built-in whose copy in
+Zabbix has a higher revision, with a log line (`skipped kubernetes_pvc_usage.yaml: ... has
+revision 3 ..., newer than this chart's 2`); an equal or lower revision is imported. The newest
+chart version among the clusters owns the built-ins: an older cluster doesn't undo what a newer
+one imported, and its hosts get the newer template. Keep the clusters roughly in step (a newer
+template may need what a newer chart sets, e.g. RBAC), and upgrade the older ones when a
+template changes. The same applies in full mode, e.g. after a `helm rollback` to an earlier
+chart version: the newer templates stay until the chart catches up.
+
+**Moving a host to the wrapper.** Zabbix refuses to link the wrapper to a host that has
+"Kubernetes Cluster by HTTP" directly ("Cannot link template ... because its parent template
+... would be linked twice"). In remote mode `proxy.register` does the move itself (with
+`kubernetesMonitoring.templates.enabled` it links the wrapper, and replaces the vendor template
+on a host that has it, in one `host.update`: the items, discovered hosts and their history are
+kept). Elsewhere, by hand: on the host, **Unlink** (not "Unlink and clear") "Kubernetes Cluster
+by HTTP", then link "Kubernetes Cluster by HTTP (extended)" in the same edit, and Update. The
+items stay on the host when unlinked and are taken over by the wrapper's when it is linked
+(matched by key), so their history is kept; "Unlink and clear" would delete them and their
+history. A cluster host that has "Kubernetes Cluster by HTTP" only through another template
+(one of yours that links it) can't get the wrapper as well (Zabbix would link the vendor
+template twice): `proxy.register` leaves it as it is and logs a warning (`WARNING: host ...
+has template "Kubernetes Cluster by HTTP" through another template it links ...`). Link
+"Kubernetes PVC usage by HTTP" to it with `templates.link`, or replace your template on the host
+by the wrapper (Unlink, not "Unlink and clear") and run again. Or let `templates.link` link the
+wrapper once the vendor template is unlinked:
+
+```yaml
+kubernetesMonitoring:
+  enabled: true
+  templates:
+    enabled: true
+templates:
+  link:
+    k8s-prod: ["Kubernetes Cluster by HTTP (extended)"]
+```
+
+**Turning the built-in templates off again.** With `kubernetesMonitoring.templates.enabled:
+false` the templates stay in Zabbix (templates are never deleted), and `proxy.register` links
+"Kubernetes Cluster by HTTP" again. Zabbix would refuse that next to the wrapper (which links
+it), so `proxy.register` moves the cluster's host back in one `host.update`: the wrapper is
+replaced by "Kubernetes Cluster by HTTP", without clearing, so the vendor items, discovered
+hosts and their history are kept (logged as `moved host ... back to "Kubernetes Cluster by
+HTTP"`). The PVC usage items stay on the host, unlinked, with their history: delete them on the
+host when you don't want them. Later runs change nothing. A host that has the vendor template
+through another template (one of yours) is left as it is, with a log line. Hosts linked by
+`templates.link` are never changed back: unlink the wrapper there yourself (without clearing),
+then link "Kubernetes Cluster by HTTP".
+
+### Your own templates (templates.import, templates.link)
+
+`templates.import` maps a file name to the file's content: a Zabbix 8.0 template export (Data
+collection > Templates > Export), YAML by default, XML or JSON with a `.xml` or `.json` name.
+They are imported after the built-ins, in name order and in passes: a file that links a
+template of another file is tried again after that one. Each file goes into its own ConfigMap
+(Kubernetes allows 1 MiB each), and every value is stored in the Helm release (1 MiB in all,
+compressed): for many or large files use a folder instead.
+
+```powershell
+helm upgrade --install zabbix ./chart -n zabbix --reuse-values --timeout 15m `
+  --set-file 'templates.import.my_app\.yaml=./zabbix/my_app.yaml'
+```
+
+`templates.link` adds templates to **existing** hosts (technical host name -> template names,
+technical or visible), after the imports: the host's other templates stay, and an already linked
+one is left alone. A missing host or template fails the Job before anything is linked; hosts are
+never created.
+
+The exception is the cluster's host `k8s-<clusterName>` in remote mode with `proxy.register`
+and `kubernetesMonitoring`: the register Job creates it, and it runs after the template import
+Job, so on a first install the host doesn't exist yet when the import Job runs. Its
+`templates.link` entries are therefore linked by the register Job, right after it has created
+(or updated) the host, the same way (added; one the host has already, directly or through
+another template, is left as it is). One of them that links `proxy.register.template` ("Kubernetes
+Cluster by HTTP"; e.g. your own template that wraps it) brings that template: the register Job
+then doesn't link it directly, not even on a new host, and doesn't move the host between the
+vendor template and the wrapper. The chart's wrapper there needs
+`kubernetesMonitoring.templates.enabled: true`: with the built-ins off the render fails, as the
+register Job would link "Kubernetes Cluster by HTTP" next to it. The import Job only checks, after its imports, that those
+templates exist. Links to every other host are still checked before anything is imported, and a
+missing host still fails the import Job. For example, with `clusterName: prod`:
+
+```yaml
+templates:
+  link:
+    k8s-prod: ["My cluster checks"]   # linked by the register Job, also on the first install
+```
+
+The Job waits for the API for `templates.job.timeoutSeconds` (600: on a new install the schema
+and the Admin password come first). Its limit (`activeDeadlineSeconds`) is that + 300 s with
+this release's frontend (full mode), or + 120 s with the central API (remote mode): 900 s or
+720 s by default. Helm waits for the hook at most `--timeout` (5 minutes by default): give it
+more than the Job's limit, as above. Its log says what it did:
+
+```powershell
+kubectl -n zabbix logs job/zabbix-template-import
+```
+
+A failed Job is kept for a day (its name is reused, so the next upgrade replaces it); the
+release is marked failed, and the next `helm upgrade` runs it again.
+
+### Templates from a folder
+
+`templates.folder` imports every template file in a folder that the chart mounts into a
+**template-sync** container: in full mode next to the server (through the web Service's API),
+in remote mode next to the proxy (the central API). Never in the web pods, which may run several
+replicas. It reads the `*.yaml`, `*.yml`, `*.xml` and `*.json` files directly in the folder (in
+name order and in passes, as above), and skips other files, subfolders and names that start with
+`.` (such as the `..data` link of a ConfigMap volume). It imports them all when the pod starts
+and, with `rescanInterval` set, every that many seconds the files whose content changed (by
+SHA-256; unchanged files cost no API call). A file that fails is logged and tried again (after
+30 s, doubling up to 10 minutes; a refused Admin password is not tried again until the Secret
+changes): the container never exits on its own, so the server or proxy is never restarted or
+made unready by a bad template. Turning it on adds the container and restarts the server (or
+proxy) pod once; with it off, the pod is exactly as before.
+
+From a **ConfigMap** made from a directory (at most 1 MiB for all files together; the kubelet
+delivers an edited ConfigMap to the pod within a minute or two, which `rescanInterval` picks up
+without a restart):
+
+```powershell
+kubectl -n zabbix create configmap zabbix-templates --from-file=./zabbix/templates/
+# later: replace it with the directory's new content
+kubectl -n zabbix create configmap zabbix-templates --from-file=./zabbix/templates/ `
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+```yaml
+templates:
+  folder:
+    enabled: true
+    volume:
+      configMap:
+        name: zabbix-templates
+    rescanInterval: 120
+```
+
+From a **PersistentVolumeClaim**, for more than 1 MiB or files written by something else (a
+git-sync Job, `kubectl cp` into a pod that mounts it read-write). In full mode with
+`ReadWriteOnce` the claim must be on the server's node; `ReadWriteMany` or `ReadOnlyMany`
+avoid that:
+
+```yaml
+templates:
+  folder:
+    enabled: true
+    volume:
+      persistentVolumeClaim:
+        claimName: zabbix-templates
+        readOnly: true
+    subPath: zabbix/templates      # a folder in the claim
+    rescanInterval: 300
+```
+
+`volume` is a volume source and is rendered as given (`projected` combines several
+ConfigMaps). As the pod runs under the "restricted" Pod Security Standard, only the volume
+types it allows are accepted: `configMap`, `secret`, `persistentVolumeClaim`, `projected`,
+`emptyDir`, `downwardAPI`, `csi` and `ephemeral`; the render fails on others such as `hostPath`
+(for files on a node, use a `local` or `hostPath` PersistentVolume and its claim). The files must be readable by the pod's user or group (1997/1995). `subPath` is
+read through the volume's mount, not a `subPath` mount, so ConfigMap updates still arrive.
+`templates.folder.resources` sizes the container (5m/16Mi, limits 200m/128Mi). Its log:
+
+```powershell
+kubectl -n zabbix logs deploy/zabbix-server -c template-sync    # remote mode: the proxy's pod
+```
+
+With `networkPolicy.enabled`, the server (full mode) may reach the web pods on 8080 and the web
+pods accept it; in remote mode the proxy gets the central API's egress rule
+(`nodeAgent.autoregistration.apiEgress`). With `kubernetesMonitoring.apiServerPeers`,
+`stateMetricsPeers` or `nodeExporterPeers` set, the render fails unless `apiEgress` is set and
+every one of its rules has a non-empty `to` (a rule without one allows its ports to any address,
+which would undo those peers; Kubernetes monitoring, above).
+
+**Don't give the same template to the Job and the folder.** `templates.import` (and the
+built-ins) and `templates.folder` import independently, possibly at the same time (an upgrade
+that also restarts the server pod). Two imports of a new template at once can both create it, or
+its items, twice. Keep each template in one place: the Job's values, or the folder. The Job's
+`templates.link` may name templates from the folder: they must be there by the time the Job
+runs (it fails otherwise, and the next upgrade tries again).
+
+### Values (templates)
+
+| Value | Default | |
+|---|---|---|
+| `kubernetesMonitoring.templates.enabled` | `false` | Import "Kubernetes PVC usage by HTTP" and "Kubernetes Cluster by HTTP (extended)" (needs `kubernetesMonitoring.nodeProxy` and an API). With `proxy.register`, the wrapper is linked to the cluster's host instead of the vendor template. |
+| `templates.import` | `{}` | File name -> template file content (YAML; XML or JSON by `.xml`/`.json`), imported by the Job. |
+| `templates.link` | `{}` | Existing host -> template names, linked by the Job after the imports. The cluster's host `k8s-<clusterName>` (remote mode with `proxy.register` and `kubernetesMonitoring`): linked by the register Job, after it creates the host. |
+| `templates.job.timeoutSeconds` | `600` | How long the Job waits for the API (`0`: no wait, it fails at once when the API doesn't answer). Its limit is this + 300 s in full mode, this + 120 s with the central API: use `helm --timeout 15m`. |
+| `templates.job.backoffLimit` | `2` | Retries, 0 to 3. |
+| `templates.job.resources` | 10m/32Mi, limits 500m/128Mi | The Job's container, as given (e.g. `--set templates.job.resources.limits=null` for no limits). |
+| `templates.folder.enabled` | `false` | The template-sync container (server pod in full mode, proxy pod in remote mode with `apiUrl`). |
+| `templates.folder.volume` | `{}` | The folder's volume source (`configMap`, `secret`, `persistentVolumeClaim`, `projected`, `emptyDir`, `downwardAPI`, `csi` or `ephemeral`: what Pod Security "restricted" allows), rendered as given, mounted read-only. Required with `enabled`. |
+| `templates.folder.subPath` | `""` | A relative folder inside the volume. |
+| `templates.folder.rescanInterval` | `0` | Seconds between rescans; `0` = only when the pod starts. |
+| `templates.folder.resources` | 5m/16Mi, limits 200m/128Mi | The container. |
 
 ## Remote cluster
 
@@ -1177,7 +1472,9 @@ place:
   and the template `proxy.register.template` (Kubernetes Cluster by HTTP; the Job fails, naming
   it, if it's missing) added if missing (`host.massadd`: other groups and templates stay), and
   its three macros updated or created by name (other macros stay). The token macro is written on
-  every run, so a rotated ServiceAccount token flows through with the next `helm upgrade`.
+  every run, so a rotated ServiceAccount token flows through with the next `helm upgrade`. Then
+  the host's `templates.link` entries (`templates.link.k8s-<clusterName>`) are added, as in
+  [Your own templates](#your-own-templates-templatesimport-templateslink).
 
 Every check comes first (the PSK files, the proxy's owner, the ServiceAccount token, the
 template, the host), so a refused or failed check changes nothing on the central server. A
@@ -1369,9 +1666,10 @@ nodeAgent:
   "FailedMount ... couldn't find key token in Secret" (or `identity`, `psk`) names the Secret and
   key. Fix the Secret; the kubelet retries the mount, or run `helm upgrade` again once the Job
   has failed.
-- **The Job fails:** its log says why (`kubectl -n zabbix logs job/zabbix-proxy-register`, or
-  `job/zabbix-node-agent-setup`): curl's error for an unreachable API or a certificate it can't
-  verify (`caSecret`), a refused token, a missing template or proxy, another PSK recorded for
+- **The Job fails:** its log says why (`kubectl -n zabbix logs job/zabbix-proxy-register`,
+  `job/zabbix-node-agent-setup` or `job/zabbix-template-import`): curl's error for an unreachable API or a certificate it can't
+  verify (`caSecret`), a refused token, a missing template or proxy, a template file Zabbix
+  refuses (its message, per file), a missing host for `templates.link`, another PSK recorded for
   the autoregistration PSK (or one that no macro records: [PSK](#psk)), a proxy registered by
   another cluster (`proxy.hostname` used twice) or made by hand (`proxy.register.takeOver`), or
   a host or action of this `clusterName` that belongs to another proxy (`clusterName` used twice,
@@ -1407,7 +1705,7 @@ nodeAgent:
 | `proxy.register.enabled` | `false` | The register Job (needs `nodeAgent.autoregistration.apiUrl` and `apiTokenSecret`). |
 | `proxy.register.takeOver` | `false` | `true`: adopt a proxy named `proxy.hostname` that no `{$K8S.PROXY.CLUSTER:"<name>"}` macro records (made by hand), and a host `k8s-<clusterName>` monitored by the server or a proxy group (refused otherwise). For one upgrade. See [Registering on the central server](#registering-on-the-central-server). |
 | `proxy.register.hostGroup` | `Kubernetes clusters` | Group of the cluster's host. |
-| `proxy.register.template` | `Kubernetes Cluster by HTTP` | Template linked to the cluster's host. |
+| `proxy.register.template` | `Kubernetes Cluster by HTTP` | Template linked to the cluster's host. With `kubernetesMonitoring.templates.enabled`: "Kubernetes Cluster by HTTP (extended)" instead (another value is refused), and a host linked to the vendor template is moved to it. |
 | `proxy.register.timeoutSeconds` | `120` | How long the Job waits for the API and the ServiceAccount token; then it fails, and the release with it. Its limit is this + 120 s (within Helm's default `--timeout` 5m). |
 | `proxy.register.backoffLimit` | `2` | Retries, 0 to 3. |
 | `proxy.register.resources` | 10m/16Mi, limits 200m/64Mi | The Job's container. |
@@ -1458,6 +1756,17 @@ notes warn about it.
 
 ## Upgrades
 
+- **0.3.0 → 0.4.0** adds the Zabbix templates: `kubernetesMonitoring.templates` (the built-in
+  templates, off by default), `templates.import`, `templates.link` and `templates.folder` (see
+  [Templates](#templates)). An existing install renders the same, apart from the chart version
+  label and, with `kubernetesMonitoring`, `list nodes` added to its ClusterRole. Going back to an
+  earlier chart after the built-ins moved the cluster's host `k8s-<clusterName>` to "Kubernetes
+  Cluster by HTTP (extended)": first turn `kubernetesMonitoring.templates.enabled` off on this
+  chart and upgrade (the register Job moves the host back to "Kubernetes Cluster by HTTP"), or
+  unlink the wrapper from the host without clearing (Data collection > Hosts > the host >
+  Templates: Unlink, not Unlink and clear). Otherwise the earlier chart's register Job fails on
+  every upgrade: it links "Kubernetes Cluster by HTTP", which the wrapper links already
+  ("would be linked twice").
 - **0.2.0 → 0.3.0** adds remote mode, the proxy and `kubernetesMonitoring` (all off by default:
   an existing install renders the same, apart from the chart version label and, with
   `nodeAgent`, the setup Job's script, which learnt remote mode).
@@ -1557,4 +1866,7 @@ and the rendered proxy pod connects to the bundled server with its PSK; the Kube
 itself (kube-state-metrics, node-exporter, the API through the proxy) needs a cluster. The
 byte-identical default render is compared with an earlier commit of the chart
 (`$env:ZABBIX_BASE_REF`, default the commit this feature was built on; skipped if git can't find
-it).
+it). The template import Job and the template-sync container run against the bundled stack's
+API too (imports, a second import that changes nothing, an edited item that lands, links, a
+folder with a ConfigMap's `..data` layout); the PVC usage template's data (the kubelet's
+`/stats/summary`) needs a cluster.

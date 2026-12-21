@@ -12,7 +12,10 @@ metadata:
   {{- if $p.psk.enabled }}
   {{- $psk = include "zabbix.proxy.pskChecksum" . }}
   {{- end }}
-  {{- include "zabbix.podMetadata" (dict "root" . "component" "proxy" "defaultContainer" "proxy" "noScriptsChecksum" true "annotations" (ternary (printf "checksum/psk: %s" $psk) "" (ne $psk ""))) | nindent 2 }}
+  {{- $sync := eq (include "zabbix.templates.sync" .) "proxy" }}
+  {{- $annotations := ternary (printf "checksum/psk: %s" $psk) "" (ne $psk "") }}
+  {{- if $sync }}{{ $annotations = trim (printf "%s\n%s" $annotations (include "zabbix.templates.syncAnnotation" .)) }}{{ end }}
+  {{- include "zabbix.podMetadata" (dict "root" . "component" "proxy" "defaultContainer" "proxy" "noScriptsChecksum" true "annotations" $annotations) | nindent 2 }}
 spec:
   {{- include "zabbix.podCommon" (dict "root" . "securityContext" .Values.podSecurityContext) | nindent 2 }}
   containers:
@@ -101,6 +104,9 @@ spec:
           mountPath: /run/secrets/zabbix-proxy
           readOnly: true
         {{- end }}
+    {{- if $sync }}
+    {{- include "zabbix.templates.syncContainer" (dict "root" . "claims" (ternary (dict "data" "/var/lib/zabbix/db_data") dict $p.persistence.enabled)) | nindent 4 }}
+    {{- end }}
   volumes:
     # Sockets and the PID file.
     - name: tmp
@@ -130,6 +136,9 @@ spec:
     - name: data
       persistentVolumeClaim:
         claimName: {{ default (printf "%s-data" (include "zabbix.proxyName" .)) $p.persistence.existingClaim }}
+    {{- end }}
+    {{- if $sync }}
+    {{- include "zabbix.templates.syncVolumes" . | nindent 4 }}
     {{- end }}
 {{- end }}
 {{- if .Values.proxy.enabled }}

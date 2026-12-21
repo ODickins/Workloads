@@ -1,0 +1,226 @@
+{{- include "zabbix.checkSections" . -}}
+{{- if include "zabbix.templates.job" . }}
+{{- $fullname := include "zabbix.fullname" . -}}
+{{- $t := include "zabbix.templates.values" . | fromJson -}}
+{{- $central := eq (include "zabbix.templates.apiMode" .) "central" -}}
+{{- $tokenSecret := include "zabbix.nodeAgent.apiTokenSecret" . -}}
+{{- $caSecret := and $central (include "zabbix.centralApiCaSecret" .) -}}
+{{- $builtin := include "zabbix.templates.builtinFiles" . | fromJsonArray -}}
+{{- $userFiles := include "zabbix.templates.userFiles" . | fromJsonArray -}}
+{{- $timeout := int $t.job.timeoutSeconds -}}
+{{- $registerHost := include "zabbix.templates.registerHost" . -}}
+{{- $registerLinks := include "zabbix.templates.registerLinks" . | fromJsonArray -}}
+# The template import Job's scripts. Their own ConfigMap, only with the Job: the
+# <fullname>-scripts ConfigMap feeds checksum/scripts of the server and web pods.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-template-import
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "template-import") | nindent 4 }}
+data:
+  template-import.sh: |
+    {{- .Files.Get "files/template-import.sh" | nindent 4 }}
+  zabbix-api.sh: |
+    {{- .Files.Get "files/zabbix-api.sh" | nindent 4 }}
+{{- $files := list }}
+{{- if $builtin }}
+{{- $data := dict }}
+{{- range $builtin }}{{ $_ := set $data . ($.Files.Get (printf "files/zabbix-templates/%s" .)) }}{{ end }}
+{{- $files = append $files (dict "name" (printf "%s-template-builtin" $fullname) "dir" "builtin" "data" $data) }}
+{{- end }}
+{{- range $i, $name := $userFiles }}
+{{- $files = append $files (dict "name" (printf "%s-template-import-%d" $fullname $i) "dir" "import" "data" (dict $name (get $t.import $name))) }}
+{{- end }}
+{{- range $files }}
+---
+# Template file(s) for the import Job ({{ ternary "kubernetesMonitoring.templates: the chart's files/zabbix-templates" "templates.import" (eq .dir "builtin") }}), one ConfigMap each.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .name }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" $ "component" "template-import") | nindent 4 }}
+data:
+  {{- range $k, $v := .data }}
+  {{- /* Literal block with an explicit indentation, so a first line that starts with spaces
+         stays as it is. */}}
+  {{ $k | quote }}: |2
+    {{- $v | nindent 4 }}
+  {{- end }}
+{{- end }}
+---
+{{- if $central }}
+# Imports Zabbix templates into the central server over its API (nodeAgent.autoregistration.apiUrl,
+# files/template-import.sh) and links templates to existing hosts (templates.link). After every
+# install and upgrade, before proxy.register (hook weight); safe to run again.
+{{- else }}
+# Imports Zabbix templates over the in-cluster frontend's API (files/template-import.sh) and links
+# templates to existing hosts (templates.link). After every install and upgrade, before the node
+# agents' setup Job (hook weight); safe to run again.
+{{- end }} A failed Job is kept for its log until
+# the next run, or for ttlSecondsAfterFinished (Helm doesn't delete hook resources on uninstall).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-template-import
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "template-import") | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "-2"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    # What it imports and links: a change makes the release differ, and the Job runs again
+    # with it (it runs after every upgrade anyway).
+    checksum/templates: {{ dict "files" $files "links" $t.link "script" (.Files.Get "files/template-import.sh") "lib" (.Files.Get "files/zabbix-api.sh") | toJson | sha256sum }}
+spec:
+  # 0 to 3 (validated): without an API token each attempt signs in as Admin once (see
+  # nodeAgent.setup.backoffLimit).
+  backoffLimit: {{ int $t.job.backoffLimit }}
+  ttlSecondsAfterFinished: 86400
+  # The script's own wait, plus time for the imports. Helm waits for the Job at most --timeout
+  # (default 5m): give it more than this (README, Templates).
+  activeDeadlineSeconds: {{ add $timeout (ternary 120 300 $central) }}
+  template:
+    metadata:
+      {{- include "zabbix.podMetadata" (dict "root" . "component" "template-import" "noScriptsChecksum" true) | nindent 6 }}
+    spec:
+      {{- include "zabbix.podCommon" (dict "root" . "securityContext" .Values.podSecurityContext) | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: import
+          image: {{ include "zabbix.image" (dict "root" . "image" "curl") | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command: ["/bin/sh", "/opt/zabbix-chart/template-import.sh"]
+          env:
+            - name: ZBX_API_URL
+              value: {{ include "zabbix.templates.apiUrl" . | quote }}
+            - name: ZBX_IMPORT_TIMEOUT
+              value: {{ toString $timeout | quote }}
+            - name: ZBX_TEMPLATE_DIR
+              value: /opt/zabbix-templates
+            {{- if $builtin }}
+            # In this order: the PVC template, then the wrapper that links it.
+            - name: ZBX_BUILTIN_FILES
+              value: {{ join "\n" $builtin | quote }}
+            {{- end }}
+            {{- if $userFiles }}
+            - name: ZBX_USER_FILES
+              value: {{ join "\n" $userFiles | quote }}
+            {{- end }}
+            {{- $lines := list }}
+            {{- range $host := keys $t.link | sortAlpha }}
+            {{- if ne $host $registerHost }}
+            {{- range get $t.link $host }}{{ $lines = append $lines (printf "%s\t%s" (toJson (toString $host)) (toJson (toString .))) }}{{ end }}
+            {{- end }}
+            {{- end }}
+            {{- if $lines }}
+            # "<host>\t<template>" per line, JSON strings encoded by Helm.
+            - name: ZBX_LINKS
+              value: {{ join "\n" $lines | quote }}
+            {{- end }}
+            {{- if $registerLinks }}
+            # templates.link of the cluster's host, which the proxy register Job creates after this
+            # Job: it links them; this Job checks that the templates exist. JSON strings.
+            - name: ZBX_REGISTER_HOST
+              value: {{ toJson $registerHost | quote }}
+            - name: ZBX_REGISTER_LINKS
+              value: {{ $l := list }}{{ range $registerLinks }}{{ $l = append $l (toJson (toString .)) }}{{ end }}{{ join "\n" $l | quote }}
+            {{- end }}
+            {{- if $tokenSecret }}
+            # API token (nodeAgent.autoregistration.apiTokenSecret) instead of the Admin login.
+            - name: ZBX_API_TOKEN_FILE
+              value: /run/secrets/zabbix-api/token
+            {{- end }}
+            {{- if $caSecret }}
+            # Verify the central API's certificate with this CA (nodeAgent.autoregistration.caSecret).
+            - name: ZBX_API_CA_FILE
+              value: /run/secrets/zabbix-api-ca/ca.crt
+            {{- end }}
+          {{- with $t.job.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: scripts
+              mountPath: /opt/zabbix-chart
+              readOnly: true
+            {{- if $files }}
+            - name: templates
+              mountPath: /opt/zabbix-templates
+              readOnly: true
+            {{- end }}
+            {{- if $tokenSecret }}
+            - name: api-token
+              mountPath: /run/secrets/zabbix-api
+              readOnly: true
+            {{- else }}
+            - name: admin
+              mountPath: /run/secrets/zabbix-admin
+              readOnly: true
+            {{- end }}
+            {{- if $caSecret }}
+            - name: api-ca
+              mountPath: /run/secrets/zabbix-api-ca
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: scripts
+          configMap:
+            name: {{ $fullname }}-template-import
+            defaultMode: 0555
+        {{- if $files }}
+        # Every template file under builtin/ or import/ (none when the Job only links).
+        - name: templates
+          projected:
+            defaultMode: 0444
+            sources:
+              {{- range $files }}
+              {{- $dir := .dir }}
+              - configMap:
+                  name: {{ .name }}
+                  items:
+                    {{- range $k, $_ := .data }}
+                    - key: {{ $k | quote }}
+                      path: {{ printf "%s/%s" $dir $k | quote }}
+                    {{- end }}
+              {{- end }}
+        {{- end }}
+        {{- if $tokenSecret }}
+        - name: api-token
+          secret:
+            secretName: {{ $tokenSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.nodeAgent.autoregistration.apiTokenSecret.key }}
+                path: token
+        {{- else }}
+        - name: admin
+          secret:
+            secretName: {{ include "zabbix.adminSecret" . }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.admin.passwordKey }}
+                path: password
+        {{- end }}
+        {{- if $caSecret }}
+        - name: api-ca
+          secret:
+            secretName: {{ $caSecret }}
+            defaultMode: 0444
+            items:
+              - key: {{ .Values.nodeAgent.autoregistration.caSecret.key }}
+                path: ca.crt
+        {{- end }}
+        # In memory: requests with the password or token, and the templates' import requests.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+{{- end }}

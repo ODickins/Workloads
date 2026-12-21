@@ -7,8 +7,9 @@
 {{- if .Values.server.icmpPing }}
 {{- $_ := set $podSc "sysctls" (append (default (list) $podSc.sysctls) (dict "name" "net.ipv4.ping_group_range" "value" "0 2147483647")) }}
 {{- end }}
+{{- $sync := eq (include "zabbix.templates.sync" .) "server" }}
 metadata:
-  {{- include "zabbix.podMetadata" (dict "root" . "component" "server" "defaultContainer" "server") | nindent 2 }}
+  {{- include "zabbix.podMetadata" (dict "root" . "component" "server" "defaultContainer" "server" "annotations" (ternary (include "zabbix.templates.syncAnnotation" .) "" $sync)) | nindent 2 }}
 spec:
   {{- include "zabbix.podCommon" (dict "root" . "securityContext" $podSc) | nindent 2 }}
   initContainers:
@@ -213,6 +214,9 @@ spec:
         - name: tmp-snmptraps
           mountPath: /tmp
     {{- end }}
+    {{- if $sync }}
+    {{- include "zabbix.templates.syncContainer" (dict "root" . "claims" dict) | nindent 4 }}
+    {{- end }}
   volumes:
     {{- include "zabbix.dbVolumes" (dict "root" . "migrate" true) | nindent 4 }}
     {{- $tmp := list "server" }}
@@ -247,6 +251,9 @@ spec:
     - name: snmptrapd-config
       emptyDir:
         sizeLimit: 1Mi
+    {{- end }}
+    {{- if $sync }}
+    {{- include "zabbix.templates.syncVolumes" . | nindent 4 }}
     {{- end }}
 {{- end }}
 {{- if .Values.server.enabled }}

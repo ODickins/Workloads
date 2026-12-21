@@ -18,7 +18,23 @@
 #     {$HTTP.TLS.VERIFY:"Kubernetes Cluster"} = none (kube-state-metrics is plain HTTP). An
 #     existing host is set back to "monitored by" that proxy; the group and the template are
 #     added if missing (other groups and templates stay); the three macros are updated or
-#     created by name (other macros stay). The token is written on every run, so a rotated
+#     created by name (other macros stay). With ZBX_TEMPLATE_REPLACES (a template that
+#     ZBX_TEMPLATE links: kubernetesMonitoring.templates.enabled links the wrapper "Kubernetes
+#     Cluster by HTTP (extended)" instead of the vendor template), a host linked to that one
+#     directly is moved to ZBX_TEMPLATE, unlinked without clearing so its items and history stay.
+#     The reverse when the built-in templates are turned off again: a host with the wrapper,
+#     which links ZBX_TEMPLATE (the vendor template), is moved back to it the same way; a host
+#     that has ZBX_TEMPLATE through another template it links is left as it is.
+#     A host that has the replaced template only through another template it links (not
+#     directly) is left as it is, without ZBX_TEMPLATE: Zabbix would refuse to link it twice.
+#     The templates of ZBX_EXTRA_TEMPLATES (templates.link of this host: the template import Job
+#     runs before this one, when the host may not exist yet) are added after the host's own,
+#     like the import Job's links: the host's other templates stay, and one the host has already,
+#     directly or through another template, is left as it is. One of them that links
+#     ZBX_TEMPLATE itself (e.g. the administrator's own template that wraps the vendor template)
+#     brings it to the host: ZBX_TEMPLATE is then not linked directly (on a new host neither),
+#     and the host is not moved between ZBX_TEMPLATE_REPLACES, the wrapper and ZBX_TEMPLATE.
+#     The token is written on every run, so a rotated
 #     token flows through. An existing host monitored by another proxy is another cluster's
 #     (clusterName used twice): the run is refused. One monitored by the server or a proxy group
 #     (made by hand, or changed since) is refused unless ZBX_TAKEOVER=true
@@ -62,94 +78,62 @@ K8S=${ZBX_K8S:-false}
 HOST_NAME=${ZBX_HOST_NAME:-}        # JSON string
 HOST_GROUP=${ZBX_HOST_GROUP:-}      # JSON string
 TEMPLATE=${ZBX_TEMPLATE:-}          # JSON string
+# JSON string, or empty: a template that ZBX_TEMPLATE links, which a host linked to it directly
+# is moved off (kubernetesMonitoring.templates.enabled: the vendor template, see step 7).
+REPLACES=${ZBX_TEMPLATE_REPLACES:-}
+replacesid=
+# JSON strings, one per line: templates.link of the cluster's host, linked after it (step 8).
+EXTRA=${ZBX_EXTRA_TEMPLATES:-}
+TAB=$(printf '\t')
+# The chart's wrapper (technical name): a host that has it while ZBX_TEMPLATE is the vendor
+# template it links (kubernetesMonitoring.templates turned off again) is moved back (step 7).
+WRAPPER='"Kubernetes Cluster by HTTP extended"'
 KUBE_API_URL=${ZBX_KUBE_API_URL:-}  # JSON string
 KUBE_TOKEN_FILE=${ZBX_KUBE_TOKEN_FILE:-/run/secrets/kubernetes/token}
 # CA certificate(s) to verify the API's TLS certificate with (nodeAgent.autoregistration.caSecret),
 # instead of the image's CA bundle.
 CA_FILE=${ZBX_API_CA_FILE:-}
 
-log() { printf 'proxy-register: %s\n' "$*" >&2; }
-die() { log "ERROR: $*"; exit 1; }
-
-json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
-# Last "<name>":"<value>" in a reply (the API's replies are compact JSON).
-field() { sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p" "$WORK/reply"; }
-count() { grep -o "\"$1\":\"[^\"]*\"" "$WORK/reply" | wc -l; }
-first_id() { sed -n "s/.*\"$1\":\\[\"\\([0-9]*\\)\".*/\\1/p" "$WORK/reply"; }
-api_error() {
-    m=$(sed -n 's/.*"data":"\([^"]*\)".*/\1/p' "$WORK/reply")
-    printf '%s' "${m:-$(head -c 300 "$WORK/reply")}"
-}
-curl_error() { tr '\n' ' ' < "$WORK/curl.err" 2>/dev/null | head -c 300; }
-
-TOKEN_SET=
-# rpc <method> <params JSON>: POSTs the request (with the auth header once set), the reply in
-# $WORK/reply. Returns 2 on transport errors (curl_error says why), 1 on API errors.
-rpc() {
-    printf '{"jsonrpc":"2.0","method":"%s","params":%s,"id":1}' "$1" "$2" > "$WORK/req"
-    if [ -n "$TOKEN_SET" ]; then
-        set -- -H "@$WORK/auth"
-    else
-        set --
-    fi
-    [ -z "$CA_FILE" ] || set -- "$@" --cacert "$CA_FILE"
-    : > "$WORK/reply"
-    curl -sS --max-time 30 -o "$WORK/reply" -H 'Content-Type: application/json-rpc' "$@" \
-        --data-binary "@$WORK/req" "$API" 2>"$WORK/curl.err" || { rm -f "$WORK/req"; return 2; }
-    rm -f "$WORK/req"
-    if grep -q '"result"' "$WORK/reply"; then return 0; fi
-    return 1
-}
-call() {
-    rpc "$1" "$2"
-    case $? in
-        0) ;;
-        2) die "$1 failed: no reply from $API: $(curl_error)" ;;
-        *) die "$1 failed: $(api_error)" ;;
-    esac
-}
-# call_file <method> <params file>: like call, with the parameters (that hold a secret) in a
-# file, which is removed afterwards. The reply never echoes the secret back.
-call_file() {
-    p=$(cat "$2"); rm -f "$2"
-    call "$1" "$p"
-    unset p
-}
+LOG_NAME=proxy-register
+# The API client shared by the chart's API scripts (files/zabbix-api.sh, in the same ConfigMap).
+. "${ZBX_API_LIB:-$(dirname "$0")/zabbix-api.sh}"
 
 # Every file that may hold a secret (token, PSK, ServiceAccount token) goes, however the script
 # ends.
-trap 'rm -f "$WORK/auth" "$WORK/req" "$WORK/reply" "$WORK/params"' EXIT
+trap api_cleanup EXIT
 trap 'exit 1' TERM INT
 
-[ -z "$CA_FILE" ] || [ -r "$CA_FILE" ] || die "no CA certificate file at $CA_FILE (nodeAgent.autoregistration.caSecret)"
+api_check_ca
+
+# links_template <template id> <wanted id>: true when the template links the wanted one, at any
+# depth (template.get of each level's parents, at most 10 levels).
+links_template() {
+    _seen=" $1 " _front=$1 _depth=0
+    while [ -n "$_front" ] && [ "$_depth" -lt 10 ]; do
+        _ids=$(printf '"%s",' $_front)
+        call template.get "{\"output\":[\"templateid\"],\"templateids\":[${_ids%,}],\"selectParentTemplates\":[\"templateid\"]}"
+        _next=
+        for _t in $(grep -o '"templateid":"[0-9]*"' "$WORK/reply" | sed 's/.*:"\([0-9]*\)"/\1/'); do
+            [ "$_t" != "$2" ] || return 0
+            case $_seen in *" $_t "*) ;; *) _seen="$_seen$_t " _next="$_next $_t" ;; esac
+        done
+        _front=$_next _depth=$(( _depth + 1 ))
+    done
+    return 1
+}
+
+# host_templates: the ids of the templates linked to the host $hostid directly, in $linked.
+host_templates() {
+    call host.get "{\"output\":[\"hostid\"],\"hostids\":[\"$hostid\"],\"selectParentTemplates\":[\"templateid\"]}"
+    linked=$(grep -o '"templateid":"[0-9]*"' "$WORK/reply" | sed 's/.*:"\([0-9]*\)"/\1/')
+}
 
 # --- 1. Wait for the API ---
-deadline=$(( $(date +%s) + TIMEOUT ))
-said=
-while :; do
-    if rpc apiinfo.version '[]'; then
-        log "Zabbix API $(sed -n 's/.*"result":"\([^"]*\)".*/\1/p' "$WORK/reply") at $API"
-        break
-    fi
-    [ "$(date +%s)" -lt "$deadline" ] || die "the API at $API did not answer within ${TIMEOUT}s ($(curl_error)$(api_error))"
-    [ -n "$said" ] || { log "waiting for the API at $API"; said=1; }
-    sleep 5
-done
+api_wait
 
 # --- 2. API token ---
-[ -r "$TOKEN_FILE" ] || die "no API token file at $TOKEN_FILE"
-token=$(cat "$TOKEN_FILE")
-case $token in ''|*[![:graph:]]*) die "the API token (nodeAgent.autoregistration.apiTokenSecret) must be printable ASCII without spaces, not empty" ;; esac
-printf 'Authorization: Bearer %s\n' "$token" > "$WORK/auth"
-unset token
-TOKEN_SET=1
-rpc proxy.get '{"output":["proxyid"],"limit":1}'
-case $? in
-    0) ;;
-    2) die "no reply from $API: $(curl_error)" ;;
-    *) die "the API refused the API token ($(api_error)). nodeAgent.autoregistration.apiTokenSecret must hold an enabled, unexpired API token of a Super admin user of the central server." ;;
-esac
-log "using the API token from the Secret"
+api_token "$TOKEN_FILE" proxy.get '{"output":["proxyid"],"limit":1}' \
+    "nodeAgent.autoregistration.apiTokenSecret must hold an enabled, unexpired API token of a Super admin user of the central server."
 
 # --- 3. Checks, read only: nothing on the central server changes until they all pass ---
 # operating_mode 0 = active. tls_accept (connections from the proxy): 2 = PSK, 1 = unencrypted.
@@ -202,14 +186,31 @@ if [ "$K8S" = true ]; then
     case $kube_token in *[!A-Za-z0-9._-]*) die "the ServiceAccount token is not a JWT (unexpected characters)" ;; esac
     unset kube_token
 
-    templateid=
-    for by in host name; do
-        call template.get "{\"output\":[\"templateid\"],\"filter\":{\"$by\":[$TEMPLATE]}}"
-        n=$(count templateid)
-        if [ "$n" -eq 1 ]; then templateid=$(field templateid); break; fi
-        [ "$n" -eq 0 ] || die "template name $TEMPLATE matches $n templates"
-    done
-    [ -n "$templateid" ] || die "template $TEMPLATE not found on the central server (proxy.register.template: import it, or fix the name)"
+    template_id "$TEMPLATE"; templateid=$id
+    if [ -n "$REPLACES" ]; then
+        [ -n "$templateid" ] || die "template $TEMPLATE not found on the central server: the template import Job (kubernetesMonitoring.templates.enabled) runs before this one and imports it; see its log (kubectl logs job/<release>-zabbix-template-import)"
+        template_id "$REPLACES"; replacesid=$id
+    else
+        [ -n "$templateid" ] || die "template $TEMPLATE not found on the central server (proxy.register.template: import it, or fix the name)"
+    fi
+
+    # templates.link of the host: the template import Job checked that they exist.
+    : > "$WORK/extraids"
+    if [ -n "$EXTRA" ]; then
+        printf '%s\n' "$EXTRA" > "$WORK/extra"
+        while IFS= read -r tpl; do
+            [ -n "$tpl" ] || continue
+            template_id "$tpl"
+            [ -n "$id" ] || die "templates.link: template $tpl for host $HOST_NAME not found on the central server: the template import Job runs before this one and checks it; see its log (kubectl logs job/<release>-zabbix-template-import). Nothing was changed."
+            printf '%s\t%s\n' "$id" "$tpl" >> "$WORK/extraids"
+        done < "$WORK/extra"
+    fi
+    # The ones that link ZBX_TEMPLATE (at any depth): they bring it to the host (step 7).
+    extra_via=
+    while IFS="$TAB" read -r tid tpl; do
+        [ -n "$tid" ] || continue
+        if links_template "$tid" "$templateid"; then extra_via="$extra_via $tpl"; fi
+    done < "$WORK/extraids"
 
     call hostgroup.get "{\"output\":[\"groupid\"],\"filter\":{\"name\":[$HOST_GROUP]}}"
     groupid=$(field groupid)
@@ -304,18 +305,90 @@ macro_json() {
         verify) printf '"macro":%s,"value":"none","type":0' "$macro_verify" ;;
     esac
 }
+# A template of templates.link that links ZBX_TEMPLATE: linking ZBX_TEMPLATE as well would make
+# step 8 fail ("would be linked twice"), so that template brings it.
+extra_note="templates.link of host $HOST_NAME has$extra_via, which links $TEMPLATE: not linking $TEMPLATE directly (it comes through that template) and not moving the host between templates"
 if [ -z "$hostid" ]; then
-    { printf '{"host":%s,"monitored_by":1,"proxyid":"%s","groups":[{"groupid":"%s"}],"templates":[{"templateid":"%s"}],"macros":[' \
-          "$HOST_NAME" "$proxyid" "$groupid" "$templateid"
+    if [ -n "$extra_via" ]; then
+        tpls=
+        log "$extra_note"
+    else
+        tpls="{\"templateid\":\"$templateid\"}"
+    fi
+    { printf '{"host":%s,"monitored_by":1,"proxyid":"%s","groups":[{"groupid":"%s"}],"templates":[%s],"macros":[' \
+          "$HOST_NAME" "$proxyid" "$groupid" "$tpls"
       printf '{%s},{%s},{%s}]}' "$(macro_json url)" "$(macro_json token)" "$(macro_json verify)"; } > "$WORK/params"
     call_file host.create "$WORK/params"
     hostid=$(first_id hostids)
     [ -n "$hostid" ] || die "host.create returned no id"
-    log "created host $HOST_NAME ($hostid), monitored by proxy $PROXY_NAME, template $TEMPLATE, macros set"
+    log "created host $HOST_NAME ($hostid), monitored by proxy $PROXY_NAME$( [ -n "$tpls" ] && printf ', template %s' "$TEMPLATE"), macros set"
 else
     call host.update "{\"hostid\":\"$hostid\",\"monitored_by\":1,\"proxyid\":\"$proxyid\"}"
     # massadd adds only what is missing: the host's other groups and templates stay.
-    call host.massadd "{\"hosts\":[{\"hostid\":\"$hostid\"}],\"groups\":[{\"groupid\":\"$groupid\"}],\"templates\":[{\"templateid\":\"$templateid\"}]}"
+    # A host linked to ZBX_TEMPLATE_REPLACES directly (the vendor template, before
+    # kubernetesMonitoring.templates.enabled) moves to ZBX_TEMPLATE, which links it: Zabbix
+    # refuses to link a template twice. host.update with the full list unlinks it without
+    # clearing, so its items (and their history) stay and are linked again through ZBX_TEMPLATE.
+    # A host that has ZBX_TEMPLATE_REPLACES (or ZBX_TEMPLATE) only through another template it
+    # links (the administrator's) can't get ZBX_TEMPLATE as well ("would be linked twice"): it
+    # is left as it is, with a log line.
+    tpl_link=1
+    if [ -n "$extra_via" ]; then
+        tpl_link=
+        log "$extra_note"
+    elif [ -n "$replacesid" ]; then
+        host_templates
+        if ! printf '%s\n' "$linked" | grep -qx "$templateid"; then
+            if printf '%s\n' "$linked" | grep -qx "$replacesid"; then
+                list=
+                for t in $linked; do [ "$t" = "$replacesid" ] || list="$list{\"templateid\":\"$t\"},"; done
+                call host.update "{\"hostid\":\"$hostid\",\"templates\":[$list{\"templateid\":\"$templateid\"}]}"
+                log "moved host $HOST_NAME ($hostid) from template $REPLACES to $TEMPLATE, which links it (unlinked without clearing: the items and their history stay)"
+            else
+                via=
+                for t in $linked; do
+                    if links_template "$t" "$replacesid" || links_template "$t" "$templateid"; then via="$via $t"; fi
+                done
+                if [ -n "$via" ]; then
+                    tpl_link=
+                    log "WARNING: host $HOST_NAME ($hostid) has template $REPLACES through another template it links (template ids:$via), not directly: not linking $TEMPLATE, which links it too (Zabbix refuses to link a template twice). The host has no PVC usage items. To get them, link \"Kubernetes PVC usage by HTTP\" to the host (templates.link), or replace that template on the host with $TEMPLATE (Data collection > Hosts > the host > Templates: Unlink, not Unlink and clear, so its items and their history stay) and run again (helm upgrade)."
+                fi
+            fi
+        fi
+    fi
+    # The reverse: ZBX_TEMPLATE (the vendor template, kubernetesMonitoring.templates turned off
+    # again) that the host already has through a template it links (the wrapper). Zabbix
+    # refuses to link it a second time ("would be linked twice"). The chart's wrapper is
+    # replaced by ZBX_TEMPLATE in one host.update, without clearing: the vendor template's
+    # items (and their history) stay and are linked again to it; the PVC template's items stay
+    # on the host, no longer linked (delete them by hand when not wanted). Another template
+    # that links it (the administrator's) stays, and ZBX_TEMPLATE is not linked directly.
+    if [ -z "$extra_via" ] && [ -z "$replacesid" ]; then
+        host_templates
+        if ! printf '%s\n' "$linked" | grep -qx "$templateid"; then
+            via=
+            for t in $linked; do
+                if links_template "$t" "$templateid"; then via="$via $t"; fi
+            done
+            if [ -n "$via" ]; then
+                template_id "$WRAPPER"; wrapperid=$id
+                if [ -n "$wrapperid" ] && [ "$via" = " $wrapperid" ]; then
+                    list=
+                    for t in $linked; do [ "$t" = "$wrapperid" ] || list="$list{\"templateid\":\"$t\"},"; done
+                    call host.update "{\"hostid\":\"$hostid\",\"templates\":[$list{\"templateid\":\"$templateid\"}]}"
+                    log "moved host $HOST_NAME ($hostid) from template $WRAPPER back to $TEMPLATE (kubernetesMonitoring.templates is off; unlinked without clearing: the items and their history stay, the PVC usage template's items stay on the host unlinked)"
+                else
+                    tpl_link=
+                    log "host $HOST_NAME ($hostid) has template $TEMPLATE through another template it links (template ids:$via): not linking it directly"
+                fi
+            fi
+        fi
+    fi
+    if [ -n "$tpl_link" ]; then
+        call host.massadd "{\"hosts\":[{\"hostid\":\"$hostid\"}],\"groups\":[{\"groupid\":\"$groupid\"}],\"templates\":[{\"templateid\":\"$templateid\"}]}"
+    else
+        call host.massadd "{\"hosts\":[{\"hostid\":\"$hostid\"}],\"groups\":[{\"groupid\":\"$groupid\"}]}"
+    fi
     for m in url token verify; do
         eval "name=\$macro_$m"
         call usermacro.get "{\"output\":[\"hostmacroid\"],\"hostids\":[\"$hostid\"],\"filter\":{\"macro\":[$name]}}"
@@ -330,5 +403,36 @@ else
     done
     log "updated host $HOST_NAME ($hostid): monitored by proxy $PROXY_NAME, group $HOST_GROUP and template $TEMPLATE present, macros set"
 fi
+
+# --- 8. templates.link of the host ---
+# Added to the host's templates (host.massadd): the ones it has stay. One it has already,
+# directly or through another template, is left as it is.
+while IFS="$TAB" read -r tid tpl; do
+    [ -n "$tid" ] || continue
+    host_templates
+    if printf '%s\n' "$linked" | grep -qx "$tid"; then
+        log "host $HOST_NAME has template $tpl (templates.link)"
+        continue
+    fi
+    via=
+    for t in $linked; do
+        if links_template "$t" "$tid"; then via="$via $t"; fi
+    done
+    if [ -n "$via" ]; then
+        log "host $HOST_NAME has template $tpl (templates.link) through another template it links (template ids:$via): not linking it directly"
+        continue
+    fi
+    rpc host.massadd "{\"hosts\":[{\"hostid\":\"$hostid\"}],\"templates\":[{\"templateid\":\"$tid\"}]}"
+    case $? in
+        0) log "linked template $tpl to host $HOST_NAME (templates.link)" ;;
+        2) die "host.massadd failed: no reply from $API: $(curl_error)" ;;
+        *)
+            err=$(api_error)
+            case $err in
+                *'would be linked twice'*) die "cannot link template $tpl (templates.link) to host $HOST_NAME: $err. $tpl links a template that the host has already (e.g. \"Kubernetes Cluster by HTTP\", which \"Kubernetes Cluster by HTTP (extended)\" links): remove it from templates.link, or unlink that one from the host WITHOUT clearing (Data collection > Hosts > the host > Templates: Unlink, not Unlink and clear; its items and their history stay), then run again (helm upgrade). README, Templates." ;;
+            esac
+            die "cannot link template $tpl (templates.link) to host $HOST_NAME: $err" ;;
+    esac
+done < "$WORK/extraids"
 
 log "done: proxy $PROXY_NAME and host $HOST_NAME"

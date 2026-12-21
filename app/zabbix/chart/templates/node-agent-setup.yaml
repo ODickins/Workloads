@@ -4,8 +4,9 @@
 {{- $tokenSecret := include "zabbix.nodeAgent.apiTokenSecret" . -}}
 {{- $central := eq (include "zabbix.nodeAgent.setupMode" .) "central" -}}
 {{- $caSecret := and $central (include "zabbix.centralApiCaSecret" .) -}}
-# The setup Job's script. Its own ConfigMap, only with the Job: the <fullname>-scripts ConfigMap
-# feeds checksum/scripts of the server and web pods, which a change here must not restart.
+# The setup Job's script and the API client it sources (files/zabbix-api.sh). Their own
+# ConfigMap, only with the Job: the <fullname>-scripts ConfigMap feeds checksum/scripts of the
+# server and web pods, which a change here must not restart.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -15,6 +16,8 @@ metadata:
 data:
   node-agent-setup.sh: |
     {{- .Files.Get "files/node-agent-setup.sh" | nindent 4 }}
+  zabbix-api.sh: |
+    {{- .Files.Get "files/zabbix-api.sh" | nindent 4 }}
 ---
 {{- if $central }}
 # Configures the central Zabbix server for this cluster's node agents over its API

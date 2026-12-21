@@ -107,6 +107,10 @@ NOTE: proxy.register.takeOver is true: the Job adopts a proxy "{{ $p.hostname }}
 "k8s-{{ .Values.clusterName }}" monitored by the server or a proxy group{{ end }}. Set it back to false after this upgrade.
 {{- else }}, or that nobody did (made by hand: proxy.register.takeOver).
 {{- end }}
+{{- if and .Values.kubernetesMonitoring.enabled (not (include "zabbix.templates.values" . | fromJson).builtin) }}
+A host that has the wrapper "Kubernetes Cluster by HTTP (extended)" (kubernetesMonitoring.templates turned off again) is moved
+back to "Kubernetes Cluster by HTTP" without clearing: its items and history stay (the PVC usage items too, unlinked).
+{{- end }}
 A failed Job is kept for its log for a day. If the central API doesn't answer within
 proxy.register.timeoutSeconds, the Job (a post-install/post-upgrade hook) fails and the release is
 marked failed (--atomic rolls it back, the proxy too). The Job may run up to {{ add (int $p.register.timeoutSeconds) 120 }}s
@@ -286,6 +290,51 @@ Remove it once the new key is set (README, PSK: rotating the key).
 {{- end }}
 
 Removed nodes stay in Zabbix as unavailable hosts: autoregistration never deletes hosts (README).
+{{- end }}
+{{- $tv := include "zabbix.templates.values" . | fromJson }}
+{{- $tmode := include "zabbix.templates.apiMode" . }}
+{{- $where := ternary (printf "the central server (%s)" (include "zabbix.centralApiUrl" .)) "this release's Zabbix" (eq $tmode "central") }}
+{{- if include "zabbix.templates.job" . }}
+
+Templates: the Job {{ $fullname }}-template-import (after every install and upgrade, before the other Jobs) imports into {{ $where }}
+{{- if $tv.builtin }}
+"Kubernetes PVC usage by HTTP" and the wrapper "Kubernetes Cluster by HTTP (extended)" (it links "Kubernetes Cluster by HTTP",
+which must be there: Zabbix ships it)
+{{- end }}
+{{- if $tv.import }}{{ if $tv.builtin }}, then{{ end }} templates.import ({{ keys $tv.import | sortAlpha | join ", " }}){{ end }}
+{{- if $tv.link }}, then links templates.link to {{ keys $tv.link | sortAlpha | join ", " }} (existing hosts only
+{{- with include "zabbix.templates.registerHost" . }}{{ if hasKey $tv.link . }}; {{ . }}: the proxy register Job links them once it has created the host{{ end }}{{ end }}){{ end }}.
+{{- if and $tv.builtin (not (and .Values.proxy.enabled .Values.proxy.register.enabled)) }}
+Link "Kubernetes Cluster by HTTP (extended)" to the cluster's host instead of "Kubernetes Cluster by HTTP"
+{{- if not $tv.link }} (templates.link can do it){{ end }}.
+A host that has the vendor template: unlink that one WITHOUT clearing first (Unlink, not Unlink and
+clear: the items and their history stay and are linked again); README, Templates.
+{{- else if $tv.builtin }}
+proxy.register links the wrapper to "k8s-{{ .Values.clusterName }}" (a host linked to "Kubernetes Cluster by HTTP" is moved to it, keeping its history;
+with kubernetesMonitoring.templates turned off again it is moved back the same way).
+{{- end }}
+{{- if $tv.builtin }}
+A built-in template that Zabbix already has in a newer revision (tag chart-template-revision, imported by a newer chart,
+e.g. another cluster's release on the same server) is skipped, with a log line: keep clusters on one server roughly in step.
+{{- end }}
+  kubectl -n {{ .Release.Namespace }} logs job/{{ $fullname }}-template-import
+{{- else if include "zabbix.templates.wanted" . }}
+
+Templates: no Zabbix API here ({{ if .Values.server.enabled }}web.enabled=false{{ else }}remote mode without nodeAgent.autoregistration.apiUrl{{ end }}), so nothing was imported. Import them yourself
+on {{ if .Values.server.enabled }}the frontend that uses this server's database{{ else }}the central server{{ end }} (Data collection > Templates > Import):
+{{- if $tv.builtin }}
+the chart's files/zabbix-templates/kubernetes_pvc_usage.yaml first, then kubernetes_cluster_extended.yaml
+(helm pull the chart to get them), and link "Kubernetes Cluster by HTTP (extended)" to the cluster's host
+{{- end }}
+{{- if $tv.import }}{{ if $tv.builtin }};{{ end }} templates.import ({{ keys $tv.import | sortAlpha | join ", " }}){{ end }}
+{{- if $tv.link }}; and link templates.link by hand{{ end }}.
+{{- end }}
+{{- with include "zabbix.templates.sync" . }}
+
+Templates from a folder: the {{ . }} pod's template-sync container imports the *.yaml, *.yml, *.xml and *.json files of
+templates.folder into {{ $where }} when the pod starts{{ if gt (int $tv.folder.rescanInterval) 0 }}, and every {{ $tv.folder.rescanInterval }}s the files that changed{{ end }}.
+Errors are logged and tried again; they don't affect the {{ . }}:
+  kubectl -n {{ $.Release.Namespace }} logs -l app.kubernetes.io/instance={{ $.Release.Name }},app.kubernetes.io/component={{ . }} -c template-sync --tail=50
 {{- end }}
 {{- $apiUrl := include "zabbix.centralApiUrl" . }}
 {{- if and (hasPrefix "http://" $apiUrl) (or (include "zabbix.nodeAgent.setup" .) (and .Values.proxy.enabled .Values.proxy.register.enabled)) }}

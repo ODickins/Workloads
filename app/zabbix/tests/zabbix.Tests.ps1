@@ -133,7 +133,9 @@ BeforeAll {
             }
             return $null
         }
-        if ($v -match '^[|>][+-]?$') { return (Read-YamlBlock $p $Ind $v) }
+        # (An explicit indentation, "|2", as the chart writes template files: it is the block's
+        # indentation relative to the key's, which Read-YamlBlock takes from the first line.)
+        if ($v -match '^[|>][+-]?[1-9]?[+-]?$') { return (Read-YamlBlock $p $Ind $v) }
         $r = ConvertFrom-YamlScalar $v
         , $r
     }
@@ -276,8 +278,8 @@ BeforeAll {
 
     # A Secret or ConfigMap volume: the source's keys (or its items) as files, root:<gid>, with
     # the volume's file modes.
-    function New-SourceVolume([string]$Name, $Files, $Source, [string]$Gid) {
-        $default = ConvertTo-Mode ($Source.defaultMode ?? '0644')
+    function Get-SourceFiles([string]$Name, $Files, $Source, [string]$DefaultMode) {
+        $default = ConvertTo-Mode ($Source.defaultMode ?? $DefaultMode ?? '0644')
         $out = [ordered]@{}
         if ($Source.items) {
             foreach ($it in $Source.items) {
@@ -287,15 +289,25 @@ BeforeAll {
         } else {
             foreach ($k in $Files.Keys) { $out[$k] = @($Files[$k], $default) }
         }
+        $out
+    }
+    function New-SourceVolume([string]$Name, $Files, $Source, [string]$Gid) {
+        New-FilesVolume $Name (Get-SourceFiles $Name $Files $Source) $Gid
+    }
+    # A volume with these files (path -> @(content, mode); paths may have folders).
+    function New-FilesVolume([string]$Name, $Out, [string]$Gid) {
+        $out = $Out
         $dir = Join-Path $Work "src-$Name"
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         $chmod = foreach ($f in $out.Keys) {
-            [IO.File]::WriteAllText((Join-Path $dir $f), $out[$f][0])
+            $path = Join-Path $dir $f
+            New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
+            [IO.File]::WriteAllText($path, $out[$f][0])
             "chmod $($out[$f][1]) '/v/$f'"
         }
         $vol = New-DockerVolume $Name
         docker run --rm -v "${dir}:/src:ro" -v "${vol}:/v" $AlpineImage sh -c `
-            "cp -a /src/. /v/ && chown -R 0:$Gid /v && chmod 0755 /v && $($chmod -join ' && ')" | Out-Null
+            "cp -a /src/. /v/ && chown -R 0:$Gid /v && find /v -type d -exec chmod 0755 {} + && $($chmod -join ' && ')" | Out-Null
         Assert-Native "fill volume $vol"
         $vol
     }
@@ -344,6 +356,23 @@ BeforeAll {
                              elseif ($vol.Contains('secret')) { Get-SecretData $Pod.Docs $srcName }
                              else { (Get-Manifest $Pod.Docs 'ConfigMap' $srcName).data }
                     $Pod.Vols[$key] = New-SourceVolume "$($Pod.Name)-$key" $files $src $fsGroup
+                }
+                $a += @('-v', "$($Pod.Vols[$key]):$($vm.mountPath):ro")
+            } elseif ($vol.Contains('projected')) {
+                # Its sources' files in one volume (configMap and secret sources).
+                if (-not $Pod.Vols.Contains($key)) {
+                    $out = [ordered]@{}
+                    foreach ($ps in $vol.projected.sources) {
+                        $src = $ps.configMap ?? $ps.secret
+                        if (-not $src) { throw "$($C.name): projected source of $($vm.name) is not emulated" }
+                        $srcName = $src.name
+                        $files = if ($Pod.Sources.Contains($srcName)) { $Pod.Sources[$srcName] }
+                                 elseif ($ps.Contains('secret')) { Get-SecretData $Pod.Docs $srcName }
+                                 else { (Get-Manifest $Pod.Docs 'ConfigMap' $srcName).data }
+                        $f = Get-SourceFiles "$($Pod.Name)-$key" $files $src $vol.projected.defaultMode
+                        foreach ($k in $f.Keys) { $out[$k] = $f[$k] }
+                    }
+                    $Pod.Vols[$key] = New-FilesVolume "$($Pod.Name)-$key" $out $fsGroup
                 }
                 $a += @('-v', "$($Pod.Vols[$key]):$($vm.mountPath):ro")
             } elseif ($vol.Contains('persistentVolumeClaim')) {
@@ -2081,15 +2110,186 @@ Describe 'Remote mode: proxy, register Job and central setup (bundled stack as t
         $j.Log | Should -Match 'proxy "rm-no-such-proxy" not found on the server at .+: create it'
     }
 
+    It 'imports the templates into the central server and moves the cluster host to the wrapper, keeping its items (kubernetesMonitoring.templates)' {
+        # The host is linked to "Kubernetes Cluster by HTTP" directly (registered above).
+        $before = Get-RmHost
+        $before[0].parentTemplates.host | Should -Contain 'Kubernetes Cluster by HTTP'
+        $hid = $before[0].hostid
+        $items = @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid', 'key_'); inherited = $true }).result)
+        $items.Count | Should -BeGreaterThan 0
+        $r = Invoke-Helm ($RmSet + @('kubernetesMonitoring.templates.enabled=true')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        # Central mode: the central API with the API token.
+        $jobEnv = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 'rm-zabbix-template-import') 'import').Env
+        $jobEnv['ZBX_API_URL'] | Should -Be "$BBase/api_jsonrpc.php"
+        $jobEnv['ZBX_API_TOKEN_FILE'] | Should -Be '/run/secrets/zabbix-api/token'
+        $imp = Invoke-RmJob $r 'rm-zabbix-template-import' 'import' 'rm-tpl' $RmSourcesSamePsk
+        $imp.ExitCode | Should -Be 0 -Because $imp.Log
+        $imp.Log | Should -Match 'using the API token from the Secret'
+        $imp.Log | Should -Match 'imported kubernetes_pvc_usage\.yaml'
+        $imp.Log | Should -Match 'imported kubernetes_cluster_extended\.yaml'
+        $imp.Log | Should -Not -Match ([regex]::Escape($RmToken))
+        $reg = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-wrapper' $RmSourcesSamePsk
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $reg.Log | Should -Match 'moved host "k8s-rm" \(\d+\) from template "Kubernetes Cluster by HTTP" to "Kubernetes Cluster by HTTP \(extended\)"'
+        $after = Get-RmHost
+        $after[0].parentTemplates.host | Should -Contain 'Kubernetes Cluster by HTTP extended'
+        $after[0].parentTemplates.host | Should -Not -Contain 'Kubernetes Cluster by HTTP'
+        # The administrator's own template (added above) stays.
+        $after[0].parentTemplates.host | Should -Contain 'ICMP Ping'
+        # Unlinked without clearing: the same items (and so their history), now from the wrapper.
+        $now = @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid', 'key_'); inherited = $true }).result)
+        foreach ($i in $items) { $now.itemid | Should -Contain $i.itemid }
+        @($now | Group-Object key_ | Where-Object Count -gt 1).Count | Should -Be 0
+        # Again: nothing to move, no duplicates.
+        $reg2 = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-wrapper2' $RmSourcesSamePsk
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Not -Match 'moved host'
+        @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid'); inherited = $true }).result).Count | Should -Be $now.Count
+    }
+
+    It 'moves the cluster host back to "Kubernetes Cluster by HTTP" when kubernetesMonitoring.templates is turned off again, keeping its items' {
+        # The host has the wrapper (the test above); $Rm has kubernetesMonitoring on, its templates off.
+        $before = Get-RmHost
+        $before[0].parentTemplates.host | Should -Contain 'Kubernetes Cluster by HTTP extended'
+        $hid = $before[0].hostid
+        $items = @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid', 'key_') }).result)
+        $items.Count | Should -BeGreaterThan 0
+        (Get-ContainerSpec (Get-Manifest $Rm.Docs 'Job' 'rm-zabbix-proxy-register') 'register').Env['ZBX_TEMPLATE'] | Should -Be '"Kubernetes Cluster by HTTP"'
+        $reg = Invoke-RmJob $Rm 'rm-zabbix-proxy-register' 'register' 'rm-reg-back'
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $reg.Log | Should -Match 'moved host "k8s-rm" \(\d+\) from template "Kubernetes Cluster by HTTP extended" back to "Kubernetes Cluster by HTTP"'
+        $reg.Log | Should -Not -Match 'would be linked twice'
+        $after = Get-RmHost
+        $after[0].parentTemplates.host | Should -Contain 'Kubernetes Cluster by HTTP'
+        $after[0].parentTemplates.host | Should -Not -Contain 'Kubernetes Cluster by HTTP extended'
+        $after[0].parentTemplates.host | Should -Contain 'ICMP Ping'
+        # Unlinked without clearing: the same items (and so their history); the vendor's linked to it again.
+        $now = @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid', 'key_') }).result)
+        foreach ($i in $items) { $now.itemid | Should -Contain $i.itemid }
+        @($now | Group-Object key_ | Where-Object Count -gt 1).Count | Should -Be 0
+        $vendorId = (Invoke-Rm 'template.get' @{ filter = @{ host = @('Kubernetes Cluster by HTTP') }; output = @('templateid') }).result[0].templateid
+        $vendorItems = @((Invoke-Rm 'item.get' @{ templateids = @($vendorId); output = @('itemid', 'key_') }).result)
+        $vendorItems.Count | Should -BeGreaterThan 0
+        foreach ($vi in $vendorItems) {
+            $hi = @($now | Where-Object key_ -eq $vi.key_)
+            $hi.Count | Should -Be 1 -Because $vi.key_
+            (Invoke-Rm 'item.get' @{ itemids = @($hi[0].itemid); output = @('templateid') }).result[0].templateid | Should -Be $vi.itemid -Because $vi.key_
+        }
+        # Again: nothing to move, nothing changes.
+        $reg2 = Invoke-RmJob $Rm 'rm-zabbix-proxy-register' 'register' 'rm-reg-back2'
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Not -Match 'moved host'
+        @((Get-RmHost)[0].parentTemplates.host | Sort-Object) -join ',' | Should -Be (@($after[0].parentTemplates.host | Sort-Object) -join ',')
+        @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid') }).result).Count | Should -Be $now.Count
+    }
+
+    It 'links templates.link of the cluster host on a first install: the import Job leaves it to the register Job, which creates the host' {
+        $set = $RmSet + @('clusterName=rmlink', 'proxy.hostname=rmlink-proxy', 'templates.link.k8s-rmlink={ICMP Ping}')
+        $r = Invoke-Helm $set 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $hostOf = { (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmlink') }; output = @('hostid'); selectParentTemplates = @('host') }).result }
+        & $hostOf | Should -BeNullOrEmpty
+        # A host of templates.link that doesn't exist (not the cluster's) still fails the import Job before it imports anything.
+        $bad = Invoke-Helm ($set + @('templates.link.rm-no-such-host={ICMP Ping}')) 'rm'
+        $badJob = Invoke-RmJob $bad 'rm-zabbix-template-import' 'import' 'rm-link-bad'
+        $badJob.ExitCode | Should -Not -Be 0
+        $badJob.Log | Should -Match 'templates\.link: host "rm-no-such-host"; not found in Zabbix'
+        $badJob.Log | Should -Not -Match 'k8s-rmlink'
+        # Hook order: the import Job, then the register Job.
+        $imp = Invoke-RmJob $r 'rm-zabbix-template-import' 'import' 'rm-link-imp'
+        $imp.ExitCode | Should -Be 0 -Because $imp.Log
+        $imp.Log | Should -Match 'templates\.link of host "k8s-rmlink" \(the cluster''s host\): linked by the proxy register Job'
+        $reg = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-link-reg'
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $reg.Log | Should -Match 'created host "k8s-rmlink"'
+        $reg.Log | Should -Match 'linked template "ICMP Ping" to host "k8s-rmlink" \(templates\.link\)'
+        $h = & $hostOf
+        @($h[0].parentTemplates.host | Sort-Object) -join ',' | Should -Be 'ICMP Ping,Kubernetes Cluster by HTTP'
+        # Again (the next upgrade): nothing changes.
+        $imp2 = Invoke-RmJob $r 'rm-zabbix-template-import' 'import' 'rm-link-imp2'
+        $imp2.ExitCode | Should -Be 0 -Because $imp2.Log
+        $reg2 = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-link-reg2'
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Match 'host "k8s-rmlink" has template "ICMP Ping" \(templates\.link\)'
+        $reg2.Log | Should -Not -Match 'linked template'
+        @((& $hostOf)[0].parentTemplates.host | Sort-Object) -join ',' | Should -Be 'ICMP Ping,Kubernetes Cluster by HTTP'
+    }
+
+    It 'leaves a cluster host that has the vendor template through another template without the wrapper, with a warning' {
+        # A host registered with the vendor template, then moved by hand to a template that links it.
+        $set = $RmSet + @('clusterName=rmvia', 'proxy.hostname=rmvia-proxy')
+        $r = Invoke-Helm $set 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $reg = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-via-reg'
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $hid = (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmvia') }; output = @('hostid') }).result[0].hostid
+        $vendor = (Invoke-Rm 'template.get' @{ filter = @{ host = @('Kubernetes Cluster by HTTP') }; output = @('templateid') }).result[0].templateid
+        $tgid = (Invoke-Rm 'templategroup.get' @{ filter = @{ name = @('Templates/Applications') }; output = @('groupid') }).result[0].groupid
+        $via = (Invoke-Rm 'template.create' @{ host = 'Test rm via'; groups = @(@{ groupid = $tgid }); templates = @(@{ templateid = $vendor }) }).result.templateids[0]
+        $via | Should -Not -BeNullOrEmpty
+        Invoke-Rm 'host.update' @{ hostid = $hid; templates = @(@{ templateid = $via }) } | Out-Null
+        # The built-in templates on: the wrapper would link the vendor template a second time.
+        $on = Invoke-Helm ($set + @('kubernetesMonitoring.templates.enabled=true')) 'rm'
+        $on.ExitCode | Should -Be 0 -Because $on.Text
+        $imp = Invoke-RmJob $on 'rm-zabbix-template-import' 'import' 'rm-via-imp'
+        $imp.ExitCode | Should -Be 0 -Because $imp.Log
+        $reg2 = Invoke-RmJob $on 'rm-zabbix-proxy-register' 'register' 'rm-via-reg2'
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Match 'WARNING: host "k8s-rmvia" \(\d+\) has template "Kubernetes Cluster by HTTP" through another template it links \(template ids: \d+\), not directly: not linking "Kubernetes Cluster by HTTP \(extended\)"'
+        $reg2.Log | Should -Not -Match 'would be linked twice'
+        @((Invoke-Rm 'host.get' @{ hostids = @($hid); output = @('hostid'); selectParentTemplates = @('host') }).result[0].parentTemplates.host) -join ',' | Should -Be 'Test rm via'
+    }
+
+    It 'leaves the vendor template to a templates.link template that links it: not linked directly, no move back (the administrator''s own wrapper)' {
+        $vendor = (Invoke-Rm 'template.get' @{ filter = @{ host = @('Kubernetes Cluster by HTTP') }; output = @('templateid') }).result[0].templateid
+        $tgid = (Invoke-Rm 'templategroup.get' @{ filter = @{ name = @('Templates/Applications') }; output = @('groupid') }).result[0].groupid
+        $own = (Invoke-Rm 'template.create' @{ host = 'Test rm own'; groups = @(@{ groupid = $tgid }); templates = @(@{ templateid = $vendor }) }).result.templateids[0]
+        $own | Should -Not -BeNullOrEmpty
+        $hostOf = { (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmown') }; output = @('hostid'); selectParentTemplates = @('host') }).result }
+        # A first install: the host is created without the vendor template, which "Test rm own" brings.
+        $r = Invoke-Helm ($RmSet + @('clusterName=rmown', 'proxy.hostname=rmown-proxy', 'templates.link.k8s-rmown={Test rm own}')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $reg = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-own-reg'
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $reg.Log | Should -Match 'templates\.link of host "k8s-rmown" has "Test rm own", which links "Kubernetes Cluster by HTTP": not linking "Kubernetes Cluster by HTTP" directly'
+        $reg.Log | Should -Match 'created host "k8s-rmown" \(\d+\), monitored by proxy "rmown-proxy", macros set'
+        $reg.Log | Should -Match 'linked template "Test rm own" to host "k8s-rmown" \(templates\.link\)'
+        @((& $hostOf)[0].parentTemplates.host) -join ',' | Should -Be 'Test rm own'
+        # Again: nothing changes.
+        $reg2 = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-own-reg2'
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Match 'host "k8s-rmown" has template "Test rm own" \(templates\.link\)'
+        $reg2.Log | Should -Not -Match 'linked template|moved host'
+        @((& $hostOf)[0].parentTemplates.host) -join ',' | Should -Be 'Test rm own'
+        # The chart's wrapper in ZBX_EXTRA_TEMPLATES with the built-ins off (the render refuses it;
+        # given to the script directly): a host on the wrapper stays on it, not moved back.
+        $wrapper = (Invoke-Rm 'template.get' @{ filter = @{ host = @('Kubernetes Cluster by HTTP extended') }; output = @('templateid') }).result[0].templateid
+        $wrapper | Should -Not -BeNullOrEmpty
+        Invoke-Rm 'host.update' @{ hostid = (& $hostOf)[0].hostid; templates = @(@{ templateid = $wrapper }) } | Out-Null
+        $pod = Start-RenderedPod -Rendered $r -Workload 'rm-zabbix-proxy-register' -Name "rm-own-wrap-$([guid]::NewGuid().ToString('N').Substring(0, 6))" `
+            -Sources $RmSources -SetEnv @{ register = @{ ZBX_EXTRA_TEMPLATES = '"Kubernetes Cluster by HTTP (extended)"' } }
+        $c = $pod.Names['register']
+        $code = [int](Join-Output (docker wait $c))
+        $log = Join-Output (docker logs $c 2>&1)
+        $code | Should -Be 0 -Because $log
+        $log | Should -Match 'has "Kubernetes Cluster by HTTP \(extended\)", which links "Kubernetes Cluster by HTTP": not linking'
+        $log | Should -Match 'host "k8s-rmown" has template "Kubernetes Cluster by HTTP \(extended\)" \(templates\.link\)'
+        $log | Should -Not -Match 'moved host|would be linked twice'
+        @((& $hostOf)[0].parentTemplates.host) -join ',' | Should -Be 'Kubernetes Cluster by HTTP extended'
+    }
+
     AfterAll {
         if ($RmProxyPod) { docker rm -f @($RmProxyPod.Names.Values) $RmProxyPod.Holder 2>$null | Out-Null }
         docker rm -f "$Id-rm-node-agent" 2>$null | Out-Null
         if ($RmSession) {
-            $hosts = @((Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rm', 'k8s-rmbad', 'rm-test-node') }; output = @('hostid') }).result.hostid | Where-Object { $_ })
+            $hosts = @((Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rm', 'k8s-rmbad', 'rm-test-node', 'k8s-rmlink', 'k8s-rmvia', 'k8s-rmown') }; output = @('hostid') }).result.hostid | Where-Object { $_ })
             if ($hosts) { Invoke-Rm 'host.delete' $hosts | Out-Null }
+            $tpls = @((Invoke-Rm 'template.get' @{ filter = @{ host = @('Test rm via', 'Test rm own') }; output = @('templateid') }).result.templateid | Where-Object { $_ })
+            if ($tpls) { Invoke-Rm 'template.delete' $tpls | Out-Null }
             $actions = @((Invoke-Rm 'action.get' @{ filter = @{ name = @('k8s node agents (rm)') } }).result.actionid | Where-Object { $_ })
             if ($actions) { Invoke-Rm 'action.delete' $actions | Out-Null }
-            $proxies = @((Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-proxy', 'rm-bad-proxy', 'rm-dup-proxy', 'rm-other-proxy', 'rm-hand-proxy') } }).result.proxyid | Where-Object { $_ })
+            $proxies = @((Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-proxy', 'rm-bad-proxy', 'rm-dup-proxy', 'rm-other-proxy', 'rm-hand-proxy', 'rmlink-proxy', 'rmvia-proxy', 'rmown-proxy') } }).result.proxyid | Where-Object { $_ })
             if ($proxies) { Invoke-Rm 'proxy.delete' $proxies | Out-Null }
             $records = @((Invoke-Rm 'usermacro.get' @{ globalmacro = $true; output = @('globalmacroid'); search = @{ macro = '{$K8S.PROXY.CLUSTER:' } }).result.globalmacroid | Where-Object { $_ })
             if ($records) { Invoke-Rm 'usermacro.deleteglobal' $records | Out-Null }
@@ -2099,6 +2299,453 @@ Describe 'Remote mode: proxy, register Job and central setup (bundled stack as t
         # The record and the autoregistration PSK the setup Jobs set: later Describes start from
         # a server without them (another identity would be refused).
         Reset-ArPsk
+    }
+}
+
+Describe 'Zabbix templates: import Job and template-sync (bundled)' {
+    # The template import Job (kubernetesMonitoring.templates, templates.import, templates.link)
+    # and the template-sync container (templates.folder), run like their manifests against the
+    # bundled stack's API.
+    BeforeAll {
+        $script:TplSession = Get-ApiToken $BBase 'Admin' $BAdminPassword
+        function Invoke-Tpl([string]$Method, $Params) { Invoke-ZabbixApi -Base $BBase -Method $Method -Token $TplSession -Params $Params }
+        # A fixed UUIDv4 (32 hex digits, as Zabbix wants it) for a name, so a file imported again
+        # updates the same template.
+        function Get-TplUuid([string]$Name) {
+            $h = ([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes($Name)) | ForEach-Object { $_.ToString('x2') }) -join ''
+            $h.Substring(0, 12) + '4' + $h.Substring(13, 3) + '8' + $h.Substring(17)
+        }
+        # A Zabbix 8.0 template export (YAML) with trapper items "<key>" named "<name>", linking $Links.
+        function New-TplYaml([string]$Name, [hashtable]$Items, [string[]]$Links = @()) {
+            $y = "zabbix_export:`n  version: '8.0'`n  template_groups:`n    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6`n      name: Templates/Applications`n"
+            $y += "  templates:`n    - uuid: $(Get-TplUuid $Name)`n      template: '$Name'`n      name: '$Name'`n"
+            if ($Links) { $y += "      templates:`n" + (($Links | ForEach-Object { "        - name: '$_'`n" }) -join '') }
+            $y += "      groups:`n        - name: Templates/Applications`n"
+            if ($Items.Count) {
+                $y += "      items:`n"
+                foreach ($k in ($Items.Keys | Sort-Object)) {
+                    $y += "        - uuid: $(Get-TplUuid "$Name/$k")`n          name: '$($Items[$k])'`n          type: TRAP`n          key: $k`n"
+                }
+            }
+            $y
+        }
+        function Get-Tpl([string]$Name) {
+            (Invoke-Tpl 'template.get' @{ filter = @{ host = @($Name) }; output = @('templateid', 'host', 'name')
+                selectParentTemplates = @('host'); selectItems = @('itemid', 'key_', 'name') }).result
+        }
+        function Export-Tpl([string[]]$Names) {
+            $ids = @(foreach ($n in $Names) { (Get-Tpl $n).templateid })
+            (Invoke-Tpl 'configuration.export' @{ format = 'yaml'; options = @{ templates = $ids } }).result
+        }
+
+        # The user's templates: a_child links z_base (name order is the wrong order), plus JSON.
+        $script:TplFiles = @{
+            'a_child.yaml' = New-TplYaml 'Test tpl child' @{ 'test.child' = 'Child item' } @('Test tpl base')
+            'z_base.yaml'  = New-TplYaml 'Test tpl base' @{ 'test.base.a' = 'Base item A'; 'test.base.b' = 'Base item B' }
+            't.json'       = '{"zabbix_export":{"version":"8.0","template_groups":[{"uuid":"a571c0d144b14fd4a87a9d9b2aa9fcd6","name":"Templates/Applications"}],"templates":[{"uuid":"' + (Get-TplUuid 'Test tpl json') + '","template":"Test tpl json","name":"Test tpl json","groups":[{"name":"Templates/Applications"}]}]}}'
+        }
+        $script:TplFileArgs = @(foreach ($k in $TplFiles.Keys) {
+            $p = Join-Path $Work "tpl-$k"
+            [IO.File]::WriteAllText($p, $TplFiles[$k])
+            '--set-file'; "templates.import.$($k -replace '\.', '\.')=$p"
+        })
+        # Hosts to link to (the Job never creates hosts).
+        $gid = (Invoke-Tpl 'hostgroup.get' @{ filter = @{ name = @('Linux servers') } }).result[0].groupid
+        $vendor = (Get-Tpl 'Kubernetes Cluster by HTTP').templateid
+        foreach ($h in @{ host = 'tpl-host' }, @{ host = 'tpl-vendor'; templates = @(@{ templateid = $vendor }) }) {
+            Invoke-Tpl 'host.create' ($h + @{ groups = @(@{ groupid = $gid }) }) | Out-Null
+        }
+        $script:TplSet = @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true',
+            'templates.link.tpl-host={Test tpl child,Kubernetes Cluster by HTTP (extended)}')
+
+        # Renders the chart and runs the template import Job's pod to completion.
+        function Invoke-TplJob([string[]]$Set = $TplSet, [string]$Name = 'tpl', [hashtable]$Sources = @{}, [string[]]$Extra = $TplFileArgs) {
+            $r = Invoke-Helm $Set 't' $Extra
+            if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+            $src = @{ 't-zabbix-admin' = @{ password = $BAdminPassword } }
+            foreach ($k in $Sources.Keys) { $src[$k] = $Sources[$k] }
+            $pod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-template-import' -Name "$Name-$([guid]::NewGuid().ToString('N').Substring(0, 6))" `
+                -Sources $src -SetEnv @{ import = @{ ZBX_API_URL = "$BBase/api_jsonrpc.php"; ZBX_IMPORT_TIMEOUT = '60' } }
+            $c = $pod.Names['import']
+            $code = docker wait $c
+            [pscustomobject]@{ ExitCode = [int](Join-Output $code); Log = (Join-Output (docker logs $c 2>&1)); Rendered = $r }
+        }
+        $activeSessions = "SELECT count(*) FROM sessions s JOIN users u ON u.userid = s.userid WHERE u.username = 'Admin' AND s.status = 0"
+        $script:TplSessionsBefore = Invoke-BundledSql $activeSessions
+        $script:Tpl1 = Invoke-TplJob -Name 'tpl1'
+        $script:TplNames = @('Kubernetes PVC usage by HTTP', 'Kubernetes Cluster by HTTP extended', 'Test tpl child', 'Test tpl base', 'Test tpl json')
+        $script:TplExport1 = Export-Tpl $TplNames
+        $script:TplItems1 = @(foreach ($n in $TplNames) { (Get-Tpl $n).items.itemid })
+        $script:Tpl2 = Invoke-TplJob -Name 'tpl2'
+        $script:TplExport2 = Export-Tpl $TplNames
+        $script:TplItems2 = @(foreach ($n in $TplNames) { (Get-Tpl $n).items.itemid })
+        $script:TplSessionsAfter = Invoke-BundledSql $activeSessions
+    }
+
+    It 'imports the built-in templates, then the user''s in passes (YAML and JSON), then links' {
+        $Tpl1.ExitCode | Should -Be 0 -Because $Tpl1.Log
+        $Tpl1.Log | Should -Match 'imported kubernetes_pvc_usage\.yaml(.|\n)*imported kubernetes_cluster_extended\.yaml'
+        $Tpl1.Log | Should -Match 'imported t\.json \(json\)'
+        # a_child links z_base: tried again after it.
+        $Tpl1.Log | Should -Match 'trying again after the templates imported in this pass: a_child\.yaml'
+        $Tpl1.Log | Should -Match 'imported z_base\.yaml \(yaml\)(.|\n)*imported a_child\.yaml \(yaml\)'
+        $Tpl1.Log | Should -Match 'linked template "Test tpl child" to host "tpl-host"'
+        $Tpl1.Log | Should -Match 'linked template "Kubernetes Cluster by HTTP \(extended\)" to host "tpl-host"'
+        $w = Get-Tpl 'Kubernetes Cluster by HTTP extended'
+        $w.name | Should -Be 'Kubernetes Cluster by HTTP (extended)'
+        @($w.parentTemplates.host | Sort-Object) -join ',' | Should -Be 'Kubernetes Cluster by HTTP,Kubernetes PVC usage by HTTP'
+        @((Get-Tpl 'Kubernetes PVC usage by HTTP').items.key_ | Sort-Object) -join ',' | Should -Be 'kube.pvc.usage.errors,kube.pvc.usage.errors.nodes,kube.pvc.usage.get'
+        # The script as in the file, backslashes and quotes included (the request is JSON-escaped).
+        $js = (Invoke-Tpl 'item.get' @{ templated = $true; output = @('params'); filter = @{ key_ = @('kube.pvc.usage.get') } }).result[0].params
+        $js | Should -Match ([regex]::Escape('!/^https:\/\//i.test(url)'))
+        $js | Should -Match ([regex]::Escape('or set {$'' + ''HTTP.TLS.VERIFY} to `none`'))
+        (Get-Tpl 'Test tpl child').parentTemplates.host | Should -Be 'Test tpl base'
+        Get-Tpl 'Test tpl json' | Should -Not -BeNullOrEmpty
+        $h = (Invoke-Tpl 'host.get' @{ filter = @{ host = @('tpl-host') }; selectParentTemplates = @('host') }).result[0]
+        @($h.parentTemplates.host | Sort-Object) -join ',' | Should -Be 'Kubernetes Cluster by HTTP extended,Test tpl child'
+    }
+
+    It 'changes nothing on a second run (same export, same items, links kept)' {
+        $Tpl2.ExitCode | Should -Be 0 -Because $Tpl2.Log
+        $Tpl2.Log | Should -Match 'host "tpl-host" has template "Test tpl child"'
+        $Tpl2.Log | Should -Not -Match 'linked template'
+        $Tpl2.Log | Should -Not -Match 'trying again'   # z_base is there now
+        $TplExport2 | Should -BeExactly $TplExport1
+        @($TplItems2 | Sort-Object) -join ',' | Should -Be (@($TplItems1 | Sort-Object) -join ',')
+    }
+
+    It 'updates an edited item in place, deletes an item the file no longer has, and makes no duplicates' {
+        $pvc = (Get-Manifest $Tpl1.Rendered.Docs 'ConfigMap' 't-zabbix-template-builtin').data
+        $edited = @{}; foreach ($k in $pvc.Keys) { $edited[$k] = $pvc[$k] }
+        $edited['kubernetes_pvc_usage.yaml'] = $pvc['kubernetes_pvc_usage.yaml'].Replace("name: 'Get PVC usage'", "name: 'Get PVC usage (edited)'")
+        $edited['kubernetes_pvc_usage.yaml'] | Should -Not -Be $pvc['kubernetes_pvc_usage.yaml']
+        $get = (Get-Tpl 'Kubernetes PVC usage by HTTP').items | Where-Object key_ -eq 'kube.pvc.usage.get'
+        # z_base.yaml (the user's third ConfigMap, by name order) without item B, and item A renamed.
+        $base = New-TplYaml 'Test tpl base' @{ 'test.base.a' = 'Base item A (edited)' }
+        $r = Invoke-TplJob -Name 'tpl-edit' -Sources @{ 't-zabbix-template-builtin' = $edited; 't-zabbix-template-import-2' = @{ 'z_base.yaml' = $base } }
+        $r.ExitCode | Should -Be 0 -Because $r.Log
+        $now = (Get-Tpl 'Kubernetes PVC usage by HTTP').items | Where-Object key_ -eq 'kube.pvc.usage.get'
+        @($now).Count | Should -Be 1
+        $now.itemid | Should -Be $get.itemid
+        $now.name | Should -Be 'Get PVC usage (edited)'
+        $b = Get-Tpl 'Test tpl base'
+        @($b.items.key_) -join ',' | Should -Be 'test.base.a'
+        $b.items[0].name | Should -Be 'Base item A (edited)'
+        # On the host too: one item per key.
+        $hostItems = (Invoke-Tpl 'item.get' @{ host = 'tpl-host'; output = @('key_', 'name') }).result
+        @($hostItems | Group-Object key_ | Where-Object Count -gt 1).Count | Should -Be 0
+        ($hostItems | Where-Object key_ -eq 'kube.pvc.usage.get').name | Should -Be 'Get PVC usage (edited)'
+        $hostItems.key_ | Should -Not -Contain 'test.base.b'
+        # And back, as the chart has it.
+        $back = Invoke-TplJob -Name 'tpl-back'
+        $back.ExitCode | Should -Be 0 -Because $back.Log
+        ((Get-Tpl 'Kubernetes PVC usage by HTTP').items | Where-Object key_ -eq 'kube.pvc.usage.get').name | Should -Be 'Get PVC usage'
+        @((Get-Tpl 'Test tpl base').items.key_ | Sort-Object) -join ',' | Should -Be 'test.base.a,test.base.b'
+    }
+
+    It 'never logs the password, and logs out its API session' {
+        foreach ($j in $Tpl1, $Tpl2) {
+            $j.Log | Should -Not -Match ([regex]::Escape($BAdminPassword))
+            $j.Log | Should -Not -Match '[0-9a-f]{32}'
+        }
+        $TplSessionsAfter | Should -Be $TplSessionsBefore
+    }
+
+    It 'fails before importing anything when a host of templates.link doesn''t exist' {
+        $r = Invoke-TplJob -Set ($TplSet + @('templates.link.no-such-host={Test tpl json}')) -Name 'tpl-nohost'
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'templates\.link: host "no-such-host"; not found in Zabbix'
+        $r.Log | Should -Match 'Nothing was imported or linked'
+        $r.Log | Should -Not -Match 'template-import: imported '
+    }
+
+    It 'fails on a template file Zabbix refuses, with its reason, and links nothing' {
+        $bad = Join-Path $Work 'tpl-bad.yaml'
+        [IO.File]::WriteAllText($bad, "zabbix_export:`n  version: '8.0'`n  templates:`n    - template: 'Test tpl bad'`n")
+        $r = Invoke-TplJob -Set @('templates.link.tpl-vendor={Test tpl json}') -Name 'tpl-bad' -Extra ($TplFileArgs + @('--set-file', "templates.import.bad\.yaml=$bad"))
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'ERROR: configuration\.import of bad\.yaml failed: .+'
+        $r.Log | Should -Match 'these templates \(templates\.import\) were not imported: bad\.yaml'
+        $h = (Invoke-Tpl 'host.get' @{ filter = @{ host = @('tpl-vendor') }; selectParentTemplates = @('host') }).result[0]
+        $h.parentTemplates.host | Should -Not -Contain 'Test tpl json'
+    }
+
+    It 'refuses to link the wrapper next to the vendor template, with how to move the host' {
+        $r = Invoke-TplJob -Set @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true',
+            'templates.link.tpl-vendor={Kubernetes Cluster by HTTP (extended)}') -Name 'tpl-twice' -Extra @()
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'would be linked twice'
+        $r.Log | Should -Match 'unlink that one from the host WITHOUT clearing'
+        $h = (Invoke-Tpl 'host.get' @{ filter = @{ host = @('tpl-vendor') }; selectParentTemplates = @('host') }).result[0]
+        $h.parentTemplates.host | Should -Be 'Kubernetes Cluster by HTTP'
+    }
+
+    It 'fails before importing anything without "Kubernetes Cluster by HTTP"' {
+        $v = Get-Tpl 'Kubernetes Cluster by HTTP'
+        Invoke-Tpl 'template.update' @{ templateid = $v.templateid; host = 'Kubernetes Cluster by HTTP renamed'; name = 'Kubernetes Cluster by HTTP renamed' } | Out-Null
+        try {
+            $r = Invoke-TplJob -Name 'tpl-novendor' -Extra @() -Set @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true')
+        } finally {
+            Invoke-Tpl 'template.update' @{ templateid = $v.templateid; host = 'Kubernetes Cluster by HTTP'; name = 'Kubernetes Cluster by HTTP' } | Out-Null
+        }
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'import Kubernetes Cluster by HTTP first'
+        $r.Log | Should -Match 'Nothing was imported'
+        $r.Log | Should -Not -Match 'template-import: imported '
+    }
+
+    It 'skips a built-in that Zabbix has in a newer revision, and imports it on an equal or older one' {
+        $t = Get-Tpl 'Kubernetes PVC usage by HTTP'
+        function Set-TplRevision([string]$Rev) {
+            Invoke-Tpl 'template.update' @{ templateid = $t.templateid; tags = @(@{ tag = 'chart-template-revision'; value = $Rev }) } | Out-Null
+        }
+        function Get-TplRevision {
+            ((Invoke-Tpl 'template.get' @{ templateids = @($t.templateid); output = @('templateid'); selectTags = @('tag', 'value') }).result[0].tags |
+                Where-Object tag -eq 'chart-template-revision').value
+        }
+        function Get-PvcGetName { ((Get-Tpl 'Kubernetes PVC usage by HTTP').items | Where-Object key_ -eq 'kube.pvc.usage.get').name }
+        # A changed file (as an older chart's would be), so an import shows.
+        $pvc = (Get-Manifest $Tpl1.Rendered.Docs 'ConfigMap' 't-zabbix-template-builtin').data
+        $edited = @{}; foreach ($k in $pvc.Keys) { $edited[$k] = $pvc[$k] }
+        $edited['kubernetes_pvc_usage.yaml'] = $pvc['kubernetes_pvc_usage.yaml'].Replace("name: 'Get PVC usage'", "name: 'Get PVC usage (other chart)'")
+        Get-TplRevision | Should -Be '1'
+        try {
+            # Newer in Zabbix (another cluster's newer chart): skipped, nothing of it changes.
+            Set-TplRevision '999'
+            $r = Invoke-TplJob -Name 'tpl-newer' -Sources @{ 't-zabbix-template-builtin' = $edited }
+            $r.ExitCode | Should -Be 0 -Because $r.Log
+            $r.Log | Should -Match 'skipped kubernetes_pvc_usage\.yaml: "Kubernetes PVC usage by HTTP" in Zabbix has revision 999 \(chart-template-revision tag\), newer than this chart''s 1'
+            $r.Log | Should -Not -Match 'imported kubernetes_pvc_usage\.yaml'
+            $r.Log | Should -Match 'imported kubernetes_cluster_extended\.yaml'
+            Get-PvcGetName | Should -Be 'Get PVC usage'
+            Get-TplRevision | Should -Be '999'
+            # Older in Zabbix: imported, with this file's revision.
+            Set-TplRevision '0'
+            $r = Invoke-TplJob -Name 'tpl-older' -Sources @{ 't-zabbix-template-builtin' = $edited }
+            $r.ExitCode | Should -Be 0 -Because $r.Log
+            $r.Log | Should -Match 'imported kubernetes_pvc_usage\.yaml'
+            Get-PvcGetName | Should -Be 'Get PVC usage (other chart)'
+            Get-TplRevision | Should -Be '1'
+        } finally {
+            if ((Get-TplRevision) -ne '1') { Set-TplRevision '0' }
+            # Equal: imported (the chart's file again).
+            $back = Invoke-TplJob -Name 'tpl-rev-back'
+        }
+        $back.ExitCode | Should -Be 0 -Because $back.Log
+        $back.Log | Should -Match 'imported kubernetes_pvc_usage\.yaml'
+        Get-PvcGetName | Should -Be 'Get PVC usage'
+        Get-TplRevision | Should -Be '1'
+    }
+
+    It 'gives the API''s error message unescaped in the curl image (busybox sed)' {
+        $img = (Get-ContainerSpec (Get-Manifest $Tpl1.Rendered.Docs 'Job' 't-zabbix-template-import') 'import').Image
+        $dir = Join-Path $Work 'api-error'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Copy-Item "$Chart/files/zabbix-api.sh" $dir
+        [IO.File]::WriteAllText((Join-Path $dir 'reply'), '{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params.","data":"Template \"a\/b\" has a \\ and \"q\"."},"id":1}')
+        $out = docker run --rm -v "${dir}:/w:ro" --entrypoint /bin/sh $img -c 'LOG_NAME=t WORK=/w; . /w/zabbix-api.sh; api_error'
+        $LASTEXITCODE | Should -Be 0
+        Join-Output $out | Should -BeExactly 'Template "a/b" has a \ and "q".'
+    }
+
+    It 'stops a hanging Admin login at once on TERM, leaving no request file (api_login like every request)' {
+        $img = (Get-ContainerSpec (Get-Manifest $Tpl1.Rendered.Docs 'Job' 't-zabbix-template-import') 'import').Image
+        # An API that accepts the connection and never answers (nc on the container's loopback).
+        # (The password only in a file, so no command line of the container has it but a leak.)
+        $sh = 'WORK=$(mktemp -d); export WORK; ' +
+            '(sleep 60 | nc -l -p 8080 > /dev/null) & usleep 500000; ' +
+            '( LOG_NAME=t API=http://127.0.0.1:8080/api_jsonrpc.php CA_FILE= TIMEOUT=5; . /s/zabbix-api.sh; trap api_cleanup EXIT; trap "exit 1" TERM; api_login /s/pw ) & p=$!; ' +
+            'sleep 1; echo "args=$(ps -o args | grep -c "[s]3cret-login-pw")"; ' +
+            's=$(date +%s); kill -TERM $p; wait $p; echo "rc=$? took=$(( $(date +%s) - s )) left=$(ls "$WORK" | tr "\n" " ")"'
+        $dir = Join-Path $Work 'api-login-term'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Copy-Item "$Chart/files/zabbix-api.sh" $dir
+        [IO.File]::WriteAllText("$dir/pw", 's3cret-login-pw')
+        $out = Join-Output (docker run --rm --network none --read-only --tmpfs /tmp:mode=1777 --user 1997:1995 -v "${dir}:/s:ro" --entrypoint /bin/sh $img -c $sh 2>&1)
+        $out | Should -Match 'args=0'
+        $out | Should -Match 'rc=1 took=[01] '
+        # The request (with the password) and any reply are gone; curl's error file holds no secret.
+        $out | Should -Match 'left=(curl\.err )?$'
+        $out | Should -Not -Match 's3cret-login-pw'
+    }
+
+    It 'waits ZBX_SYNC_BACKOFF_MIN, never 1 s, when no retry is due: after a refused Admin login, and once the failed file is gone' {
+        $img = (Get-ContainerSpec (Get-Manifest $Tpl1.Rendered.Docs 'Job' 't-zabbix-template-import') 'import').Image
+        $dir = Join-Path $Work 'sync-spin'
+        New-Item -ItemType Directory -Path "$dir/s", "$dir/sw", "$dir/api" -Force | Out-Null
+        Copy-Item "$Chart/files/template-sync.sh", "$Chart/files/zabbix-api.sh" "$dir/s"
+        # A sleep that records each pause of the loop, then sleeps.
+        $sw = Join-Path $dir 'sw/sleep'
+        [IO.File]::WriteAllText($sw, "#!/bin/sh`necho `"`$1`" >> /tmp/sleeps`nexec /bin/sleep `"`$@`"`n")
+        [IO.File]::SetUnixFileMode($sw, [IO.UnixFileMode]493)   # 0755
+        # A fake API (file://): every request gets this reply. It answers apiinfo.version and an API
+        # token's check; as a login reply it has no session id, so the Admin login is refused.
+        [IO.File]::WriteAllText("$dir/api/reply.json", '{"jsonrpc":"2.0","result":"8.0.0","id":1}')
+        [IO.File]::WriteAllText("$dir/api/password", 'not-the-password')
+        [IO.File]::WriteAllText("$dir/api/token", 'fake-token')
+        $cases = [ordered]@{
+            # A file to import; the login is refused.
+            refused = @('ZBX_ADMIN_PASSWORD_FILE=/api/password', 'printf "zabbix_export: {}\n" > /t/x.yaml; sh /s/template-sync.sh & until [ -s /tmp/sleeps ]; do usleep 100000; done; wait')
+            # A file that fails (a control character, refused before any API call), deleted once
+            # the first round is over: nothing left to retry.
+            deleted = @('ZBX_API_TOKEN_FILE=/api/token', 'printf "a\001b\n" > /t/x.yaml; sh /s/template-sync.sh & until [ -s /tmp/sleeps ]; do usleep 100000; done; rm /t/x.yaml; wait')
+        }
+        $names = @{}
+        try {
+            foreach ($k in $cases.Keys) {
+                $n = "$Id-spin-$k"
+                $names[$k] = $n
+                docker run -d --name $n --user 1997:1995 --read-only --tmpfs /tmp:mode=1777 --tmpfs /t:mode=1777 `
+                    -v "$dir/s:/s:ro" -v "$dir/sw:/sw:ro" -v "$dir/api:/api:ro" -e PATH=/sw:/usr/bin:/bin `
+                    -e ZBX_API_URL=file:///api/reply.json -e ZBX_TEMPLATE_DIR=/t -e ZBX_SYNC_BACKOFF_MIN=3 -e ZBX_RESCAN_INTERVAL=0 `
+                    -e $cases[$k][0] --entrypoint /bin/sh $img -c $cases[$k][1] | Out-Null
+                Assert-Native "docker run $n"
+            }
+            Start-Sleep -Seconds 11
+            $sleeps = @{}; $logs = @{}
+            foreach ($k in $cases.Keys) {
+                $sleeps[$k] = @((Join-Output (docker exec $names[$k] cat /tmp/sleeps)) -split "`n" | Where-Object { $_ })
+                $logs[$k] = Join-Output (docker logs $names[$k] 2>&1)
+            }
+            # Refused: the password file is checked every 3 s, without signing in again.
+            $sleeps['refused'] | Should -Not -Contain '1' -Because $logs['refused']
+            @($sleeps['refused'] | Where-Object { $_ -ne '3' }).Count | Should -Be 0 -Because ($sleeps['refused'] -join ',')
+            $sleeps['refused'].Count | Should -BeLessOrEqual 5
+            ([regex]::Matches($logs['refused'], 'refused the Admin login')).Count | Should -Be 1
+            $logs['refused'] | Should -Match 'not trying again until the admin Secret changes'
+            $logs['refused'] | Should -Not -Match 'trying again in 3s'
+            # Deleted: the retry pause, then nothing more to do (no rescan interval).
+            $logs['deleted'] | Should -Match 'x\.yaml was not imported: the file has control characters'
+            $sleeps['deleted'] -join ',' | Should -Be '3,3600'
+        } finally {
+            docker rm -f @($names.Values) 2>$null | Out-Null
+        }
+    }
+
+    Context 'templates.folder (template-sync container in the server pod)' {
+        BeforeAll {
+            # A claim laid out like a ConfigMap volume (the kubelet's ..data link to a
+            # timestamped folder, a link per key), with a subfolder, a file of another type and
+            # a dotfile that would fail if imported.
+            $script:SyncVol = New-EmptyVolume 'tsync-claim' '1995' '2775'
+            function Set-SyncFiles([hashtable]$Files, [string]$Stamp) {
+                $dir = Join-Path $Work "sync-$Stamp"
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $dir $k), $Files[$k]) }
+                $links = ($Files.Keys | ForEach-Object { "ln -sfn ..data/$_ /v/tpl/$_" }) -join ' && '
+                # Swapped like the kubelet does: the new folder first, then ..data in one rename.
+                docker run --rm -v "${dir}:/src:ro" -v "${SyncVol}:/v" $AlpineImage sh -c (
+                    "mkdir -p /v/tpl/..$Stamp && cp /src/* /v/tpl/..$Stamp/ && chmod 0644 /v/tpl/..$Stamp/* && " +
+                    "ln -sfn ..$Stamp /v/tpl/..data_tmp && mv -T /v/tpl/..data_tmp /v/tpl/..data && $links") | Out-Null
+                Assert-Native 'sync files'
+            }
+            $script:SyncFiles = @{
+                'a-child.yaml' = New-TplYaml 'Test sync child' @{ 'sync.child' = 'Sync child' } @('Test sync base')
+                'b-base.yaml'  = New-TplYaml 'Test sync base' @{ 'sync.base' = 'Sync base' }
+                'readme.txt'   = 'not a template'
+            }
+            Set-SyncFiles $SyncFiles '2026_01_01_00_00_00.1'
+            docker run --rm -v "${SyncVol}:/v" $AlpineImage sh -c "printf 'not: [valid' > /v/tpl/.hidden.yaml && mkdir -p /v/tpl/sub && cp /v/tpl/..data/b-base.yaml /v/tpl/sub/" | Out-Null
+            $r = Invoke-Helm @('templates.folder.enabled=true', 'templates.folder.volume.persistentVolumeClaim.claimName=tsync',
+                'templates.folder.volume.persistentVolumeClaim.readOnly=true', 'templates.folder.subPath=tpl', 'templates.folder.rescanInterval=3')
+            if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+            $script:SyncPod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-server' -Name 'tsync' -Only 'template-sync' `
+                -Sources @{ 't-zabbix-admin' = @{ password = $BAdminPassword } } -Claims @{ tsync = $SyncVol } `
+                -SetEnv @{ 'template-sync' = @{ ZBX_API_URL = "$BBase/api_jsonrpc.php" } }
+            $script:SyncC = $SyncPod.Names['template-sync']
+            function Get-SyncLog { Join-Output (docker logs $SyncC 2>&1) }
+            Wait-Until { (Get-SyncLog) -match 'all templates in /var/lib/zabbix-templates/tpl are imported' } 120 'the first sync' $SyncC
+            $script:SyncLog1 = Get-SyncLog
+        }
+
+        It 'imports the folder''s templates in passes, skipping other files, subfolders and dotfiles' {
+            $SyncLog1 | Should -Match 'importing the templates in /var/lib/zabbix-templates/tpl, checking for changes every 3s'
+            $SyncLog1 | Should -Match 'imported b-base\.yaml(.|\n)*imported a-child\.yaml'
+            $SyncLog1 | Should -Match 'skipped \(not \*\.yaml.*readme\.txt'
+            $SyncLog1 | Should -Not -Match 'hidden|\.\.data|\.\.2026'
+            (Get-Tpl 'Test sync child').parentTemplates.host | Should -Be 'Test sync base'
+        }
+
+        It 'imports nothing again while the files are unchanged' {
+            Start-Sleep -Seconds 8
+            $log = Get-SyncLog
+            ([regex]::Matches($log, 'imported a-child\.yaml')).Count | Should -Be 1
+            ([regex]::Matches($log, 'imported b-base\.yaml')).Count | Should -Be 1
+        }
+
+        It 'imports only the file that changed when the ConfigMap-style folder is updated' {
+            $files = @{} + $SyncFiles
+            $files['b-base.yaml'] = New-TplYaml 'Test sync base' @{ 'sync.base' = 'Sync base (edited)' }
+            Set-SyncFiles $files '2026_01_01_00_05_00.2'
+            Wait-Until { ([regex]::Matches((Get-SyncLog), 'imported b-base\.yaml')).Count -ge 2 } 60 'the changed file' $SyncC
+            Start-Sleep -Seconds 4
+            $log = Get-SyncLog
+            ([regex]::Matches($log, 'imported a-child\.yaml')).Count | Should -Be 1
+            ([regex]::Matches($log, 'imported b-base\.yaml')).Count | Should -Be 2
+            ((Get-Tpl 'Test sync base').items | Where-Object key_ -eq 'sync.base').name | Should -Be 'Sync base (edited)'
+            @((Get-Tpl 'Test sync base').items).Count | Should -Be 1
+        }
+
+        It 'waits after a refused Admin login until the password file changes, and keeps running on a bad rescan interval' {
+            $vol = New-EmptyVolume 'tsync-refused' '1995' '2775'
+            $src = Join-Path $Work 'sync-refused.yaml'
+            [IO.File]::WriteAllText($src, (New-TplYaml 'Test sync refused' @{ 'sync.refused' = 'Sync refused' }))
+            $pw = Join-Path $Work 'sync-refused-password'
+            [IO.File]::WriteAllText($pw, $BAdminPassword)
+            docker run --rm -v "${src}:/src.yaml:ro" -v "${vol}:/v" $AlpineImage sh -c 'cp /src.yaml /v/r.yaml && chmod 0644 /v/r.yaml' | Out-Null
+            Assert-Native 'refused sync files'
+            $r = Invoke-Helm @('templates.folder.enabled=true', 'templates.folder.volume.persistentVolumeClaim.claimName=tsyncr',
+                'templates.folder.volume.persistentVolumeClaim.readOnly=true')
+            if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+            $pod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-server' -Name 'tsyncr' -Only 'template-sync' `
+                -Sources @{ 't-zabbix-admin' = @{ password = 'not-the-admin-password' } } -Claims @{ tsyncr = $vol } `
+                -SetEnv @{ 'template-sync' = @{ ZBX_API_URL = "$BBase/api_jsonrpc.php"; ZBX_RESCAN_INTERVAL = 'often'; ZBX_SYNC_BACKOFF_MIN = '2' } }
+            try {
+                $c = $pod.Names['template-sync']
+                function Get-RefusedLog { Join-Output (docker logs $c 2>&1) }
+                Wait-Until { (Get-RefusedLog) -match 'not trying again until the admin Secret changes' } 90 'the refused login' $c
+                # It checks the file every 2 s (ZBX_SYNC_BACKOFF_MIN), without signing in again.
+                Start-Sleep -Seconds 8
+                $log = Get-RefusedLog
+                $log | Should -Match 'ZBX_RESCAN_INTERVAL must be a whole number of seconds, not "often" \(templates\.folder\.rescanInterval\): importing only when the pod starts'
+                ([regex]::Matches($log, 'refused the Admin login')).Count | Should -Be 1
+                $log | Should -Not -Match 'not-the-admin-password'
+                (docker inspect -f '{{.State.Running}}' $c) | Should -Be 'true'
+                # The Secret is updated, as the kubelet does it: a new file in its place.
+                docker run --rm -v "${pw}:/pw:ro" -v "$($pod.Vols['template-sync-credentials']):/v" $AlpineImage sh -c `
+                    'cp /pw /v/.new && chown 0:1995 /v/.new && chmod 0440 /v/.new && mv /v/.new /v/password' | Out-Null
+                Assert-Native 'new password file'
+                Wait-Until { (Get-RefusedLog) -match 'all templates in /var/lib/zabbix-templates are imported' } 60 'the import after the Secret changed' $c
+                Get-Tpl 'Test sync refused' | Should -Not -BeNullOrEmpty
+                Get-RefusedLog | Should -Not -Match ([regex]::Escape($BAdminPassword))
+                (docker inspect -f '{{.State.Running}}' $c) | Should -Be 'true'
+            } finally {
+                docker rm -f @($pod.Names.Values) $pod.Holder 2>$null | Out-Null
+            }
+        }
+
+        It 'runs as the pod''s user with a read-only root filesystem, and never logs the password' {
+            (docker inspect -f '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}}' $SyncC) | Should -Be '1997:1995 true'
+            Get-SyncLog | Should -Not -Match ([regex]::Escape($BAdminPassword))
+            (docker inspect -f '{{.State.Running}}' $SyncC) | Should -Be 'true'
+        }
+
+        AfterAll {
+            if ($SyncPod) { docker rm -f @($SyncPod.Names.Values) $SyncPod.Holder 2>$null | Out-Null }
+        }
+    }
+
+    AfterAll {
+        if ($TplSession) {
+            $hosts = @((Invoke-Tpl 'host.get' @{ filter = @{ host = @('tpl-host', 'tpl-vendor') }; output = @('hostid') }).result.hostid | Where-Object { $_ })
+            if ($hosts) { Invoke-Tpl 'host.delete' $hosts | Out-Null }
+            # The test templates (children first); the chart's built-ins stay, as in a cluster.
+            foreach ($n in 'Test tpl child', 'Test tpl base', 'Test tpl json', 'Test sync child', 'Test sync base', 'Test sync refused') {
+                $t = Get-Tpl $n
+                if ($t) { Invoke-Tpl 'template.delete' @($t.templateid) | Out-Null }
+            }
+            Invoke-Tpl 'user.logout' @() | Out-Null
+        }
     }
 }
 
@@ -2429,7 +3076,7 @@ Describe 'Chart' {
                 $l = $lines[$i]
                 $ind = $l.Length - $l.TrimStart().Length
                 if ($block -ge 0) { if ($l.Trim() -eq '' -or $ind -gt $block) { continue } else { $block = -1 } }
-                if ($l -match '^\s*(- )?[^\s#].*:\s*[|>][+-]?\s*$') { $block = $ind; continue }
+                if ($l -match '^\s*(- )?[^\s#].*:\s*[|>][+-]?[1-9]?[+-]?\s*$') { $block = $ind; continue }
                 if ($l -notmatch '^(?<ind>\s*)(?<dash>- )?(?<key>[^\s#-][^#]*?):\s*$') { continue }
                 $col = $Matches.ind.Length + "$($Matches.dash)".Length
                 $j = $i + 1
@@ -3282,9 +3929,19 @@ Describe 'Chart' {
             # chart version label masked.
             # -NoSetupScript: without the node agents' setup script ConfigMap (its text changed
             # since: remote mode, the PSK identity record, the CA file, the exact metadata match).
-            function Get-Masked([string]$Text, [switch]$NoSetupScript) {
+            # -ListNodes: without the ClusterRole's comments and its "list nodes" rule (added for
+            # the PVC usage template). The scripts' ConfigMaps of the register Job too (it and
+            # the setup Job source the shared API client since).
+            function Get-Masked([string]$Text, [switch]$NoSetupScript, [switch]$ListNodes) {
                 if ($NoSetupScript) {
-                    $Text = (($Text -split "`n---`n") | Where-Object { $_ -notmatch '(?s)kind: ConfigMap.*node-agent-setup\.sh: \|' }) -join "`n---`n"
+                    $Text = (($Text -split "`n---`n") | Where-Object { $_ -notmatch '(?s)kind: ConfigMap.*(node-agent-setup|proxy-register)\.sh: \|' }) -join "`n---`n"
+                }
+                if ($ListNodes) {
+                    $Text = (($Text -split "`n---`n") | ForEach-Object {
+                        if ($_ -match 'kind: ClusterRole\n') {
+                            (($_ -replace '(?m)^  - apiGroups: \[""\]\n    resources: \[nodes\]\n    verbs: \[list\]\n', '') -split "`n" | Where-Object { $_ -notmatch '^#' }) -join "`n"
+                        } else { $_ }
+                    }) -join "`n---`n"
                 }
                 ($Text -split "`r?`n" | Where-Object { $_ -notmatch '^\s+helm\.sh/chart: "zabbix-[0-9.]+"$' } |
                     ForEach-Object { $_ -replace '^(\s+(password|psk|identity)): .*', '$1: X' -replace '(checksum/psk): .*', '$1: X' }) -join "`n"
@@ -3297,6 +3954,11 @@ Describe 'Chart' {
             @{ Why = 'external database, no NetworkPolicy'; Set = @('database.mode=external', 'database.external.existingSecret=s', 'networkPolicy.enabled=false') }
             @{ Why = 'node agents to a remote server'; Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.existingSecret=p') }
             @{ Why = 'node agents with the in-cluster server and setup Job, without its script'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}'); NoSetupScript = $true }
+            @{ Why = 'Kubernetes monitoring, without the ClusterRole''s list nodes'; Set = @('kubernetesMonitoring.enabled=true'); ListNodes = $true }
+            @{ Why = 'remote mode with every Job, without their scripts and list nodes'; Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1',
+                'proxy.enabled=true', 'proxy.serverAddress=z.example', 'proxy.hostname=c1-proxy', 'kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true',
+                'nodeAgent.autoregistration.apiUrl=https://z.example/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=tok',
+                'nodeAgent.enabled=true', 'nodeAgent.psk.existingSecret=p', 'nodeAgent.nodeCidrs={10.0.0.0/24}'); NoSetupScript = $true; ListNodes = $true }
         ) {
             # The chart as of $env:ZABBIX_BASE_REF (opt-in: see .NOTES at the top).
             $ref = $env:ZABBIX_BASE_REF
@@ -3327,7 +3989,8 @@ Describe 'Chart' {
                 $new.Text | Should -Match 'node-agent-setup\.sh: \|'
                 $new.Text | Should -Match 'kind: Job'
             }
-            Get-Masked $new.Text -NoSetupScript:$NoSetupScript | Should -BeExactly (Get-Masked $old -NoSetupScript:$NoSetupScript)
+            if ($ListNodes) { $new.Text | Should -Match 'resources: \[nodes\]\n    verbs: \[list\]' }
+            Get-Masked $new.Text -NoSetupScript:$NoSetupScript -ListNodes:$ListNodes | Should -BeExactly (Get-Masked $old -NoSetupScript:$NoSetupScript -ListNodes:$ListNodes)
         }
 
         It 'renders no proxy, RBAC or Kubernetes token by default' {
@@ -3462,7 +4125,8 @@ Describe 'Chart' {
             $tok.metadata.annotations['kubernetes.io/service-account.name'] | Should -Be 't-zabbix-kubernetes'
             $cr = Get-Manifest $r.Docs 'ClusterRole' 'default-t-zabbix-kubernetes'
             $rules = @($cr.rules | ForEach-Object { "$((@($_.resources) + @($_.nonResourceURLs) | Where-Object { $_ }) -join '+'):$(@($_.verbs) -join '+')" })
-            $want = @('endpoints:list') + $(if ($NodeProxy) { @('nodes/proxy:get') } else { @() }) + @('/livez+/readyz:get')
+            # list nodes: for the PVC usage template (kubernetesMonitoring.templates).
+            $want = @('endpoints:list', 'nodes:list') + $(if ($NodeProxy) { @('nodes/proxy:get') } else { @() }) + @('/livez+/readyz:get')
             $rules -join ' ' | Should -Be ($want -join ' ')
             $b = Get-Manifest $r.Docs 'ClusterRoleBinding' 'default-t-zabbix-kubernetes'
             $b.roleRef.name | Should -Be 'default-t-zabbix-kubernetes'
@@ -3827,6 +4491,364 @@ Describe 'Chart' {
             $r = Get-Rendered ($(if ($OnRm) { $RmOn } else { @() }) + $Set)
             $r.ExitCode | Should -Not -Be 0
             $r.Text | Should -Match $Why
+        }
+    }
+
+    Context 'Zabbix templates (kubernetesMonitoring.templates, templates)' {
+        BeforeAll {
+            $script:TOn = @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true')
+            $script:TR = Get-Rendered ($TOn + @('templates.link.k8s-a={Kubernetes Cluster by HTTP (extended)}'))
+            $script:TJob = Get-Manifest $TR.Docs 'Job' 't-zabbix-template-import'
+            $script:TRemote = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1',
+                'proxy.enabled=true', 'proxy.serverAddress=zabbix.example.net', 'proxy.hostname=c1-proxy')
+            $script:TApi = @('nodeAgent.autoregistration.apiUrl=https://zabbix.example.net/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=central-token')
+            $script:TFolder = @('templates.folder.enabled=true', 'templates.folder.volume.configMap.name=my-templates')
+            function Get-Env($C, [string]$Name) { $C.Env[$Name] }
+            function Get-Kinds($R) { @($R.Docs | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.kind } | ForEach-Object { "$($_.kind) $($_.metadata.name)" } | Sort-Object) }
+        }
+
+        It 'renders nothing for templates by default, and list nodes only with kubernetesMonitoring' {
+            $Default.Text | Should -Not -Match 'template-import|template-sync|zabbix-templates'
+            $cr = Get-Manifest (Get-Rendered @('kubernetesMonitoring.enabled=true')).Docs 'ClusterRole' 'default-t-zabbix-kubernetes'
+            $nodes = @($cr.rules | Where-Object { $_.resources -contains 'nodes' })
+            $nodes.Count | Should -Be 1
+            @($nodes[0].verbs) -join ',' | Should -Be 'list'
+        }
+
+        It 'renders the import Job as a hook before the other Jobs, with its ConfigMaps' {
+            $TR.ExitCode | Should -Be 0 -Because $TR.Text
+            $TJob.metadata.annotations['helm.sh/hook'] | Should -Be 'post-install,post-upgrade'
+            $TJob.metadata.annotations['helm.sh/hook-weight'] | Should -Be '-2'
+            $TJob.metadata.annotations['helm.sh/hook-delete-policy'] | Should -Be 'before-hook-creation,hook-succeeded'
+            $TJob.metadata.annotations['checksum/templates'] | Should -Match '^[0-9a-f]{64}$'
+            $TJob.spec.backoffLimit | Should -Be '2'
+            $TJob.spec.activeDeadlineSeconds | Should -Be '900'
+            $c = Get-ContainerSpec $TJob 'import'
+            $c.image | Should -Match 'curlimages/curl:[^@]+@sha256:'
+            Get-Env $c 'ZBX_API_URL' | Should -Be 'http://t-zabbix-web.default.svc:80/api_jsonrpc.php'
+            Get-Env $c 'ZBX_BUILTIN_FILES' | Should -Be "kubernetes_pvc_usage.yaml`nkubernetes_cluster_extended.yaml"
+            Get-Env $c 'ZBX_LINKS' | Should -Be "`"k8s-a`"`t`"Kubernetes Cluster by HTTP (extended)`""
+            # The chart's files, unchanged.
+            $b = (Get-Manifest $TR.Docs 'ConfigMap' 't-zabbix-template-builtin').data
+            $b['kubernetes_pvc_usage.yaml'] | Should -BeExactly ([IO.File]::ReadAllText("$Chart/files/zabbix-templates/kubernetes_pvc_usage.yaml"))
+            $b['kubernetes_cluster_extended.yaml'] | Should -BeExactly ([IO.File]::ReadAllText("$Chart/files/zabbix-templates/kubernetes_cluster_extended.yaml"))
+            $s = (Get-Manifest $TR.Docs 'ConfigMap' 't-zabbix-template-import').data
+            $s['zabbix-api.sh'] | Should -BeExactly ([IO.File]::ReadAllText("$Chart/files/zabbix-api.sh"))
+            # The pods' checksum/scripts doesn't see any of it.
+            (Get-Manifest $TR.Docs 'ConfigMap' 't-zabbix-scripts').data.Keys | Should -Not -Contain 'zabbix-api.sh'
+        }
+
+        It 'runs the Job under the restricted policy' {
+            $spec = $TJob.spec.template.spec
+            $spec.securityContext.runAsNonRoot | Should -Be 'true'
+            $spec.securityContext.seccompProfile.type | Should -Be 'RuntimeDefault'
+            $spec.automountServiceAccountToken | Should -Be 'false'
+            $c = Get-ContainerSpec $TJob 'import'
+            $c.Container.securityContext.allowPrivilegeEscalation | Should -Be 'false'
+            $c.Container.securityContext.readOnlyRootFilesystem | Should -Be 'true'
+            @($c.Container.securityContext.capabilities.drop) | Should -Be 'ALL'
+        }
+
+        It 'changes checksum/templates with what it imports or links' {
+            $other = Get-Manifest (Get-Rendered ($TOn + @('templates.link.k8s-b={Kubernetes Cluster by HTTP (extended)}'))).Docs 'Job' 't-zabbix-template-import'
+            $other.metadata.annotations['checksum/templates'] | Should -Not -Be $TJob.metadata.annotations['checksum/templates']
+            $same = Get-Manifest (Get-Rendered ($TOn + @('templates.link.k8s-a={Kubernetes Cluster by HTTP (extended)}'))).Docs 'Job' 't-zabbix-template-import'
+            $same.metadata.annotations['checksum/templates'] | Should -Be $TJob.metadata.annotations['checksum/templates']
+        }
+
+        It 'puts each user template in its own ConfigMap, under import/' {
+            $f = Join-Path $TestDrive 'x.xml'; [IO.File]::WriteAllText($f, '<zabbix_export/>')
+            $r = Invoke-Helm @('templates.import.a\.yaml=x: 1') 't' @('--set-file', "templates.import.x\.xml=$f")
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            (Get-Manifest $r.Docs 'ConfigMap' 't-zabbix-template-import-0').data['a.yaml'] | Should -Be "x: 1`n"
+            (Get-Manifest $r.Docs 'ConfigMap' 't-zabbix-template-import-1').data['x.xml'] | Should -Be "<zabbix_export/>`n"
+            $j = Get-Manifest $r.Docs 'Job' 't-zabbix-template-import'
+            $paths = @($j.spec.template.spec.volumes | Where-Object name -eq 'templates').projected.sources.configMap.items.path
+            @($paths) -join ',' | Should -Be 'import/a.yaml,import/x.xml'
+            Get-Env (Get-ContainerSpec $j 'import') 'ZBX_USER_FILES' | Should -Be "a.yaml`nx.xml"
+            Get-Env (Get-ContainerSpec $j 'import') 'ZBX_BUILTIN_FILES' | Should -BeNullOrEmpty
+        }
+
+        It 'uses the central API and the API token in remote mode' {
+            $r = Get-Rendered ($TRemote + $TApi + $TOn)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $j = Get-Manifest $r.Docs 'Job' 't-zabbix-template-import'
+            $c = Get-ContainerSpec $j 'import'
+            Get-Env $c 'ZBX_API_URL' | Should -Be 'https://zabbix.example.net/api_jsonrpc.php'
+            Get-Env $c 'ZBX_API_TOKEN_FILE' | Should -Be '/run/secrets/zabbix-api/token'
+            ($j.spec.template.spec.volumes | Where-Object name -eq 'api-token').secret.secretName | Should -Be 'central-token'
+            $j.spec.activeDeadlineSeconds | Should -Be '720'
+            $np = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-template-import'
+            @($np.spec.egress.ports.port) | Should -Contain '443'
+        }
+
+        It 'links the wrapper with proxy.register, replacing the vendor template' {
+            $r = Get-Rendered ($TRemote + $TApi + $TOn + @('proxy.register.enabled=true'))
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register'
+            Get-Env $c 'ZBX_TEMPLATE' | Should -Be '"Kubernetes Cluster by HTTP (extended)"'
+            Get-Env $c 'ZBX_TEMPLATE_REPLACES' | Should -Be '"Kubernetes Cluster by HTTP"'
+            $off = Get-ContainerSpec (Get-Manifest (Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true'))).Docs 'Job' 't-zabbix-proxy-register') 'register'
+            Get-Env $off 'ZBX_TEMPLATE' | Should -Be '"Kubernetes Cluster by HTTP"'
+            Get-Env $off 'ZBX_TEMPLATE_REPLACES' | Should -BeNullOrEmpty
+            $bad = Get-Rendered ($TRemote + $TApi + $TOn + @('proxy.register.enabled=true', 'proxy.register.template=Other'))
+            $bad.ExitCode | Should -Not -Be 0
+            $bad.Text | Should -Match 'proxy\.register\.template is "Other", but with kubernetesMonitoring\.templates\.enabled'
+        }
+
+        It 'refuses the wrapper in templates.link of the cluster host with the built-ins off (the register Job links the vendor template)' {
+            foreach ($w in 'Kubernetes Cluster by HTTP (extended)', 'Kubernetes Cluster by HTTP extended') {
+                $r = Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', "templates.link.k8s-c1={ICMP Ping,$w}"))
+                $r.ExitCode | Should -Not -Be 0
+                $r.Text | Should -Match 'templates\.link\.k8s-c1 links the chart''s "Kubernetes Cluster by HTTP \(extended\)" to the cluster''s host, but kubernetesMonitoring\.templates\.enabled is false: .*"would be linked twice".* Set kubernetesMonitoring\.templates\.enabled: true instead'
+            }
+            # With the built-ins on, or for another host: rendered.
+            (Get-Rendered ($TRemote + $TApi + $TOn + @('proxy.register.enabled=true', 'templates.link.k8s-c1={Kubernetes Cluster by HTTP (extended)}'))).ExitCode | Should -Be 0
+            (Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', 'templates.link.h={Kubernetes Cluster by HTTP (extended)}'))).ExitCode | Should -Be 0
+        }
+
+        It 'keeps templates.job and templates.folder values that merge would take for empty (0, no limits)' {
+            $r = Get-Rendered @('templates.link.h={x}', 'templates.job.backoffLimit=0', 'templates.job.timeoutSeconds=0', 'templates.job.resources.limits=null')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $doc = Get-Doc $r.Text 'Job' 't-zabbix-template-import'
+            $doc | Should -Match '(?m)^  backoffLimit: 0$'
+            # timeoutSeconds 0: no wait for the API (one try), the Job's limit the 300 s for the calls.
+            $doc | Should -Match '(?m)^  activeDeadlineSeconds: 300$'
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-template-import') 'import'
+            Get-Env $c 'ZBX_IMPORT_TIMEOUT' | Should -Be '0'
+            $c.Container.resources.Contains('limits') | Should -BeFalse
+            $c.Container.resources.requests.memory | Should -Be '32Mi'
+            $f = Get-Rendered ($TFolder + @('templates.folder.resources.limits=null', 'templates.folder.resources.requests.cpu=1m'))
+            $f.ExitCode | Should -Be 0 -Because $f.Text
+            $sc = Get-ContainerSpec (Get-Manifest $f.Docs 'Deployment' 't-zabbix-server') 'template-sync'
+            $sc.Container.resources.Contains('limits') | Should -BeFalse
+            $sc.Container.resources.requests.cpu | Should -Be '1m'
+            $sc.Container.resources.requests.memory | Should -Be '16Mi'
+            # Defaults: as values.yaml.
+            $d = Get-Doc (Get-Rendered @('templates.link.h={x}')).Text 'Job' 't-zabbix-template-import'
+            $d | Should -Match '(?m)^  backoffLimit: 2$'
+            $d | Should -Match '(?m)^  activeDeadlineSeconds: 900$'
+        }
+
+        It 'refuses an apiEgress rule without "to" next to the Kubernetes monitoring peers (it would allow any address)' {
+            $base = $TRemote + $TApi + $TFolder + @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.stateMetricsPeers[0].ipBlock.cidr=10.0.0.0/24',
+                'nodeAgent.autoregistration.apiEgress[0].to[0].ipBlock.cidr=192.0.2.10/32', 'nodeAgent.autoregistration.apiEgress[0].ports[0].port=443')
+            (Get-Rendered $base).ExitCode | Should -Be 0
+            $r = Get-Rendered ($base + @('nodeAgent.autoregistration.apiEgress[1].ports[0].port=443'))
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match 'nodeAgent\.autoregistration\.apiEgress\[1\] has no "to": .*allows its ports to any address, which undoes kubernetesMonitoring\.apiServerPeers'
+            # Without the peers, a rule without "to" is the user's choice.
+            (Get-Rendered ($TRemote + $TApi + $TFolder + @('kubernetesMonitoring.enabled=true', 'nodeAgent.autoregistration.apiEgress[0].ports[0].port=443'))).ExitCode | Should -Be 0
+        }
+
+        It 'renders no Job without an API, and the notes say what to import by hand' {
+            $r = Get-Rendered ($TRemote + $TOn)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-Kinds $r | Should -Not -Contain 'Job t-zabbix-template-import'
+            $a = @('install', 't', $Chart, '--dry-run=client', '--namespace', 'default')
+            foreach ($s in $TRemote + $TOn) { $a += @('--set', $s) }
+            $out = Join-Output (helm @a 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $notes = $out.Substring($out.IndexOf('NOTES:'))
+            $notes | Should -Match 'nothing was imported'
+            $notes | Should -Match 'kubernetes_pvc_usage\.yaml first, then kubernetes_cluster_extended\.yaml'
+        }
+
+        It 'refuses broken values: <Why>' -ForEach @(
+            @{ Why = 'built-ins without nodeProxy'; Set = @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true', 'kubernetesMonitoring.nodeProxy=false'); Err = 'it needs kubernetesMonitoring\.nodeProxy=true' }
+            @{ Why = 'a file name with a space'; Set = @('templates.import.a b=x'); Err = 'templates\.import: "a b" is not a usable file name' }
+            @{ Why = 'an empty file'; Set = @('templates.import.a=  '); Err = 'templates\.import\.a is empty' }
+            @{ Why = 'link to a string'; Set = @('templates.link.h=x'); Err = 'templates\.link\.h must be a list of template names' }
+            @{ Why = 'backoffLimit 4'; Set = @('templates.link.h={x}', 'templates.job.backoffLimit=4'); Err = 'templates\.job\.backoffLimit must be a whole number from 0 to 3' }
+            @{ Why = 'timeoutSeconds -1'; Set = @('templates.link.h={x}', 'templates.job.timeoutSeconds=-1'); Err = 'templates\.job\.timeoutSeconds must be a whole number of seconds' }
+            @{ Why = 'folder without a volume'; Set = @('templates.folder.enabled=true'); Err = 'templates\.folder\.enabled needs templates\.folder\.volume' }
+            @{ Why = 'folder volume with a name'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.name=x', 'templates.folder.volume.configMap.name=x'); Err = 'without a name' }
+            @{ Why = 'folder on a hostPath volume'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.hostPath.path=/srv/tpl'); Err = 'templates\.folder\.volume: hostPath is not allowed: the pod runs under the "restricted" Pod Security Standard' }
+            @{ Why = 'folder on an nfs volume'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.nfs.server=x', 'templates.folder.volume.nfs.path=/x'); Err = 'templates\.folder\.volume: nfs is not allowed' }
+            @{ Why = 'folder subPath with ..'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.configMap.name=x', 'templates.folder.subPath=a/../b'); Err = 'templates\.folder\.subPath must be a relative path' }
+            @{ Why = 'folder without the frontend'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.configMap.name=x', 'web.enabled=false'); Err = 'web\.enabled=false leaves out' }
+            @{ Why = 'folder in remote mode without the central API'; Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1', 'proxy.enabled=true', 'proxy.serverAddress=z', 'proxy.hostname=p', 'templates.folder.enabled=true', 'templates.folder.volume.configMap.name=x'); Err = 'templates\.folder\.enabled needs a Zabbix API' }
+            @{ Why = 'a string for templates.folder.enabled'; Set = @('templates.folder.enabled=yes'); Err = 'templates\.folder\.enabled must be true or false' }
+        ) {
+            $r = Get-Rendered $Set
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match $Err
+        }
+
+        It 'adds the template-sync container to the server pod only, with the volume as given' {
+            $r = Get-Rendered ($TFolder + @('templates.folder.subPath=zbx/tpl', 'templates.folder.rescanInterval=60'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $srv = Get-Manifest $r.Docs 'Deployment' 't-zabbix-server'
+            $c = Get-ContainerSpec $srv 'template-sync'
+            Get-Env $c 'ZBX_TEMPLATE_DIR' | Should -Be '/var/lib/zabbix-templates/zbx/tpl'
+            Get-Env $c 'ZBX_RESCAN_INTERVAL' | Should -Be '60'
+            Get-Env $c 'ZBX_API_URL' | Should -Be 'http://t-zabbix-web.default.svc:80/api_jsonrpc.php'
+            ($c.Container.volumeMounts | Where-Object name -eq 'template-folder').readOnly | Should -Be 'true'
+            ($c.Container.volumeMounts | Where-Object name -eq 'template-folder').subPath | Should -BeNullOrEmpty
+            ($srv.spec.template.spec.volumes | Where-Object name -eq 'template-folder').configMap.name | Should -Be 'my-templates'
+            $srv.spec.template.metadata.annotations['checksum/template-sync'] | Should -Match '^[0-9a-f]{64}$'
+            (Get-PodContainers (Get-Manifest $r.Docs 'Deployment' 't-zabbix-web')).name | Should -Not -Contain 'template-sync'
+            (Get-Manifest $r.Docs 'ConfigMap' 't-zabbix-template-sync').data.Keys | Sort-Object | Should -Be @('template-sync.sh', 'zabbix-api.sh')
+            # The server, the web pod and their other containers are as without it.
+            $plain = Get-Manifest $Default.Docs 'Deployment' 't-zabbix-server'
+            (Get-ContainerSpec $srv 'server') | ConvertTo-Json -Depth 20 | Should -Be ((Get-ContainerSpec $plain 'server') | ConvertTo-Json -Depth 20)
+            (Get-Manifest $r.Docs 'Deployment' 't-zabbix-web') | ConvertTo-Json -Depth 30 | Should -Be ((Get-Manifest $Default.Docs 'Deployment' 't-zabbix-web') | ConvertTo-Json -Depth 30)
+        }
+
+        It 'adds the template-sync container to the proxy pod in remote mode, with the central API' {
+            $r = Get-Rendered ($TRemote + $TApi + @('templates.folder.enabled=true', 'templates.folder.volume.persistentVolumeClaim.claimName=tpl'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $p = Get-Manifest $r.Docs 'Deployment' 't-zabbix-proxy'
+            $c = Get-ContainerSpec $p 'template-sync'
+            Get-Env $c 'ZBX_API_URL' | Should -Be 'https://zabbix.example.net/api_jsonrpc.php'
+            Get-Env $c 'ZBX_API_TOKEN_FILE' | Should -Be '/run/secrets/zabbix-template-sync/token'
+            ($p.spec.template.spec.volumes | Where-Object name -eq 'template-folder').persistentVolumeClaim.claimName | Should -Be 'tpl'
+            ($p.spec.template.spec.volumes | Where-Object name -eq 'template-sync-credentials').secret.secretName | Should -Be 'central-token'
+            $p.spec.template.metadata.annotations['checksum/template-sync'] | Should -Match '^[0-9a-f]{64}$'
+            $np = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-proxy'
+            @($np.spec.egress.ports.port) | Should -Contain '443'
+        }
+
+        It 'lets the Job and the server''s template-sync reach the frontend (NetworkPolicy)' {
+            $r = Get-Rendered ($TOn + $TFolder)
+            $web = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-web'
+            $from = @($web.spec.ingress | Where-Object { $_.from } | ForEach-Object { $_.from[0].podSelector.matchLabels['app.kubernetes.io/component'] })
+            $from | Should -Contain 'template-import'
+            $from | Should -Contain 'server'
+            $srv = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-server'
+            @($srv.spec.egress | Where-Object { $_.to -and $_.to[0].podSelector -and $_.to[0].podSelector.matchLabels['app.kubernetes.io/component'] -eq 'web' }).Count | Should -Be 1
+            $job = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-template-import'
+            @($job.spec.policyTypes) -join ',' | Should -Be 'Ingress,Egress'
+            $job.spec.ingress | Should -BeNullOrEmpty
+            $job.spec.egress[0].to[0].podSelector.matchLabels['app.kubernetes.io/component'] | Should -Be 'web'
+            $job.spec.egress[0].ports[0].port | Should -Be '8080'
+        }
+
+        It 'quotes the templates.import file names, so YAML reads them as strings (true, 1_000)' {
+            $r = Invoke-Helm @() 't' @('--set-string', 'templates.import.true=x: 1', '--set-string', 'templates.import.1_000=y: 2')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            # Parsed by a real YAML parser (Helm's fromYaml, as Kubernetes reads manifests): unquoted,
+            # true would be a boolean and 1_000 the number 1000.
+            $parse = Join-Path $TestDrive 'yaml-parse'
+            New-Item -ItemType Directory -Force "$parse/templates" | Out-Null
+            [IO.File]::WriteAllText("$parse/Chart.yaml", "apiVersion: v2`nname: yaml-parse`nversion: 0.0.1`n")
+            [IO.File]::WriteAllText("$parse/templates/out.yaml", '{{ range $p, $_ := .Files.Glob "in/*.yaml" }}# {{ base $p }} {{ $.Files.Get $p | fromYaml | toJson }}{{ "\n" }}{{ end }}')
+            New-Item -ItemType Directory -Force "$parse/in" | Out-Null
+            [IO.File]::WriteAllText("$parse/in/cm0.yaml", (Get-Doc $r.Text 'ConfigMap' 't-zabbix-template-import-0'))
+            [IO.File]::WriteAllText("$parse/in/cm1.yaml", (Get-Doc $r.Text 'ConfigMap' 't-zabbix-template-import-1'))
+            [IO.File]::WriteAllText("$parse/in/job.yaml", (Get-Doc $r.Text 'Job' 't-zabbix-template-import'))
+            $out = Join-Output (helm template p $parse 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $parsed = @{}
+            foreach ($m in [regex]::Matches($out, '(?m)^# (\S+)\.yaml (\{.*\})$')) { $parsed[$m.Groups[1].Value] = $m.Groups[2].Value | ConvertFrom-Json -AsHashtable }
+            $parsed.Keys.Count | Should -Be 3
+            @($parsed['cm0'].data.Keys) | Should -Be @('1_000')
+            $parsed['cm0'].data['1_000'] | Should -Be "y: 2`n"
+            @($parsed['cm1'].data.Keys) | Should -Be @('true')
+            $items = @(($parsed['job'].spec.template.spec.volumes | Where-Object { $_.name -eq 'templates' }).projected.sources.configMap.items)
+            $items.Count | Should -Be 2
+            foreach ($i in $items) {
+                $i.key | Should -BeOfType [string]
+                $i.path | Should -BeOfType [string]
+            }
+            @($items.key) -join ',' | Should -BeExactly '1_000,true'
+            @($items.path) -join ',' | Should -BeExactly 'import/1_000,import/true'
+        }
+
+        It 'leaves templates.link of the cluster host to the register Job, which creates it (remote mode)' {
+            $set = $TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', 'templates.link.k8s-c1={ICMP Ping,Other}', 'templates.link.h={x}')
+            $r = Get-Rendered $set
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-template-import') 'import'
+            # Other hosts: linked (and checked before any import) by the import Job.
+            Get-Env $c 'ZBX_LINKS' | Should -BeExactly "`"h`"`t`"x`""
+            Get-Env $c 'ZBX_REGISTER_HOST' | Should -BeExactly '"k8s-c1"'
+            Get-Env $c 'ZBX_REGISTER_LINKS' | Should -BeExactly "`"ICMP Ping`"`n`"Other`""
+            $reg = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register'
+            Get-Env $reg 'ZBX_EXTRA_TEMPLATES' | Should -BeExactly "`"ICMP Ping`"`n`"Other`""
+            # Only the cluster's host: no other host and no ZBX_LINKS.
+            $only = Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', 'templates.link.k8s-c1={ICMP Ping}'))
+            $oc = Get-ContainerSpec (Get-Manifest $only.Docs 'Job' 't-zabbix-template-import') 'import'
+            $oc.Env.Contains('ZBX_LINKS') | Should -BeFalse
+            Get-Env $oc 'ZBX_REGISTER_LINKS' | Should -BeExactly '"ICMP Ping"'
+            # Without the register Job (or without kubernetesMonitoring) the host is the user's: the import Job links it.
+            foreach ($off in @('proxy.register.enabled=false'), @('kubernetesMonitoring.enabled=false', 'proxy.register.enabled=true')) {
+                $o = Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'templates.link.k8s-c1={ICMP Ping}') + $off)
+                $o.ExitCode | Should -Be 0 -Because $o.Text
+                $c2 = Get-ContainerSpec (Get-Manifest $o.Docs 'Job' 't-zabbix-template-import') 'import'
+                Get-Env $c2 'ZBX_LINKS' | Should -BeExactly "`"k8s-c1`"`t`"ICMP Ping`""
+                $c2.Env.Contains('ZBX_REGISTER_LINKS') | Should -BeFalse
+            }
+            # No templates.link for that host: the register Job gets none.
+            $none = Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', 'templates.link.h={x}'))
+            (Get-ContainerSpec (Get-Manifest $none.Docs 'Job' 't-zabbix-proxy-register') 'register').Env.Contains('ZBX_EXTRA_TEMPLATES') | Should -BeFalse
+        }
+
+        It 'refuses the proxy''s template-sync with <Peers> but no apiEgress (its API rule would allow any address)' -ForEach @(
+            @{ Peers = 'apiServerPeers' }
+            @{ Peers = 'stateMetricsPeers' }
+            @{ Peers = 'nodeExporterPeers' }
+        ) {
+            $base = $TRemote + $TApi + $TFolder + @('kubernetesMonitoring.enabled=true', "kubernetesMonitoring.$Peers[0].ipBlock.cidr=10.0.0.0/24")
+            $r = Get-Rendered $base
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match 'templates\.folder\.enabled runs the template-sync container in the proxy pod, .*allows port 443 to any address, which undoes kubernetesMonitoring\.apiServerPeers, stateMetricsPeers and nodeExporterPeers.*Set nodeAgent\.autoregistration\.apiEgress to the central API''s address'
+            # With apiEgress: the proxy's egress has that rule, and no other rule to any address on 443.
+            $ok = Get-Rendered ($base + @('nodeAgent.autoregistration.apiEgress[0].to[0].ipBlock.cidr=192.0.2.10/32', 'nodeAgent.autoregistration.apiEgress[0].ports[0].port=443'))
+            $ok.ExitCode | Should -Be 0 -Because $ok.Text
+            $eg = @((Get-Manifest $ok.Docs 'NetworkPolicy' 't-zabbix-proxy').spec.egress)
+            @($eg | Where-Object { $_.to -and $_.to[0].ipBlock -and $_.to[0].ipBlock.cidr -eq '192.0.2.10/32' }).Count | Should -Be 1
+            @($eg | Where-Object { -not $_.to -and @($_.ports.port) -contains '443' }).Count | Should -Be ($Peers -eq 'apiServerPeers' ? 0 : 1)
+            # Without NetworkPolicies, or without the folder, nothing to refuse.
+            (Get-Rendered ($base + @('networkPolicy.enabled=false'))).ExitCode | Should -Be 0
+            (Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', "kubernetesMonitoring.$Peers[0].ipBlock.cidr=10.0.0.0/24"))).ExitCode | Should -Be 0
+        }
+
+        It 'reduces the PVC discovery to its LLD macros and discards an unchanged list (preprocessing)' {
+            $y = [IO.File]::ReadAllText("$Chart/files/zabbix-templates/kubernetes_pvc_usage.yaml")
+            $lld = $y.Substring($y.IndexOf('key: kube.pvc.usage.discovery'))
+            $pre = $lld.Substring($lld.LastIndexOf("          preprocessing:`n"))
+            $pre | Should -Match "(?s)^          preprocessing:\n            - type: JSONPATH\n.*?- type: JAVASCRIPT\n.*?- type: DISCARD_UNCHANGED_HEARTBEAT\n              parameters:\n                - 1h\n      tags:"
+            foreach ($f in 'namespace', 'pvc', 'node', 'usable') { $pre | Should -Match "\b${f}: p\.$f\b|\b${f}: \(typeof p\.$f" }
+        }
+
+        It 'renders values from earlier chart versions (helm upgrade --reuse-values): <Why>' -ForEach @(
+            @{ Why = 'no templates section'; Yaml = "templates: null`n" }
+            @{ Why = 'templates.job and templates.folder null'; Yaml = "templates:`n  job: null`n  folder: null`n" }
+            @{ Why = 'no kubernetesMonitoring.templates'; Yaml = "kubernetesMonitoring:`n  templates: null`n" }
+        ) {
+            $f = Join-Path $TestDrive 'old.yaml'
+            [IO.File]::WriteAllText($f, $Yaml)
+            $r = Invoke-Helm @() 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $r.Text | Should -Not -Match 'template-import|template-sync'
+            # With the Job on (only templates.link given: --set can't add under a null), values.yaml's defaults are filled in.
+            $link = Join-Path $TestDrive 'link.yaml'
+            [IO.File]::WriteAllText($link, "templates:`n  link:`n    h: [x]`n")
+            $on = Invoke-Helm @() 't' @('-f', $f, '-f', $link)
+            $on.ExitCode | Should -Be 0 -Because $on.Text
+            $j = Get-Manifest $on.Docs 'Job' 't-zabbix-template-import'
+            $j.spec.backoffLimit | Should -Be '2'
+            $j.spec.activeDeadlineSeconds | Should -Be '900'
+            (Get-ContainerSpec $j 'import').Container.resources.limits.memory | Should -Be '128Mi'
+        }
+
+        It 'gives each built-in template a revision (template tag chart-template-revision)' {
+            foreach ($f in 'kubernetes_pvc_usage.yaml', 'kubernetes_cluster_extended.yaml') {
+                $y = [IO.File]::ReadAllText("$Chart/files/zabbix-templates/$f")
+                # The template's own tags (indented 8), as template-import.sh reads them.
+                $y | Should -Match "(?m)^        - tag: chart-template-revision\n          value: '[1-9][0-9]*'$"
+                $y | Should -Match "(?m)^      template: '[^']+'$"
+                ([regex]::Matches($y, 'chart-template-revision$', 'Multiline')).Count | Should -Be 1
+            }
+        }
+
+        It 'renders no null keys' {
+            Get-NullKeys (Get-Rendered ($TOn + $TFolder + @('templates.link.h={x}'))).Text | Should -BeNullOrEmpty
+            # Only links: no template files, so no templates volume (an empty projected volume's sources would be null).
+            $links = Get-Rendered @('templates.link.h={x}')
+            Get-NullKeys $links.Text | Should -BeNullOrEmpty
+            @((Get-Manifest $links.Docs 'Job' 't-zabbix-template-import').spec.template.spec.volumes.name) | Should -Not -Contain 'templates'
+            Get-NullKeys (Get-Rendered ($TRemote + $TApi + $TOn + $TFolder + @('proxy.register.enabled=true'))).Text | Should -BeNullOrEmpty
         }
     }
 

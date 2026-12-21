@@ -23,9 +23,10 @@ metadata:
     kubernetes.io/service-account.name: {{ $name }}
 type: kubernetes.io/service-account-token
 ---
-# Exactly what the template calls: the endpoints (to find kube-state-metrics' pod), the kubelet's
-# /metrics/resource through the API server (nodes/proxy, kubernetesMonitoring.nodeProxy) and the
-# API server's health.
+# Exactly what the templates call: the endpoints (to find kube-state-metrics' pod), the nodes
+# (the PVC usage template reads each node's volume stats), the kubelet's /metrics/resource and
+# /stats/summary through the API server (nodes/proxy, kubernetesMonitoring.nodeProxy) and the API
+# server's health.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -35,6 +36,9 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [endpoints]
+    verbs: [list]
+  - apiGroups: [""]
+    resources: [nodes]
     verbs: [list]
   {{- if .Values.kubernetesMonitoring.nodeProxy }}
   # Close to node-level access: the kubelet API of every node through the API server.
