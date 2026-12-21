@@ -79,6 +79,9 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- define "zabbix.validate" -}}
 {{- $kind := include "zabbix.kind" . }}
 {{- $db := .Values.database }}
+{{- $sleep := toString .Values.web.preStopSleepSeconds }}
+{{- if not (regexMatch "^[0-9]+$" $sleep) }}{{ fail (printf "web.preStopSleepSeconds must be a whole number of seconds (0 = off), got %q" $sleep) }}{{ end }}
+{{- if ge (int $sleep) (int .Values.terminationGracePeriodSeconds) }}{{ fail (printf "web.preStopSleepSeconds (%s) must be less than terminationGracePeriodSeconds (%v): the sleep counts towards it, and nginx and PHP-FPM need time to stop after it" $sleep .Values.terminationGracePeriodSeconds) }}{{ end }}
 {{- if not (has $db.mode (list "bundled" "external")) }}{{ fail (printf "database.mode must be bundled or external, got %q" $db.mode) }}{{ end }}
 {{- if eq $db.mode "external" }}
 {{- if and $db.external.existingSecret $db.external.uri }}{{ fail "database.external: set existingSecret or uri, not both" }}{{ end }}

@@ -1679,6 +1679,31 @@ Describe 'Chart' {
         (Get-Manifest (Get-Rendered @('web.replicas=3')).Docs 'Deployment' 't-zabbix-web').spec.replicas | Should -Be '3'
     }
 
+    It 'keeps a stopping web pod serving for web.preStopSleepSeconds' {
+        $web = Get-Manifest $Default.Docs 'Deployment' 't-zabbix-web'
+        $c = $web.spec.template.spec.containers | Where-Object name -eq 'web'
+        $c.lifecycle.preStop.sleep.seconds | Should -Be '20'
+        $c = (Get-Manifest (Get-Rendered @('web.preStopSleepSeconds=45')).Docs 'Deployment' 't-zabbix-web').spec.template.spec.containers | Where-Object name -eq 'web'
+        $c.lifecycle.preStop.sleep.seconds | Should -Be '45'
+        # 0 = no hook at all (a zero sleep needs a newer API server than the sleep action itself).
+        $c = (Get-Manifest (Get-Rendered @('web.preStopSleepSeconds=0')).Docs 'Deployment' 't-zabbix-web').spec.template.spec.containers | Where-Object name -eq 'web'
+        $c.Contains('lifecycle') | Should -BeFalse
+        # Only the web container stops slowly.
+        $srv = Get-Manifest $Default.Docs 'Deployment' 't-zabbix-server'
+        @($srv.spec.template.spec.containers | Where-Object { $_.Contains('lifecycle') }) | Should -BeNullOrEmpty
+    }
+
+    It 'refuses web.preStopSleepSeconds <Value>' -ForEach @(
+        @{ Value = '60'; Set = @('web.preStopSleepSeconds=60'); Why = 'must be less than terminationGracePeriodSeconds \(60\)' }
+        @{ Value = 'above a shorter grace period'; Set = @('terminationGracePeriodSeconds=15'); Why = 'web.preStopSleepSeconds \(20\) must be less than terminationGracePeriodSeconds \(15\)' }
+        @{ Value = '-1'; Set = @('web.preStopSleepSeconds=-1'); Why = 'must be a whole number of seconds' }
+        @{ Value = 'abc'; Set = @('web.preStopSleepSeconds=abc'); Why = 'must be a whole number of seconds' }
+    ) {
+        $r = Get-Rendered $Set
+        $r.ExitCode | Should -Not -Be 0
+        $r.Text | Should -Match $Why
+    }
+
     It 'renders the server and database as <Kind>' -ForEach @(
         @{ Kind = 'Deployment'; Api = 'apps/v1' }, @{ Kind = 'StatefulSet'; Api = 'apps/v1' }, @{ Kind = 'Singleton'; Api = 'odickins.github.io/v1' }
     ) {

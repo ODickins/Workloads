@@ -88,6 +88,13 @@ spec:
               port: http
             periodSeconds: 20
             failureThreshold: 3
+          {{- with (int .Values.web.preStopSleepSeconds) }}
+          # Keep serving while load balancers stop routing here (web.preStopSleepSeconds).
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ . }}
+          {{- end }}
           {{- with .Values.web.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

@@ -42,7 +42,11 @@ are: what they write at start goes to `emptyDir` volumes (see [How it runs](#how
   doesn't use Zabbix's HA mode), so the server pod has one replica and is replaced with
   `Recreate`; `workload.kind: Singleton` adds failover between nodes.
 - **Web pod.** The frontend is stateless (sessions live in the database), so it is a separate
-  Deployment you can scale and roll independently of the server.
+  Deployment you can scale and roll independently of the server. When a web pod stops (rollout,
+  scale-down, drain), a preStop sleep of `web.preStopSleepSeconds` (20 s) keeps it serving while
+  Endpoints, Ingress controllers and load balancers stop routing to it; only then do nginx and
+  PHP-FPM get SIGTERM. It needs Kubernetes 1.30+ (the kubelet's built-in sleep action); set it
+  to 0 to turn it off, and keep it below `terminationGracePeriodSeconds` (60 s).
 - **Read-only images.** The server and frontend images' entrypoints render their configuration
   at start. The server's needs nothing writable but `/tmp`; the frontend and agent rewrite files
   in `/etc`, so init containers copy those directories to `emptyDir`s first.
@@ -205,7 +209,7 @@ The same command does both:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.1.0 -n zabbix -f values.yaml
+  --version 0.1.1 -n zabbix -f values.yaml
 ```
 
 The first start creates the schema in the empty database (about a minute). The web pod becomes
@@ -264,7 +268,7 @@ ingress:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.1.0 -n zabbix -f values.yaml
+  --version 0.1.1 -n zabbix -f values.yaml
 ```
 
 The database password is generated into the `zabbix-postgresql` Secret and kept across upgrades.
@@ -329,7 +333,7 @@ kubectl -n zabbix wait --for=delete pod -l app.kubernetes.io/instance=zabbix,app
   ```powershell
   kubectl -n zabbix scale statefulset zabbix-postgresql zabbix-server --replicas=0
   # ...wait as above...
-  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.1.0 -n zabbix -f values.yaml `
+  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.1.1 -n zabbix -f values.yaml `
     --set workload.kind=Deployment --set database.bundled.persistence.existingClaim=data-zabbix-postgresql-0
   ```
   Keep `existingClaim` set from then on. (For a Singleton, the claim must also be labelled for

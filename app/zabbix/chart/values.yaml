@@ -245,6 +245,13 @@ web:
     type: ClusterIP
     port: 80
     annotations: {}
+  # Seconds a web pod keeps serving after it is told to stop (preStop sleep), before nginx and
+  # PHP-FPM get SIGTERM. Endpoints, kube-proxy, Ingress controllers and external load balancers
+  # drop a terminating pod asynchronously; the delay lets them stop sending it new requests during
+  # a rollout or scale-down, so none land on a pod that is already shutting down. 0 = no hook.
+  # Must be less than terminationGracePeriodSeconds (the sleep counts towards it). Uses the
+  # kubelet's built-in sleep action (Kubernetes 1.30+), so nothing runs inside the container.
+  preStopSleepSeconds: 20
   extraEnv: []
   resources:
     requests:
