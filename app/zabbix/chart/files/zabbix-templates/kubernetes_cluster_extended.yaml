@@ -1,0 +1,29 @@
+zabbix_export:
+  version: '8.0'
+  template_groups:
+    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+      name: Templates/Applications
+  templates:
+    - uuid: c362e6c9e6504be88618694179ba7bed
+      template: 'Kubernetes Cluster by HTTP extended'
+      name: 'Kubernetes Cluster by HTTP (extended)'
+      description: |
+        Link this template to a Kubernetes cluster's host instead of "Kubernetes Cluster by HTTP". It has no items of its own: it links Zabbix's "Kubernetes Cluster by HTTP", unchanged (so upgrading that template stays a plain import of Zabbix's file), and "Kubernetes PVC usage by HTTP" (space and inode usage of the claims). Extras for the cluster's host go here too.
+
+        The host needs the macros of "Kubernetes Cluster by HTTP": {$KUBE.API.URL}, {$KUBE.API.TOKEN} and {$HTTP.TLS.VERIFY:"Kubernetes Cluster"}; the token also needs "list nodes" for the PVC usage.
+
+        Moving a host from "Kubernetes Cluster by HTTP" to this template: unlink "Kubernetes Cluster by HTTP" without clearing (Unlink, not Unlink and clear), so its items and their history stay, then link this one: the items are matched by key and linked again.
+
+        Shipped with the zabbix Helm chart (kubernetesMonitoring.templates.enabled). Edit the chart's file, not this template: the chart imports it again on every upgrade. The tag chart-template-revision is the file's revision: the chart raises it with every change, and a release skips the import when Zabbix has a higher one (from a newer chart), so clusters with different chart versions on one server don't undo each other's changes.
+      templates:
+        - name: 'Kubernetes Cluster by HTTP'
+        - name: 'Kubernetes PVC usage by HTTP'
+      groups:
+        - name: Templates/Applications
+      tags:
+        - tag: chart-template-revision
+          value: '1'
+        - tag: class
+          value: software
+        - tag: target
+          value: kubernetes

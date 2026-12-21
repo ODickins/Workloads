@@ -1,0 +1,532 @@
+zabbix_export:
+  version: '8.0'
+  template_groups:
+    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+      name: Templates/Applications
+  templates:
+    - uuid: ae317c40dd0c410ea123232718fe4325
+      template: 'Kubernetes PVC usage by HTTP'
+      name: 'Kubernetes PVC usage by HTTP'
+      description: |
+        Space and inode usage of the PersistentVolumeClaims of a Kubernetes cluster, read from the kubelet's summary API (/api/v1/nodes/<node>/proxy/stats/summary) through the Kubernetes API server. "Kubernetes Cluster by HTTP" only has the claims' requested size and phase from kube-state-metrics, not how full they are.
+
+        Needs a ServiceAccount token that may "list nodes" and "get nodes/proxy" (the zabbix Helm chart's kubernetesMonitoring with nodeProxy gives exactly that), and the host macros {$KUBE.API.URL} (e.g. https://kubernetes.default.svc), {$KUBE.API.TOKEN} (the token, as secret text) and, if the API server's certificate can't be verified from where the item runs, {$HTTP.TLS.VERIFY:"Kubernetes Cluster"} = none. These are the macros "Kubernetes Cluster by HTTP" uses, so a host that has that template needs nothing more. This template has defaults of these four macros ({$KUBE.API.URL}, {$KUBE.API.TOKEN}, {$KUBE.HTTP.PROXY}, {$HTTP.TLS.VERIFY}) so it also works on its own; on a host that has "Kubernetes Cluster by HTTP" too (e.g. through the wrapper), the value Zabbix uses is the host's own macro, else one template's default (at the same level, the template with the lowest id, usually "Kubernetes Cluster by HTTP"): set them on the host.
+
+        Only volumes mounted by a running pod are seen (the kubelet reports the volumes of its pods), and only volume plugins that report metrics: a plain hostPath volume has no byte counts and is left out. A claim mounted by several pods (ReadWriteMany) is reported once.
+
+        Every item key starts with kube.pvc.usage. so the template can be linked next to "Kubernetes Cluster by HTTP" (e.g. through "Kubernetes Cluster by HTTP (extended)"). Its macros are its own: the discovery filters {$KUBE.PVC.FILTER.*} and the thresholds {$KUBE.PVC.PFREE.WARN}, {$KUBE.PVC.PFREE.CRIT}, {$KUBE.PVC.INODES.PFREE.CRIT} and {$KUBE.PVC.FULL.TIMELEFT}, which take the context "<namespace>/<claim>" to tune one claim, e.g. {$KUBE.PVC.PFREE.WARN:"monitoring/data-prometheus-0"}.
+
+        Shipped with the zabbix Helm chart (kubernetesMonitoring.templates.enabled). Edit the chart's file, not this template: the chart imports it again on every upgrade. The tag chart-template-revision is the file's revision: the chart raises it with every change, and a release skips the import when Zabbix has a higher one (from a newer chart), so clusters with different chart versions on one server don't undo each other's changes.
+      groups:
+        - name: Templates/Applications
+      items:
+        - uuid: 0dbc9c1595d64879802bc62e12d90de4
+          name: 'PVC usage: Nodes not read'
+          type: DEPENDENT
+          key: kube.pvc.usage.errors
+          description: 'The number of nodes whose volume stats could not be read in the last run (see "PVC usage: Nodes not read, names"). Kept for every run: the trigger "no data" watches this item, as the master item has no history.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.errors.length()
+          master_item:
+            key: kube.pvc.usage.get
+          tags:
+            - tag: component
+              value: status
+          triggers:
+            - uuid: 537b0b33c576404abf91a848d3c97979
+              expression: 'nodata(/Kubernetes PVC usage by HTTP/kube.pvc.usage.errors,10m)=1'
+              name: 'Kubernetes PVC usage: No data for 10m'
+              event_name: '{HOST.NAME}: Kubernetes PVC usage: no data for 10m'
+              priority: WARNING
+              description: 'The item "Get PVC usage" returned nothing for 10 minutes: the Kubernetes API can''t be reached, or refuses the token ({$KUBE.API.URL}, {$KUBE.API.TOKEN}; it needs "list nodes" and "get nodes/proxy"). The item''s error says which.'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 5cc51e6b035d4cf7bcc5d67a9c6d69f4
+          name: 'PVC usage: Nodes not read, names'
+          type: DEPENDENT
+          key: kube.pvc.usage.errors.nodes
+          value_type: TEXT
+          description: 'The names of the nodes whose volume stats could not be read in the last run, comma separated (empty when all were read). The reasons are in the Zabbix server''s or proxy''s log ("[ Kubernetes PVC usage ] Cannot read the volume stats of node ...").'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var errors = JSON.parse(value).errors || [];
+
+                  return errors.map(function (e) {
+                  	return e.node;
+                  }).join(', ');
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          master_item:
+            key: kube.pvc.usage.get
+          tags:
+            - tag: component
+              value: status
+        - uuid: e2207909289e48c69ab3f7b497660013
+          name: 'Get PVC usage'
+          type: SCRIPT
+          key: kube.pvc.usage.get
+          history: '0'
+          value_type: TEXT
+          params: |
+            const CTlsConfig = function (raw_value) {
+            	raw_value = String(raw_value).trim().toLowerCase();
+
+            	if (['none', 'peer', 'full'].indexOf(raw_value) === -1) {
+            		raw_value = 'full';
+            	}
+
+            	this.options = {
+            		SSLVerifyPeer: (raw_value === 'peer' || raw_value === 'full'),
+            		SSLVerifyHost: (raw_value === 'full')
+            	};
+
+            	this.enabled = (raw_value !== 'none');
+
+            	this.checkURL = function (url) {
+            		if (this.enabled && !/^https:\/\//i.test(url)) {
+            			throw 'TLS certificate verification is enabled by {$' + 'HTTP.TLS.VERIFY}, but the URL uses plain HTTP: ' + url +
+            			'. Use an "https://" URL, or set {$' + 'HTTP.TLS.VERIFY} to `none` to disable verification.';
+            		}
+
+            		return url;
+            	};
+            }
+
+
+            var Kube = {
+            	params: {},
+
+            	setParams: function (params) {
+            		['api_url', 'api_token'].forEach(function (field) {
+            			if (typeof params !== 'object' || typeof params[field] === 'undefined'
+            				|| params[field] === '') {
+            				throw 'Required param is not set: "' + field + '".';
+            			}
+            		});
+
+            		Kube.params = params;
+            		if (typeof Kube.params.api_url === 'string' && !Kube.params.api_url.endsWith('/')) {
+            			Kube.params.api_url += '/';
+            		}
+
+            		Kube.tls = new CTlsConfig(params.tls_verify);
+            		Kube.tls.checkURL(Kube.params.api_url);
+            	},
+
+            	apiRequest: function (query) {
+            		var request = new HttpRequest(Kube.tls.options),
+            			response,
+            			url = encodeURI(Kube.params.api_url + query);
+
+            		if (typeof Kube.params.http_proxy !== 'undefined' && Kube.params.http_proxy !== '') {
+            			request.setProxy(Kube.params.http_proxy);
+            		}
+
+            		request.addHeader('Content-Type: application/json');
+            		request.addHeader('Authorization: Bearer ' + Kube.params.api_token);
+
+            		Zabbix.log(4, '[ Kubernetes PVC usage ] Sending request: ' + url);
+
+            		if (Kube.params.http_proxy) {
+            			Zabbix.log(4, '[ Kubernetes PVC usage ] Using http proxy: ' + Kube.params.http_proxy);
+            		}
+
+            		response = request.get(url);
+
+            		Zabbix.log(4, '[ Kubernetes PVC usage ] Received response with status code ' + request.getStatus());
+
+            		if (request.getStatus() < 200 || request.getStatus() >= 300) {
+            			throw 'Request failed with status code ' + request.getStatus() + ': ' + String(response).substring(0, 200);
+            		}
+            		try {
+            			response = JSON.parse(response);
+            		}
+            		catch (error) {
+            			throw 'Failed to parse response received from Kubernetes API. Check debug log for more information.';
+            		}
+
+            		return response;
+            	}
+            };
+
+            // A number from the summary API, or null when the volume doesn't report it.
+            function num(v) {
+            	return (typeof v === 'number' && isFinite(v)) ? v : null;
+            }
+
+            try {
+            	Kube.setParams(JSON.parse(value));
+
+            	var nodes = Kube.apiRequest('api/v1/nodes'),
+            		claims = {},
+            		result = { pvcs: [], errors: [] };
+
+            	if (typeof nodes !== 'object' || nodes === null || !Array.isArray(nodes.items)) {
+            		throw 'Cannot get the nodes from the Kubernetes API. Check debug log for more information.';
+            	}
+
+            	nodes.items.forEach(function (node) {
+            		var name = (node && node.metadata) ? node.metadata.name : undefined,
+            			summary;
+
+            		if (typeof name !== 'string' || name === '') {
+            			return;
+            		}
+
+            		// One node failing (not ready, kubelet down) doesn't fail the item: it is reported in "errors".
+            		try {
+            			summary = Kube.apiRequest('api/v1/nodes/' + name + '/proxy/stats/summary');
+            		}
+            		catch (error) {
+            			Zabbix.log(3, '[ Kubernetes PVC usage ] Cannot read the volume stats of node ' + name + ': ' + error);
+            			result.errors.push({ node: name, error: String(error) });
+            			return;
+            		}
+
+            		(summary && Array.isArray(summary.pods) ? summary.pods : []).forEach(function (pod) {
+            			(Array.isArray(pod.volume) ? pod.volume : []).forEach(function (volume) {
+            				var ref = volume.pvcRef,
+            					key;
+
+            				// Not a claim, or a volume plugin without metrics (e.g. a plain hostPath).
+            				if (!ref || typeof ref.name !== 'string' || typeof ref.namespace !== 'string'
+            					|| num(volume.capacityBytes) === null || num(volume.availableBytes) === null) {
+            					return;
+            				}
+
+            				// A claim mounted by several pods (ReadWriteMany) is reported once.
+            				key = ref.namespace + '/' + ref.name;
+            				if (Object.prototype.hasOwnProperty.call(claims, key)) {
+            					return;
+            				}
+
+            				// The space the claim's processes can fill: what is used plus what is
+            				// still available (the capacity less the filesystem's reserved blocks).
+            				claims[key] = {
+            					namespace: ref.namespace,
+            					pvc: ref.name,
+            					node: name,
+            					pod: (pod.podRef && typeof pod.podRef.name === 'string') ? pod.podRef.name : '',
+            					capacity: num(volume.capacityBytes),
+            					available: num(volume.availableBytes),
+            					used: num(volume.usedBytes),
+            					inodes: num(volume.inodes),
+            					inodesFree: num(volume.inodesFree),
+            					usable: (num(volume.usedBytes) === null) ? num(volume.capacityBytes)
+            						: num(volume.usedBytes) + num(volume.availableBytes)
+            				};
+            			});
+            		});
+            	});
+
+            	Object.keys(claims).sort().forEach(function (key) {
+            		result.pvcs.push(claims[key]);
+            	});
+
+            	return JSON.stringify(result);
+            }
+            catch (error) {
+            	error += (String(error).endsWith('.')) ? '' : '.';
+            	Zabbix.log(3, '[ Kubernetes PVC usage ] ERROR: ' + error);
+            	throw error;
+            }
+          description: 'Lists the nodes, then reads each node''s volume stats (kubelet summary API) through the Kubernetes API server. Returns {"pvcs":[{namespace, pvc, node, pod, capacity, available, used, inodes, inodesFree, usable}], "errors":[{node, error}]}: one entry per claim mounted by a running pod; a node that can''t be read goes in "errors". Not kept in history (history 0): the items below are taken from it.'
+          timeout: '{$KUBE.PVC.TIMEOUT}'
+          parameters:
+            - name: api_token
+              value: '{$KUBE.API.TOKEN}'
+            - name: api_url
+              value: '{$KUBE.API.URL}'
+            - name: http_proxy
+              value: '{$KUBE.HTTP.PROXY}'
+            - name: tls_verify
+              value: '{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}'
+          tags:
+            - tag: component
+              value: raw
+      discovery_rules:
+        - uuid: d90f38a8c35543dda5c43ca71aeb79c2
+          name: 'PVC discovery'
+          type: DEPENDENT
+          key: kube.pvc.usage.discovery
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#NAMESPACE}'
+                value: '{$KUBE.PVC.FILTER.NAMESPACE.MATCHES}'
+              - macro: '{#NAMESPACE}'
+                value: '{$KUBE.PVC.FILTER.NAMESPACE.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+              - macro: '{#PVC}'
+                value: '{$KUBE.PVC.FILTER.PVC.MATCHES}'
+              - macro: '{#PVC}'
+                value: '{$KUBE.PVC.FILTER.PVC.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+          lifetime: 7d
+          enabled_lifetime_type: DISABLE_AFTER
+          enabled_lifetime: 1h
+          master_item:
+            key: kube.pvc.usage.get
+          description: 'The claims mounted by running pods, from "Get PVC usage". Reduced to namespace, claim, node and usable space (rounded down to MiB), and processed only when that list changes, or once an hour. A claim that is no longer seen (its pods stopped, or it was deleted) is disabled after 1 hour and deleted after 7 days (checked when the discovery is processed, so up to an hour later).'
+          item_prototypes:
+            - uuid: f633b450bef949c79a3773a65a478570
+              name: 'PVC [{#NAMESPACE}/{#PVC}]: Capacity'
+              type: DEPENDENT
+              key: 'kube.pvc.usage.capacity[{#NAMESPACE},{#PVC}]'
+              units: B
+              description: 'The size of the volume''s filesystem, as the kubelet sees it (capacityBytes). Mounted on node {#NODE}.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.pvcs[?(@.namespace==''{#NAMESPACE}'' && @.pvc==''{#PVC}'')].capacity.first()'
+                  error_handler: DISCARD_VALUE
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: kube.pvc.usage.get
+              tags:
+                - tag: component
+                  value: storage
+                - tag: namespace
+                  value: '{#NAMESPACE}'
+                - tag: pvc
+                  value: '{#PVC}'
+            - uuid: ef9b02809a4242b9b38983bf8dcda5e8
+              name: 'PVC [{#NAMESPACE}/{#PVC}]: Available'
+              type: DEPENDENT
+              key: 'kube.pvc.usage.available[{#NAMESPACE},{#PVC}]'
+              units: B
+              description: 'The space available to the pod''s processes (availableBytes; like "Avail" of df).'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.pvcs[?(@.namespace==''{#NAMESPACE}'' && @.pvc==''{#PVC}'')].available.first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: kube.pvc.usage.get
+              tags:
+                - tag: component
+                  value: storage
+                - tag: namespace
+                  value: '{#NAMESPACE}'
+                - tag: pvc
+                  value: '{#PVC}'
+            - uuid: 591640726bf94ee3b58f28667b3988ec
+              name: 'PVC [{#NAMESPACE}/{#PVC}]: Used'
+              type: DEPENDENT
+              key: 'kube.pvc.usage.used[{#NAMESPACE},{#PVC}]'
+              units: B
+              description: 'The space used on the volume (usedBytes).'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.pvcs[?(@.namespace==''{#NAMESPACE}'' && @.pvc==''{#PVC}'')].used.first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: kube.pvc.usage.get
+              tags:
+                - tag: component
+                  value: storage
+                - tag: namespace
+                  value: '{#NAMESPACE}'
+                - tag: pvc
+                  value: '{#PVC}'
+            - uuid: 1f6441747ae046c084b190a7ffbd9e4c
+              name: 'PVC [{#NAMESPACE}/{#PVC}]: Space free, in %'
+              type: DEPENDENT
+              key: 'kube.pvc.usage.pfree[{#NAMESPACE},{#PVC}]'
+              value_type: FLOAT
+              units: '%'
+              description: 'Available space as a percentage of the capacity (availableBytes / capacityBytes, like Avail / Size of df).'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.pvcs[?(@.namespace==''{#NAMESPACE}'' && @.pvc==''{#PVC}'')].first()'
+                  error_handler: DISCARD_VALUE
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var pvc = JSON.parse(value);
+
+                      if (typeof pvc.capacity !== 'number' || pvc.capacity <= 0 || typeof pvc.available !== 'number') {
+                      	throw 'The volume reports no capacity or available space.';
+                      }
+
+                      return pvc.available / pvc.capacity * 100;
+              master_item:
+                key: kube.pvc.usage.get
+              tags:
+                - tag: component
+                  value: storage
+                - tag: namespace
+                  value: '{#NAMESPACE}'
+                - tag: pvc
+                  value: '{#PVC}'
+              trigger_prototypes:
+                - uuid: 8e6e762e4fa247b39f5e6f141ec3a859
+                  expression: 'last(/Kubernetes PVC usage by HTTP/kube.pvc.usage.pfree[{#NAMESPACE},{#PVC}])<{$KUBE.PVC.PFREE.CRIT:"{#NAMESPACE}/{#PVC}"}'
+                  name: 'PVC [{#NAMESPACE}/{#PVC}]: Free space is critically low on {HOST.NAME} (less than {$KUBE.PVC.PFREE.CRIT:"{#NAMESPACE}/{#PVC}"}%)'
+                  opdata: 'Free: {ITEM.LASTVALUE1}'
+                  priority: HIGH
+                  description: 'Less than {$KUBE.PVC.PFREE.CRIT:"{#NAMESPACE}/{#PVC}"}% of the claim''s space is free. Tune it for this claim with {$KUBE.PVC.PFREE.CRIT:"{#NAMESPACE}/{#PVC}"}.'
+                  tags:
+                    - tag: scope
+                      value: capacity
+                - uuid: 77d738036d6a4558bc0356f20c181f7a
+                  expression: 'last(/Kubernetes PVC usage by HTTP/kube.pvc.usage.pfree[{#NAMESPACE},{#PVC}])<{$KUBE.PVC.PFREE.WARN:"{#NAMESPACE}/{#PVC}"}'
+                  name: 'PVC [{#NAMESPACE}/{#PVC}]: Free space is low on {HOST.NAME} (less than {$KUBE.PVC.PFREE.WARN:"{#NAMESPACE}/{#PVC}"}%)'
+                  opdata: 'Free: {ITEM.LASTVALUE1}'
+                  priority: WARNING
+                  description: 'Less than {$KUBE.PVC.PFREE.WARN:"{#NAMESPACE}/{#PVC}"}% of the claim''s space is free. Tune it for this claim with {$KUBE.PVC.PFREE.WARN:"{#NAMESPACE}/{#PVC}"}.'
+                  dependencies:
+                    - name: 'PVC [{#NAMESPACE}/{#PVC}]: Free space is critically low on {HOST.NAME} (less than {$KUBE.PVC.PFREE.CRIT:"{#NAMESPACE}/{#PVC}"}%)'
+                      expression: 'last(/Kubernetes PVC usage by HTTP/kube.pvc.usage.pfree[{#NAMESPACE},{#PVC}])<{$KUBE.PVC.PFREE.CRIT:"{#NAMESPACE}/{#PVC}"}'
+                  tags:
+                    - tag: scope
+                      value: capacity
+            - uuid: 1dd144ffde8d4013ae6019795c91ddff
+              name: 'PVC [{#NAMESPACE}/{#PVC}]: Inodes free, in %'
+              type: DEPENDENT
+              key: 'kube.pvc.usage.inodes.pfree[{#NAMESPACE},{#PVC}]'
+              value_type: FLOAT
+              units: '%'
+              description: 'Free inodes as a percentage of all inodes (inodesFree / inodes). Not supported for volumes that report no inode counts.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.pvcs[?(@.namespace==''{#NAMESPACE}'' && @.pvc==''{#PVC}'')].first()'
+                  error_handler: DISCARD_VALUE
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var pvc = JSON.parse(value);
+
+                      if (typeof pvc.inodes !== 'number' || pvc.inodes <= 0 || typeof pvc.inodesFree !== 'number') {
+                      	throw 'The volume reports no inode counts.';
+                      }
+
+                      return pvc.inodesFree / pvc.inodes * 100;
+              master_item:
+                key: kube.pvc.usage.get
+              tags:
+                - tag: component
+                  value: storage
+                - tag: namespace
+                  value: '{#NAMESPACE}'
+                - tag: pvc
+                  value: '{#PVC}'
+              trigger_prototypes:
+                - uuid: 953fa53a589c483bb3826184a1ac8f80
+                  expression: 'last(/Kubernetes PVC usage by HTTP/kube.pvc.usage.inodes.pfree[{#NAMESPACE},{#PVC}])<{$KUBE.PVC.INODES.PFREE.CRIT:"{#NAMESPACE}/{#PVC}"}'
+                  name: 'PVC [{#NAMESPACE}/{#PVC}]: Free inodes are low on {HOST.NAME} (less than {$KUBE.PVC.INODES.PFREE.CRIT:"{#NAMESPACE}/{#PVC}"}%)'
+                  opdata: 'Free inodes: {ITEM.LASTVALUE1}'
+                  priority: AVERAGE
+                  description: 'Less than {$KUBE.PVC.INODES.PFREE.CRIT:"{#NAMESPACE}/{#PVC}"}% of the claim''s inodes are free: new files can''t be created once they run out, however much space is free.'
+                  tags:
+                    - tag: scope
+                      value: capacity
+          trigger_prototypes:
+            - uuid: 89987d75a2ad4dee867852a5b239e6a0
+              expression: 'timeleft(/Kubernetes PVC usage by HTTP/kube.pvc.usage.used[{#NAMESPACE},{#PVC}],6h,{#USABLE})<{$KUBE.PVC.FULL.TIMELEFT:"{#NAMESPACE}/{#PVC}"} and last(/Kubernetes PVC usage by HTTP/kube.pvc.usage.capacity[{#NAMESPACE},{#PVC}])>0 and count(/Kubernetes PVC usage by HTTP/kube.pvc.usage.used[{#NAMESPACE},{#PVC}],6h)>=10'
+              name: 'PVC [{#NAMESPACE}/{#PVC}]: Will be full within {$KUBE.PVC.FULL.TIMELEFT:"{#NAMESPACE}/{#PVC}"} on {HOST.NAME}'
+              opdata: 'Used: {ITEM.LASTVALUE1}, capacity: {ITEM.LASTVALUE2}'
+              priority: AVERAGE
+              description: 'At the rate the used space grew over the last 6 hours (linear fit), it fills the space usable on the volume ({#USABLE} bytes, from the discovery: used plus available, the capacity less the space the filesystem reserves, e.g. ext4''s 5% for root, which the claim''s processes can''t fill) within {$KUBE.PVC.FULL.TIMELEFT:"{#NAMESPACE}/{#PVC}"}. Only with at least 10 values in those 6 hours, so a new claim''s first values (too few for a fit) don''t fire it.'
+              tags:
+                - tag: scope
+                  value: capacity
+          lld_macro_paths:
+            - lld_macro: '{#NAMESPACE}'
+              path: $.namespace
+            - lld_macro: '{#NODE}'
+              path: $.node
+            - lld_macro: '{#PVC}'
+              path: $.pvc
+            - lld_macro: '{#USABLE}'
+              path: $.usable
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.pvcs
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                      var pvcs = JSON.parse(value);
+
+                      // Only what the discovery uses (its LLD macros), the usable space rounded down to MiB: the
+                      // other fields change with every collection, and the step below discards an unchanged list.
+                      return JSON.stringify(pvcs.map(function (p) {
+                      	return {
+                      		namespace: p.namespace,
+                      		pvc: p.pvc,
+                      		node: p.node,
+                      		usable: (typeof p.usable === 'number') ? Math.floor(p.usable / 1048576) * 1048576 : null
+                      	};
+                      }));
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+      tags:
+        - tag: chart-template-revision
+          value: '1'
+        - tag: class
+          value: software
+        - tag: target
+          value: kubernetes
+      macros:
+        - macro: '{$HTTP.TLS.VERIFY}'
+          value: full
+          description: 'TLS certificate verification of the Kubernetes API: "none" - disabled, "peer" - the certificate chain and expiry, "full" - full verification (any other value too). The item uses {$HTTP.TLS.VERIFY:"Kubernetes Cluster"} first, like "Kubernetes Cluster by HTTP".'
+        - macro: '{$KUBE.API.TOKEN}'
+          type: SECRET_TEXT
+          description: 'ServiceAccount bearer token (needs "list nodes" and "get nodes/proxy").'
+        - macro: '{$KUBE.API.URL}'
+          value: 'https://kubernetes.default.svc'
+          description: 'Kubernetes API endpoint URL in the format <scheme>://<host>:<port>.'
+        - macro: '{$KUBE.HTTP.PROXY}'
+          description: 'HTTP proxy for the requests. Empty = none.'
+        - macro: '{$KUBE.PVC.FILTER.NAMESPACE.MATCHES}'
+          value: '.*'
+          description: 'Discover the claims of namespaces that match this regular expression.'
+        - macro: '{$KUBE.PVC.FILTER.NAMESPACE.NOT_MATCHES}'
+          value: CHANGE_IF_NEEDED
+          description: 'Leave out the claims of namespaces that match this regular expression.'
+        - macro: '{$KUBE.PVC.FILTER.PVC.MATCHES}'
+          value: '.*'
+          description: 'Discover the claims whose names match this regular expression.'
+        - macro: '{$KUBE.PVC.FILTER.PVC.NOT_MATCHES}'
+          value: CHANGE_IF_NEEDED
+          description: 'Leave out the claims whose names match this regular expression.'
+        - macro: '{$KUBE.PVC.FULL.TIMELEFT}'
+          value: 24h
+          description: 'Warn when a claim will be full within this time at its current growth. Context: "<namespace>/<claim>".'
+        - macro: '{$KUBE.PVC.INODES.PFREE.CRIT}'
+          value: '10'
+          description: 'Free inodes, in %, below which a claim has a problem. Context: "<namespace>/<claim>".'
+        - macro: '{$KUBE.PVC.PFREE.CRIT}'
+          value: '10'
+          description: 'Free space, in %, below which a claim has a high severity problem. Context: "<namespace>/<claim>".'
+        - macro: '{$KUBE.PVC.PFREE.WARN}'
+          value: '20'
+          description: 'Free space, in %, below which a claim has a warning. Context: "<namespace>/<claim>".'
+        - macro: '{$KUBE.PVC.TIMEOUT}'
+          value: 30s
+          description: 'Timeout of "Get PVC usage" (all nodes together): raise it for clusters with many nodes.'
+  triggers:
+    - uuid: 700f919ce64b4545b67136cad826ace7
+      expression: 'min(/Kubernetes PVC usage by HTTP/kube.pvc.usage.errors,15m)>0 and length(last(/Kubernetes PVC usage by HTTP/kube.pvc.usage.errors.nodes))>0'
+      name: 'Kubernetes PVC usage: Cannot read the volume stats of some nodes'
+      event_name: '{HOST.NAME}: cannot read the volume stats of node(s) {ITEM.LASTVALUE2} for 15m'
+      opdata: 'Nodes: {ITEM.LASTVALUE2}'
+      priority: WARNING
+      description: 'For 15 minutes the kubelet summary API of these nodes could not be read through the Kubernetes API server (node not ready, kubelet down, or no "get nodes/proxy" for the token). Their claims are not updated meanwhile. The reasons are in the Zabbix server''s or proxy''s log.'
+      tags:
+        - tag: scope
+          value: availability

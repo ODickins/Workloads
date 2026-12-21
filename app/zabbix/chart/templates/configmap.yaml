@@ -1,4 +1,5 @@
 {{- /* Scripts for the init and helper containers (files/). No secrets: those stay in Secrets. */ -}}
+{{- if .Values.server.enabled -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -17,3 +18,4 @@ data:
   hook-{{ base $path }}: |
     {{- $.Files.Get $path | nindent 4 }}
   {{- end }}
+{{- end }}

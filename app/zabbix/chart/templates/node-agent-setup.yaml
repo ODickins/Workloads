@@ -1,0 +1,212 @@
+{{- if include "zabbix.nodeAgent.setup" . }}
+{{- $fullname := include "zabbix.fullname" . -}}
+{{- $na := .Values.nodeAgent -}}
+{{- $tokenSecret := include "zabbix.nodeAgent.apiTokenSecret" . -}}
+{{- $central := eq (include "zabbix.nodeAgent.setupMode" .) "central" -}}
+{{- $caSecret := and $central (include "zabbix.centralApiCaSecret" .) -}}
+# The setup Job's script and the API client it sources (files/zabbix-api.sh). Their own
+# ConfigMap, only with the Job: the <fullname>-scripts ConfigMap feeds checksum/scripts of the
+# server and web pods, which a change here must not restart.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-node-agent-setup
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "node-agent-setup") | nindent 4 }}
+data:
+  node-agent-setup.sh: |
+    {{- .Files.Get "files/node-agent-setup.sh" | nindent 4 }}
+  zabbix-api.sh: |
+    {{- .Files.Get "files/zabbix-api.sh" | nindent 4 }}
+---
+{{- if $central }}
+# Configures the central Zabbix server for this cluster's node agents over its API
+# (nodeAgent.autoregistration.apiUrl, files/node-agent-setup.sh): host group, templates, the
+# autoregistration action of this cluster (agents that register through the proxy
+# proxy.hostname) and PSK. After every install and upgrade, after proxy.register; safe to run
+# again.
+{{- else }}
+# Configures the in-cluster Zabbix for the node agents over its API (files/node-agent-setup.sh):
+# host group, templates, autoregistration action and PSK. After every install and upgrade; safe
+# to run again.
+{{- end }} A failed Job is kept for its log until the next run, or for
+# ttlSecondsAfterFinished (Helm doesn't delete hook resources on uninstall).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-node-agent-setup
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "node-agent-setup") | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  # 0 to 3 (validated): each attempt signs in once, so a wrong password fails at most 4 logins in
+  # one run, below the 5 failed logins in a row after which Zabbix blocks Admin's logins for
+  # login_block (30 s by default). Zabbix's count carries over to the next run until a login
+  # succeeds, so a second run with the wrong password can get there (README, setup Job).
+  backoffLimit: {{ int $na.setup.backoffLimit }}
+  ttlSecondsAfterFinished: 86400
+  # The script's own wait, plus time for the calls{{ if $central }} (the central API is up
+  # already: no schema to wait for). Helm waits for the Job at most --timeout (default 5m): give
+  # it more than this (README, Troubleshooting the Jobs){{ end }}.
+  activeDeadlineSeconds: {{ add (int $na.setup.timeoutSeconds) (ternary 120 300 $central) }}
+  template:
+    metadata:
+      {{- include "zabbix.podMetadata" (dict "root" . "component" "node-agent-setup" "noScriptsChecksum" true) | nindent 6 }}
+    spec:
+      {{- include "zabbix.podCommon" (dict "root" . "securityContext" .Values.podSecurityContext) | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: setup
+          image: {{ include "zabbix.image" (dict "root" . "image" "curl") | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command: ["/bin/sh", "/opt/zabbix-chart/node-agent-setup.sh"]
+          env:
+            - name: ZBX_API_URL
+              {{- if $central }}
+              value: {{ include "zabbix.centralApiUrl" . | quote }}
+              {{- else }}
+              value: {{ printf "http://%s-web.%s.svc:%v/api_jsonrpc.php" $fullname .Release.Namespace .Values.web.service.port | quote }}
+              {{- end }}
+            - name: ZBX_SETUP_TIMEOUT
+              value: {{ $na.setup.timeoutSeconds | toString | quote }}
+            # JSON strings, encoded by Helm, so the script never escapes them (toString first:
+            # --set hostGroup=true must still be the name "true").
+            - name: ZBX_GROUP
+              value: {{ toJson (toString $na.hostGroup) | quote }}
+            - name: ZBX_METADATA
+              value: {{ toJson (include "zabbix.nodeAgent.metadata" .) | quote }}
+            {{- with include "zabbix.nodeAgent.metadataMatch" . }}
+            # clusterName: the action matches exactly this release's metadata ("matches"), not
+            # the remote clusters' agents, whose metadata starts with it (README, Node agents in
+            # a remote cluster).
+            - name: ZBX_METADATA_MATCH
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- if $central }}
+            # One action per cluster on the central server.
+            - name: ZBX_ACTION_NAME
+              value: {{ toJson (printf "k8s node agents (%s)" (toString .Values.clusterName)) | quote }}
+            # The agents register through this proxy: the action also requires it (condition
+            # "Proxy"), and Zabbix creates their hosts monitored by it.
+            - name: ZBX_PROXY_NAME
+              value: {{ toJson (toString .Values.proxy.hostname) | quote }}
+            # The proxy must not be registered by another cluster (its record, proxy.register).
+            - name: ZBX_PROXY_RECORD
+              value: {{ include "zabbix.proxy.recordMacro" . | quote }}
+            - name: ZBX_CLUSTER_NAME
+              value: {{ toString .Values.clusterName | quote }}
+            {{- else }}
+            - name: ZBX_ACTION_NAME
+              value: {{ toJson (printf "k8s node agents (%s)" .Release.Name) | quote }}
+            {{- end }}
+            - name: ZBX_TEMPLATES
+              value: {{ $tpl := list }}{{ range $na.templates }}{{ $tpl = append $tpl (toJson (toString .)) }}{{ end }}{{ join "\n" $tpl | quote }}
+            {{- if $tokenSecret }}
+            # API token (nodeAgent.autoregistration.apiTokenSecret) instead of the Admin login.
+            - name: ZBX_API_TOKEN_FILE
+              value: /run/secrets/zabbix-api/token
+            {{- end }}
+            - name: ZBX_PSK
+              value: {{ $na.psk.enabled | toString | quote }}
+            {{- if $na.psk.enabled }}
+            {{- with $na.autoregistration }}
+            {{- if .takeOverPsk }}
+            # Replace an autoregistration PSK that no setup Job recorded (takeOverPsk).
+            - name: ZBX_PSK_TAKEOVER
+              value: "true"
+            {{- end }}
+            {{- if .rotatePsk }}
+            # Replace the recorded autoregistration PSK with this release's (rotatePsk).
+            - name: ZBX_PSK_ROTATE
+              value: "true"
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if $caSecret }}
+            # Verify the central API's certificate with this CA (nodeAgent.autoregistration.caSecret).
+            - name: ZBX_API_CA_FILE
+              value: /run/secrets/zabbix-api-ca/ca.crt
+            {{- end }}
+          {{- with $na.setup.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: scripts
+              mountPath: /opt/zabbix-chart
+              readOnly: true
+            {{- if $tokenSecret }}
+            - name: api-token
+              mountPath: /run/secrets/zabbix-api
+              readOnly: true
+            {{- else }}
+            - name: admin
+              mountPath: /run/secrets/zabbix-admin
+              readOnly: true
+            {{- end }}
+            {{- if $na.psk.enabled }}
+            - name: psk
+              mountPath: /run/secrets/zabbix-node-agent
+              readOnly: true
+            {{- end }}
+            {{- if $caSecret }}
+            - name: api-ca
+              mountPath: /run/secrets/zabbix-api-ca
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: scripts
+          configMap:
+            name: {{ $fullname }}-node-agent-setup
+            defaultMode: 0555
+        {{- if $tokenSecret }}
+        - name: api-token
+          secret:
+            secretName: {{ $tokenSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.nodeAgent.autoregistration.apiTokenSecret.key }}
+                path: token
+        {{- else }}
+        - name: admin
+          secret:
+            secretName: {{ include "zabbix.adminSecret" . }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.admin.passwordKey }}
+                path: password
+        {{- end }}
+        {{- if $na.psk.enabled }}
+        - name: psk
+          secret:
+            secretName: {{ include "zabbix.nodeAgent.pskSecret" . }}
+            defaultMode: 0440
+            items:
+              - key: identity
+                path: identity
+              - key: psk
+                path: psk
+        {{- end }}
+        {{- if $caSecret }}
+        - name: api-ca
+          secret:
+            secretName: {{ $caSecret }}
+            defaultMode: 0444
+            items:
+              - key: {{ .Values.nodeAgent.autoregistration.caSecret.key }}
+                path: ca.crt
+        {{- end }}
+        # In memory: requests with the password, token and PSK pass through here.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+{{- end }}

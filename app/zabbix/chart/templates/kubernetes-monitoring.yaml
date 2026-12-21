@@ -1,0 +1,66 @@
+{{- include "zabbix.checkSections" . -}}
+{{- if .Values.kubernetesMonitoring.enabled }}
+{{- $name := include "zabbix.kubernetesName" . }}
+# Identity of Zabbix's "Kubernetes Cluster by HTTP" template in the Kubernetes API. No pod runs
+# as it: the template sends its token from the host macro {$KUBE.API.TOKEN}.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "kubernetes-monitoring") | nindent 4 }}
+automountServiceAccountToken: false
+---
+# Long-lived token of that ServiceAccount, filled in by Kubernetes' token controller: the value
+# for {$KUBE.API.TOKEN} (proxy.register copies it there; README, Kubernetes monitoring).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "zabbix.kubernetesTokenSecret" . }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "kubernetes-monitoring") | nindent 4 }}
+  annotations:
+    kubernetes.io/service-account.name: {{ $name }}
+type: kubernetes.io/service-account-token
+---
+# Exactly what the templates call: the endpoints (to find kube-state-metrics' pod), the nodes
+# (the PVC usage template reads each node's volume stats), the kubelet's /metrics/resource and
+# /stats/summary through the API server (nodes/proxy, kubernetesMonitoring.nodeProxy) and the API
+# server's health.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "zabbix.kubernetesRbacName" . }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "kubernetes-monitoring") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [endpoints]
+    verbs: [list]
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [list]
+  {{- if .Values.kubernetesMonitoring.nodeProxy }}
+  # Close to node-level access: the kubelet API of every node through the API server.
+  - apiGroups: [""]
+    resources: [nodes/proxy]
+    verbs: [get]
+  {{- end }}
+  - nonResourceURLs: [/livez, /readyz]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "zabbix.kubernetesRbacName" . }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "kubernetes-monitoring") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "zabbix.kubernetesRbacName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

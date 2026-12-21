@@ -1,0 +1,14 @@
+{{- include "zabbix.checkSections" . -}}
+{{- if include "zabbix.templates.sync" . }}
+# The template-sync container's scripts (templates.folder). Its own ConfigMap: the
+# <fullname>-scripts ConfigMap feeds checksum/scripts of the server and web pods; this one feeds
+# checksum/template-sync of the pod the container runs in.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "zabbix.fullname" . }}-template-sync
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "template-sync") | nindent 4 }}
+data:
+  {{- include "zabbix.templates.syncConfigMapData" . | nindent 2 }}
+{{- end }}

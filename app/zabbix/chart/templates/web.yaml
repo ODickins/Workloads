@@ -1,6 +1,7 @@
 {{- include "zabbix.validate" . -}}
 {{- $fullname := include "zabbix.fullname" . -}}
 {{- $sc := .Values.securityContext -}}
+{{- if .Values.web.enabled -}}
 # Web frontend (nginx + PHP-FPM). Stateless: sessions live in the database, so it scales out.
 apiVersion: apps/v1
 kind: Deployment
@@ -88,6 +89,13 @@ spec:
               port: http
             periodSeconds: 20
             failureThreshold: 3
+          {{- with (int .Values.web.preStopSleepSeconds) }}
+          # Keep serving while load balancers stop routing here (web.preStopSleepSeconds).
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ . }}
+          {{- end }}
           {{- with .Values.web.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -180,3 +188,4 @@ spec:
               - key: {{ .Values.admin.passwordKey }}
                 path: password
         {{- end }}
+{{- end }}

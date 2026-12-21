@@ -1,22 +1,35 @@
+{{- include "zabbix.checkSections" . -}}
 {{- $fullname := include "zabbix.fullname" . -}}
+{{- if .Values.server.enabled }}
 zabbix {{ .Chart.AppVersion }} ({{ .Values.workload.kind }}, {{ include "zabbix.apiVersion" . }}) deployed as {{ $fullname }}, database: {{ .Values.database.mode }}.
 
   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
 
+{{- if .Values.web.enabled }}
 Web frontend: {{ if .Values.ingress.enabled }}{{ ternary "https" "http" (gt (len .Values.ingress.tls) 0) }}://{{ .Values.ingress.host }}{{ else }}http://{{ $fullname }}-web.{{ .Release.Namespace }}.svc:{{ .Values.web.service.port }}{{ end }}
+{{- else }}
+No web frontend here (web.enabled=false): use a frontend elsewhere that uses this server's database.
+{{- end }}
 Agents and proxies (trapper): {{ $fullname }}-server.{{ .Release.Namespace }}.svc:{{ .Values.server.service.port }}
 {{- if .Values.snmptraps.enabled }}
 SNMP traps: {{ $fullname }}-snmptraps.{{ .Release.Namespace }}.svc:{{ .Values.snmptraps.service.port }}/udp
 {{- end }}
 
-The first start creates the database schema (about a minute); the web pod becomes ready after that.
-{{- if .Values.admin.setPassword }}
+The first start creates the database schema (about a minute){{ if .Values.web.enabled }}; the web pod becomes ready after that{{ end }}.
+{{- if not .Values.web.enabled }}
+{{- else if .Values.admin.setPassword }}
 
 Sign in as Admin. The default password (zabbix) is replaced on first start with the one in the
 Secret {{ include "zabbix.adminSecret" . }}:
   kubectl -n {{ .Release.Namespace }} get secret {{ include "zabbix.adminSecret" . }} -o jsonpath='{.data.{{ .Values.admin.passwordKey }}}' | base64 -d
+{{- if and (include "zabbix.nodeAgent.setup" .) (not (include "zabbix.nodeAgent.apiTokenSecret" .)) }}
+The node agents' setup Job signs in as Admin with this Secret after every install and upgrade: if
+you change the password in the UI, put the new one in the Secret too (or the upgrade fails), or
+give the Job an API token instead (nodeAgent.autoregistration.apiTokenSecret, README).
+{{- else }}
 Change it in the UI (User settings > Profile) when you like: the Secret is only used while Admin
 still has the default password.
+{{- end }}
 {{- else }}
 
 WARNING: admin.setPassword is false. Zabbix's default login Admin / zabbix is active: anyone who
@@ -69,6 +82,266 @@ server container, whose environment holds the database password.
 NOTE: the database uses the existing claim {{ .Values.database.bundled.persistence.existingClaim }}. If this release changed
 workload.kind, don't roll it back with helm rollback (or --atomic): the rollback would start the
 old database workload next to the new one (see the README, Changing workload.kind).
+{{- end }}
+{{- else }}
+{{- $p := .Values.proxy }}
+zabbix {{ .Chart.AppVersion }} in remote mode, deployed as {{ $fullname }}: no server, web frontend or database here.
+{{- if $p.enabled }}
+{{- $pskSecret := include "zabbix.proxy.pskSecret" . }}
+
+Proxy "{{ $p.hostname }}" (active, {{ .Values.workload.kind }}): it connects to the central server at {{ include "zabbix.proxy.serverHost" . }}
+{{- if $p.psk.enabled }} with PSK (Secret {{ $pskSecret }}){{ else }} UNENCRYPTED (proxy.psk.enabled=false){{ end }}.
+Agents in the cluster send to {{ include "zabbix.proxyName" . }}.{{ .Release.Namespace }}.svc:{{ $p.service.port }}.
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=proxy --tail=50
+{{- if $p.register.enabled }}
+
+The register Job ({{ include "zabbix.proxyName" . }}-register, after every install and upgrade, with the API token from
+the Secret {{ include "zabbix.nodeAgent.apiTokenSecret" . }}) created or updated the proxy "{{ $p.hostname }}" on {{ include "zabbix.centralApiUrl" . }}
+{{- if $p.psk.enabled }} with this PSK{{ end }}{{ if .Values.kubernetesMonitoring.enabled }}, and the host "k8s-{{ .Values.clusterName }}" monitored by it (template "{{ $p.register.template }}",
+host group "{{ $p.register.hostGroup }}", the macros {$KUBE.API.URL}, {$KUBE.API.TOKEN} and {$HTTP.TLS.VERIFY:"Kubernetes Cluster"}){{ end }}.
+It records this cluster ("{{ .Values.clusterName }}") as the proxy's owner in the global macro {$K8S.PROXY.CLUSTER:"{{ $p.hostname }}"} and
+refuses a proxy that another cluster registered (proxy.hostname must be unique per central server)
+{{- if $p.register.takeOver }}, or that nobody did unless proxy.register.takeOver.
+NOTE: proxy.register.takeOver is true: the Job adopts a proxy "{{ $p.hostname }}" made by hand{{ if .Values.kubernetesMonitoring.enabled }} and a host
+"k8s-{{ .Values.clusterName }}" monitored by the server or a proxy group{{ end }}. Set it back to false after this upgrade.
+{{- else }}, or that nobody did (made by hand: proxy.register.takeOver).
+{{- end }}
+{{- if and .Values.kubernetesMonitoring.enabled (not (include "zabbix.templates.values" . | fromJson).builtin) }}
+A host that has the wrapper "Kubernetes Cluster by HTTP (extended)" (kubernetesMonitoring.templates turned off again) is moved
+back to "Kubernetes Cluster by HTTP" without clearing: its items and history stay (the PVC usage items too, unlinked).
+{{- end }}
+A failed Job is kept for its log for a day. If the central API doesn't answer within
+proxy.register.timeoutSeconds, the Job (a post-install/post-upgrade hook) fails and the release is
+marked failed (--atomic rolls it back, the proxy too). The Job may run up to {{ add (int $p.register.timeoutSeconds) 120 }}s
+(activeDeadlineSeconds); Helm waits for it at most --timeout (default 5m) and otherwise marks the
+release failed while the Job goes on: give helm a longer --timeout than that.
+  kubectl -n {{ .Release.Namespace }} logs job/{{ include "zabbix.proxyName" . }}-register
+{{- else }}
+
+Create the proxy in the central Zabbix (Administration > Proxies > Create proxy): name
+"{{ $p.hostname }}" (exactly proxy.hostname), proxy mode Active
+{{- if $p.psk.enabled }}; Encryption: "Connections from proxy" PSK only,
+with the identity and key from the Secret {{ $pskSecret }} (they are not printed here):
+  kubectl -n {{ .Release.Namespace }} get secret {{ $pskSecret }} -o jsonpath='{.data.identity}' | base64 -d
+  kubectl -n {{ .Release.Namespace }} get secret {{ $pskSecret }} -o jsonpath='{.data.psk}' | base64 -d
+{{- else }}.
+{{- end }}
+Until then the proxy logs that the server doesn't know it. (proxy.register can do this for you.)
+{{- end }}
+Check it in the central Zabbix (Administration > Proxies: "Last seen" a few seconds ago, state Online)
+or with the API (proxy.get: lastaccess, state 2 = online).
+{{- if not $p.psk.enabled }}
+
+WARNING: proxy.psk.enabled is false: the proxy's connection to the central server (its
+configuration, which includes the {$KUBE.API.TOKEN} macro, and all collected data) is unencrypted.
+{{- end }}
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+
+WARNING: networkPolicy.enabled is false. Any pod may reach the proxy, and it may connect anywhere.
+{{- end }}
+{{- end }}
+{{- if .Values.kubernetesMonitoring.enabled }}
+{{- $token := include "zabbix.kubernetesTokenSecret" . }}
+
+Kubernetes monitoring: the ServiceAccount {{ include "zabbix.kubernetesName" . }} may list endpoints{{ if .Values.kubernetesMonitoring.nodeProxy }}, get nodes/proxy{{ end }} and get
+/livez and /readyz (ClusterRole {{ include "zabbix.kubernetesRbacName" . }}). Its token is in the Secret {{ $token }}.
+{{- if not (or .Values.server.enabled .Values.proxy.enabled) }}
+This release runs no proxy: the cluster's host must be monitored by a Zabbix proxy that runs inside
+this cluster (e.g. another release with proxy.enabled, in a namespace whose NetworkPolicies let it
+reach the API server, kube-state-metrics and node-exporter). A server or proxy outside the cluster
+reaches at most the API server (with {$KUBE.API.URL} set to an address it can reach), never the
+pod and node addresses of kube-state-metrics and node-exporter.
+{{- end }}
+{{- if not (and .Values.proxy.enabled .Values.proxy.register.enabled) }}
+Create a host for this cluster{{ if .Values.proxy.enabled }} in the central Zabbix, monitored by proxy "{{ .Values.proxy.hostname }}"{{ else if .Values.server.enabled }} (Data collection > Hosts, monitored by server){{ else }}, monitored by that proxy{{ end }},
+link the template "Kubernetes Cluster by HTTP" and set the host macros
+  {$KUBE.API.URL} = https://kubernetes.default.svc
+  {$KUBE.API.TOKEN} = the token (type Secret text), read it with:
+    kubectl -n {{ .Release.Namespace }} get secret {{ $token }} -o jsonpath='{.data.token}' | base64 -d
+  {$HTTP.TLS.VERIFY:"Kubernetes Cluster"} = none   (kube-state-metrics is plain HTTP)
+{{- end }}
+The template also reads kube-state-metrics (a Service named <prefix>kube-state-metrics: a plain
+"kube-state-metrics" doesn't match; port "http", 8080) and node-exporter (port 9100 on each node), which this chart does not install:
+without them its state items are not supported and no nodes are discovered (README, Kubernetes monitoring).
+{{- if .Values.kubernetesMonitoring.nodeProxy }}
+NOTE: get nodes/proxy reaches every kubelet's API through the API server: close to node-level access.
+Keep the token (and who may read the host's macros) to Zabbix administrators. On a cluster shared
+with users you don't trust with it, set kubernetesMonitoring.nodeProxy=false.
+{{- end }}
+{{- if not .Values.kubernetesMonitoring.stateMetricsPeers }}
+
+WARNING: the template sends the token to the kube-state-metrics endpoint it finds by name, the last
+Endpoints object in ANY namespace named "<something>kube-state-metrics", over plain HTTP (or HTTPS
+without verification), on that object's address and port. Anyone who may create a Service or
+Endpoints such as "x-kube-state-metrics" in their namespace can make Zabbix send them the token, and
+the template has no macro to pin the endpoint. {{ if not (or .Values.server.enabled .Values.proxy.enabled) }}Limit the egress of the proxy that monitors it to the real
+endpoints. {{ else if .Values.networkPolicy.enabled }}Narrow where the {{ if .Values.server.enabled }}server{{ else }}proxy{{ end }} may connect
+(kubernetesMonitoring.stateMetricsPeers is empty: any address), e.g.:
+  kubernetesMonitoring:
+    stateMetricsPeers:
+      - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }
+        podSelector: { matchLabels: { app.kubernetes.io/name: kube-state-metrics } }
+    nodeExporterPeers: [{ ipBlock: { cidr: <node CIDR> } }]
+    apiServerPeers: [{ ipBlock: { cidr: <control plane address>/32 } }]
+The endpoint's port is the attacker's choice too: also give the other open egress ports peers
+({{ if .Values.server.enabled }}networkPolicy.serverEgress{{ else }}proxy.serverEgress, proxy.egress{{ end }}). {{ else }}networkPolicy.enabled is false: nothing limits where it goes.
+{{ end }}On clusters shared with users you don't trust with the cluster,
+also deny such names outside kube-state-metrics' namespace (README, Kubernetes monitoring).
+{{- end }}
+{{- end }}
+{{- if .Values.nodeAgent.enabled }}
+{{- $na := .Values.nodeAgent }}
+
+Node agents: the DaemonSet {{ $fullname }}-node-agent runs zabbix-agent2 on every node it may schedule on
+(active checks only, host name = node name, host metadata "{{ include "zabbix.nodeAgent.metadata" . }}"), sending to {{ include "zabbix.nodeAgent.serverActive" . }}
+{{- if $na.psk.enabled }} with PSK (Secret {{ include "zabbix.nodeAgent.pskSecret" . }}){{ else }} UNENCRYPTED (nodeAgent.psk.enabled=false){{ end }}.
+  kubectl -n {{ .Release.Namespace }} get daemonset {{ $fullname }}-node-agent
+
+POD SECURITY: the node agents use the host's network and PID namespaces and mount the host's root
+filesystem read-only, which the "restricted" and "baseline" Pod Security levels forbid. The
+namespace {{ .Release.Namespace }} must allow privileged pods, or the DaemonSet creates no pods:
+  kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=privileged --overwrite
+This is a deliberate exception for the node agents; the chart's other pods stay restricted.
+
+The agents run item keys with the node's view for anyone who may edit items of these hosts in
+Zabbix: limit that access (README, Who can read the nodes). They run as user/group
+{{ $na.podSecurityContext.runAsUser }}/{{ $na.podSecurityContext.runAsGroup }} (nodeAgent.podSecurityContext) and can read the environment and files of
+every process with those ids on the node: no other workload in the cluster may use them.
+{{- $setupMode := include "zabbix.nodeAgent.setupMode" . }}
+{{- if eq (include "zabbix.nodeAgent.target" .) "proxy" }}
+{{- if eq $setupMode "central" }}
+
+The setup Job ({{ $fullname }}-node-agent-setup, after every install and upgrade, with the API token from the
+Secret {{ include "zabbix.nodeAgent.apiTokenSecret" . }}) configured the central server: host group "{{ $na.hostGroup }}", the autoregistration
+action "k8s node agents ({{ .Values.clusterName }})" (host metadata contains "{{ include "zabbix.nodeAgent.metadata" . }}" and proxy is
+"{{ .Values.proxy.hostname }}"){{ if $na.psk.enabled }} and the global autoregistration PSK from the Secret {{ $na.psk.existingSecret }}{{ end }}. Each node appears
+as a host monitored by the proxy within a minute or two (after the proxy's next configuration sync).
+{{- if $na.psk.enabled }}
+The Job refuses to replace a central autoregistration PSK recorded (global macro
+{$K8S.NODE.AUTOREG.PSK.IDENTITY}: identity and key hash) with another identity or key, and one that
+no macro records (nodeAgent.autoregistration.takeOverPsk): use the same existingSecret in every
+cluster and in the central server's own release.
+{{- end }}
+If the central API doesn't answer within nodeAgent.setup.timeoutSeconds, the Job (a post-install/
+post-upgrade hook) fails and the release is marked failed (--atomic rolls it back, the proxy too).
+The Job may run up to {{ add (int $na.setup.timeoutSeconds) 120 }}s (activeDeadlineSeconds); Helm waits for it at most --timeout (default
+5m) and otherwise marks the release failed while the Job goes on: give helm a longer --timeout.
+  kubectl -n {{ .Release.Namespace }} logs job/{{ $fullname }}-node-agent-setup
+{{- else }}
+
+The agents autoregister on the central server through the proxy. Set it up there (README, Remote
+cluster): an autoregistration action with the conditions "Host metadata contains
+{{ include "zabbix.nodeAgent.metadata" . }}" and "Proxy equals {{ .Values.proxy.hostname }}", operations "Add host", "Add to host group",
+"Link templates"{{ if $na.psk.enabled }}; and the autoregistration PSK (Administration > General > Autoregistration) from the
+Secret {{ $na.psk.existingSecret }}{{ end }}. (nodeAgent.autoregistration.apiUrl lets the setup Job do this.)
+{{- end }}
+{{- else if include "zabbix.nodeAgent.remote" . }}
+
+The agents send to a remote Zabbix server: this release does not configure it. The remote server
+needs an autoregistration action (condition: host metadata contains "{{ $na.hostMetadata }}"; operations:
+add host, add to host group, link templates){{ if $na.psk.enabled }} and the autoregistration PSK from the Secret {{ $na.psk.existingSecret }}{{ end }}
+(README, Node agents: remote server).
+{{- else if include "zabbix.nodeAgent.setup" . }}
+
+The setup Job ({{ $fullname }}-node-agent-setup, after every install and upgrade{{ if include "zabbix.nodeAgent.apiTokenSecret" . }}, with the API token
+from the Secret {{ include "zabbix.nodeAgent.apiTokenSecret" . }}{{ else }}, signed in as Admin{{ end }}) created or updated the host
+group "{{ $na.hostGroup }}" and the autoregistration action "k8s node agents ({{ .Release.Name }})"{{ if $na.psk.enabled }}, and set
+the global autoregistration PSK{{ end }}. Each node appears as a host within a minute or two. Check in the UI
+(Data collection > Hosts, group "{{ $na.hostGroup }}") or with the API (host.get with groupids, then item.get
+with lastclock). If a node is missing, see the agents' log; a failed Job is kept for its log for
+a day (a successful one is deleted):
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=node-agent -c agent --prefix --tail=50
+  kubectl -n {{ .Release.Namespace }} logs job/{{ $fullname }}-node-agent-setup
+The Job may run up to {{ add (int $na.setup.timeoutSeconds) 300 }}s (activeDeadlineSeconds); Helm waits for it at most --timeout (default
+5m) and otherwise marks the release failed while the Job goes on: give helm a longer --timeout.
+{{- if $na.psk.enabled }}
+The Job records the PSK (identity and key hash) in the global macro {$K8S.NODE.AUTOREG.PSK.IDENTITY}
+and refuses to replace an autoregistration PSK recorded there with another identity or key, and
+one that no macro records (nodeAgent.autoregistration.takeOverPsk).
+{{- end }}
+{{- if not .Values.clusterName }}
+If remote clusters register node agents on this server (README, Node agents in a remote cluster),
+set clusterName here: this action matches every metadata containing "{{ $na.hostMetadata }}", theirs included.
+{{- end }}
+{{- else }}
+
+nodeAgent.setup.enabled is false: create the autoregistration action (condition: host metadata contains
+"{{ $na.hostMetadata }}"){{ if $na.psk.enabled }} and set the autoregistration PSK from the Secret {{ include "zabbix.nodeAgent.pskSecret" . }}{{ end }} yourself.
+{{- end }}
+{{- if and (include "zabbix.nodeAgent.remote" .) (not $na.psk.enabled) }}
+
+WARNING: the node agents talk to the remote server unencrypted (nodeAgent.psk.enabled=false).
+{{- else if and (eq (include "zabbix.nodeAgent.target" .) "proxy") (not $na.psk.enabled) }}
+
+WARNING: the node agents talk to the proxy unencrypted (nodeAgent.psk.enabled=false), so the
+CENTRAL server's autoregistration must accept unencrypted connections (a global setting{{ if eq $setupMode "central" }}: the setup
+Job added "No encryption" there{{ else }}: allow
+"No encryption" in Administration > General > Autoregistration{{ end }}). Anyone who reaches the central server's
+trapper, or this proxy, can then register hosts there without a key.
+{{- end }}
+
+{{- if and $setupMode $na.psk.enabled $na.autoregistration.rotatePsk }}
+
+WARNING: nodeAgent.autoregistration.rotatePsk is true: every run of the setup Job replaces the
+autoregistration PSK{{ if eq $setupMode "central" }} of the CENTRAL server{{ end }} with this release's, whatever another release recorded.
+Remove it once the new key is set (README, PSK: rotating the key).
+{{- end }}
+
+Removed nodes stay in Zabbix as unavailable hosts: autoregistration never deletes hosts (README).
+{{- end }}
+{{- $tv := include "zabbix.templates.values" . | fromJson }}
+{{- $tmode := include "zabbix.templates.apiMode" . }}
+{{- $where := ternary (printf "the central server (%s)" (include "zabbix.centralApiUrl" .)) "this release's Zabbix" (eq $tmode "central") }}
+{{- if include "zabbix.templates.job" . }}
+
+Templates: the Job {{ $fullname }}-template-import (after every install and upgrade, before the other Jobs) imports into {{ $where }}
+{{- if $tv.builtin }}
+"Kubernetes PVC usage by HTTP" and the wrapper "Kubernetes Cluster by HTTP (extended)" (it links "Kubernetes Cluster by HTTP",
+which must be there: Zabbix ships it)
+{{- end }}
+{{- if $tv.import }}{{ if $tv.builtin }}, then{{ end }} templates.import ({{ keys $tv.import | sortAlpha | join ", " }}){{ end }}
+{{- if $tv.link }}, then links templates.link to {{ keys $tv.link | sortAlpha | join ", " }} (existing hosts only
+{{- with include "zabbix.templates.registerHost" . }}{{ if hasKey $tv.link . }}; {{ . }}: the proxy register Job links them once it has created the host{{ end }}{{ end }}){{ end }}.
+{{- if and $tv.builtin (not (and .Values.proxy.enabled .Values.proxy.register.enabled)) }}
+Link "Kubernetes Cluster by HTTP (extended)" to the cluster's host instead of "Kubernetes Cluster by HTTP"
+{{- if not $tv.link }} (templates.link can do it){{ end }}.
+A host that has the vendor template: unlink that one WITHOUT clearing first (Unlink, not Unlink and
+clear: the items and their history stay and are linked again); README, Templates.
+{{- else if $tv.builtin }}
+proxy.register links the wrapper to "k8s-{{ .Values.clusterName }}" (a host linked to "Kubernetes Cluster by HTTP" is moved to it, keeping its history;
+with kubernetesMonitoring.templates turned off again it is moved back the same way).
+{{- end }}
+{{- if $tv.builtin }}
+A built-in template that Zabbix already has in a newer revision (tag chart-template-revision, imported by a newer chart,
+e.g. another cluster's release on the same server) is skipped, with a log line: keep clusters on one server roughly in step.
+{{- end }}
+  kubectl -n {{ .Release.Namespace }} logs job/{{ $fullname }}-template-import
+{{- else if include "zabbix.templates.wanted" . }}
+
+Templates: no Zabbix API here ({{ if .Values.server.enabled }}web.enabled=false{{ else }}remote mode without nodeAgent.autoregistration.apiUrl{{ end }}), so nothing was imported. Import them yourself
+on {{ if .Values.server.enabled }}the frontend that uses this server's database{{ else }}the central server{{ end }} (Data collection > Templates > Import):
+{{- if $tv.builtin }}
+the chart's files/zabbix-templates/kubernetes_pvc_usage.yaml first, then kubernetes_cluster_extended.yaml
+(helm pull the chart to get them), and link "Kubernetes Cluster by HTTP (extended)" to the cluster's host
+{{- end }}
+{{- if $tv.import }}{{ if $tv.builtin }};{{ end }} templates.import ({{ keys $tv.import | sortAlpha | join ", " }}){{ end }}
+{{- if $tv.link }}; and link templates.link by hand{{ end }}.
+{{- end }}
+{{- with include "zabbix.templates.sync" . }}
+
+Templates from a folder: the {{ . }} pod's template-sync container imports the *.yaml, *.yml, *.xml and *.json files of
+templates.folder into {{ $where }} when the pod starts{{ if gt (int $tv.folder.rescanInterval) 0 }}, and every {{ $tv.folder.rescanInterval }}s the files that changed{{ end }}.
+Errors are logged and tried again; they don't affect the {{ . }}:
+  kubectl -n {{ $.Release.Namespace }} logs -l app.kubernetes.io/instance={{ $.Release.Name }},app.kubernetes.io/component={{ . }} -c template-sync --tail=50
+{{- end }}
+{{- $apiUrl := include "zabbix.centralApiUrl" . }}
+{{- if and (hasPrefix "http://" $apiUrl) (or (include "zabbix.nodeAgent.setup" .) (and .Values.proxy.enabled .Values.proxy.register.enabled)) }}
+
+WARNING: nodeAgent.autoregistration.apiUrl is http:// (allowInsecureHttp): the central server's API
+token{{ if and .Values.proxy.register.enabled .Values.kubernetesMonitoring.enabled }} and this cluster's ServiceAccount token ({$KUBE.API.TOKEN}){{ end }} cross the network unencrypted to
+{{ $apiUrl }}. Use https:// unless the whole path is trusted.
 {{- end }}
 {{- if .Values.zzTestOnlyLookups }}
 

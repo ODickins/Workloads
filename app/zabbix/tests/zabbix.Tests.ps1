@@ -44,6 +44,12 @@
 
 .NOTES
     $env:ZABBIX_TEST_KEEP = '1' keeps the containers, network and volumes for debugging.
+
+    $env:ZABBIX_BASE_REF = '<git ref>' turns on the check that the full-mode renders (defaults,
+    and a few full-mode variants) are unchanged since that commit, apart from the chart version
+    label, generated values and the node agents' setup script (e.g. the commit a feature branch
+    started from, while it isn't merged: $env:ZABBIX_BASE_REF = 'main'). Without it that test is
+    skipped: no commit is right for every checkout (after a squash merge the old base is gone).
 #>
 
 BeforeAll {
@@ -127,7 +133,9 @@ BeforeAll {
             }
             return $null
         }
-        if ($v -match '^[|>][+-]?$') { return (Read-YamlBlock $p $Ind $v) }
+        # (An explicit indentation, "|2", as the chart writes template files: it is the block's
+        # indentation relative to the key's, which Read-YamlBlock takes from the first line.)
+        if ($v -match '^[|>][+-]?[1-9]?[+-]?$') { return (Read-YamlBlock $p $Ind $v) }
         $r = ConvertFrom-YamlScalar $v
         , $r
     }
@@ -270,8 +278,8 @@ BeforeAll {
 
     # A Secret or ConfigMap volume: the source's keys (or its items) as files, root:<gid>, with
     # the volume's file modes.
-    function New-SourceVolume([string]$Name, $Files, $Source, [string]$Gid) {
-        $default = ConvertTo-Mode ($Source.defaultMode ?? '0644')
+    function Get-SourceFiles([string]$Name, $Files, $Source, [string]$DefaultMode) {
+        $default = ConvertTo-Mode ($Source.defaultMode ?? $DefaultMode ?? '0644')
         $out = [ordered]@{}
         if ($Source.items) {
             foreach ($it in $Source.items) {
@@ -281,15 +289,25 @@ BeforeAll {
         } else {
             foreach ($k in $Files.Keys) { $out[$k] = @($Files[$k], $default) }
         }
+        $out
+    }
+    function New-SourceVolume([string]$Name, $Files, $Source, [string]$Gid) {
+        New-FilesVolume $Name (Get-SourceFiles $Name $Files $Source) $Gid
+    }
+    # A volume with these files (path -> @(content, mode); paths may have folders).
+    function New-FilesVolume([string]$Name, $Out, [string]$Gid) {
+        $out = $Out
         $dir = Join-Path $Work "src-$Name"
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         $chmod = foreach ($f in $out.Keys) {
-            [IO.File]::WriteAllText((Join-Path $dir $f), $out[$f][0])
+            $path = Join-Path $dir $f
+            New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
+            [IO.File]::WriteAllText($path, $out[$f][0])
             "chmod $($out[$f][1]) '/v/$f'"
         }
         $vol = New-DockerVolume $Name
         docker run --rm -v "${dir}:/src:ro" -v "${vol}:/v" $AlpineImage sh -c `
-            "cp -a /src/. /v/ && chown -R 0:$Gid /v && chmod 0755 /v && $($chmod -join ' && ')" | Out-Null
+            "cp -a /src/. /v/ && chown -R 0:$Gid /v && find /v -type d -exec chmod 0755 {} + && $($chmod -join ' && ')" | Out-Null
         Assert-Native "fill volume $vol"
         $vol
     }
@@ -340,6 +358,23 @@ BeforeAll {
                     $Pod.Vols[$key] = New-SourceVolume "$($Pod.Name)-$key" $files $src $fsGroup
                 }
                 $a += @('-v', "$($Pod.Vols[$key]):$($vm.mountPath):ro")
+            } elseif ($vol.Contains('projected')) {
+                # Its sources' files in one volume (configMap and secret sources).
+                if (-not $Pod.Vols.Contains($key)) {
+                    $out = [ordered]@{}
+                    foreach ($ps in $vol.projected.sources) {
+                        $src = $ps.configMap ?? $ps.secret
+                        if (-not $src) { throw "$($C.name): projected source of $($vm.name) is not emulated" }
+                        $srcName = $src.name
+                        $files = if ($Pod.Sources.Contains($srcName)) { $Pod.Sources[$srcName] }
+                                 elseif ($ps.Contains('secret')) { Get-SecretData $Pod.Docs $srcName }
+                                 else { (Get-Manifest $Pod.Docs 'ConfigMap' $srcName).data }
+                        $f = Get-SourceFiles "$($Pod.Name)-$key" $files $src $vol.projected.defaultMode
+                        foreach ($k in $f.Keys) { $out[$k] = $f[$k] }
+                    }
+                    $Pod.Vols[$key] = New-FilesVolume "$($Pod.Name)-$key" $out $fsGroup
+                }
+                $a += @('-v', "$($Pod.Vols[$key]):$($vm.mountPath):ro")
             } elseif ($vol.Contains('persistentVolumeClaim')) {
                 $claim = $vol.persistentVolumeClaim.claimName
                 if (-not $Pod.Claims.Contains($claim)) { $Pod.Claims[$claim] = New-EmptyVolume "$($Pod.Name)-$claim" $fsGroup '2775' }
@@ -383,7 +418,7 @@ BeforeAll {
             [string[]]$Only
         )
         $w = $null
-        foreach ($k in 'Deployment', 'StatefulSet', 'Singleton') {
+        foreach ($k in 'Deployment', 'StatefulSet', 'Singleton', 'Job') {
             $w = $Rendered.Docs | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.kind -eq $k -and $_.metadata.name -eq $Workload } | Select-Object -First 1
             if ($w) { break }
         }
@@ -496,7 +531,7 @@ BeforeAll {
 
     # Zabbix API call from the client container. Returns the parsed reply.
     function Invoke-ZabbixApi {
-        param([string]$Base, [string]$Method, [hashtable]$Params = @{}, [string]$Token)
+        param([string]$Base, [string]$Method, $Params = @{}, [string]$Token)
         $body = @{ jsonrpc = '2.0'; method = $Method; params = $Params; id = 1 } | ConvertTo-Json -Depth 10 -Compress
         $auth = if ($Token) { "Authorization: Bearer $Token" } else { 'X-No-Auth: 1' }
         $out = docker exec -e "BODY=$body" -e "AUTH=$auth" $Client sh -c `
@@ -522,6 +557,28 @@ BeforeAll {
         $out = docker exec $BPg psql -X -q -A -t -U zabbix -d zabbix -c $Sql 2>&1
         (Join-Output $out).Trim()
     }
+
+    # The global macro in which the node agents' setup Job records the autoregistration PSK it
+    # set (bundled stack): the identity as its value, "sha256:<hash of the key>" in its
+    # description. Remove-ArMarker deletes it, as an administrator would to let another PSK take
+    # over.
+    $script:ArMarker = '{$K8S.NODE.AUTOREG.PSK.IDENTITY}'
+    function Get-ArMarker { Invoke-BundledSql "SELECT value FROM globalmacro WHERE macro = '$ArMarker'" }
+    function Get-ArMarkerHash { Invoke-BundledSql "SELECT substring(description from 'sha256:([0-9a-f]{64})') FROM globalmacro WHERE macro = '$ArMarker'" }
+    function Remove-ArMarker { Invoke-BundledSql "DELETE FROM globalmacro WHERE macro = '$ArMarker'" | Out-Null }
+    # The SHA-256 the Job records for a key: of its hex digits in lowercase.
+    function Get-KeyHash([string]$Key) {
+        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($Key.Trim().ToLowerInvariant()))).ToLowerInvariant()
+    }
+    # The autoregistration settings as on a new server: no PSK (only "No encryption" accepted)
+    # and no record of one. Every Describe that runs the setup Job starts and ends with this, so
+    # none depends on what another left behind.
+    function Reset-ArPsk {
+        Remove-ArMarker
+        Invoke-BundledSql "UPDATE settings SET value_int = 1 WHERE name = 'autoreg_tls_accept'; UPDATE config_autoreg_tls SET tls_psk_identity = '', tls_psk = ''" | Out-Null
+    }
+    # The autoregistration PSK as the server has it: "<tls_accept> <identity> <key>".
+    function Get-ArPsk { Invoke-BundledSql "SELECT s.value_int || ' ' || t.tls_psk_identity || ' ' || t.tls_psk FROM settings s, config_autoreg_tls t WHERE s.name = 'autoreg_tls_accept'" }
 
     function Invoke-ExtSql([string]$Sql, [string]$Db = 'zbx_ext_db') {
         $out = docker exec $ExtPg psql -X -q -A -t -U zbx_ext -d $Db -c $Sql 2>&1
@@ -1244,6 +1301,1454 @@ Describe 'Web frontend and API (bundled)' {
     }
 }
 
+Describe 'Node agent setup Job (bundled)' {
+    # The post-install/post-upgrade Job of nodeAgent, run like its manifest against the bundled
+    # stack's API (the frontend's Service is the web pod's alias here, port 8080).
+    BeforeAll {
+        $script:NaSet = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}')
+        # A server without an autoregistration PSK, whatever ran before.
+        Reset-ArPsk
+        # The generated PSK of one render, for every run below: in a cluster the Secret keeps
+        # it (lookup), while helm template generates a new key on every render, which the Job
+        # would (rightly) refuse as another key for the recorded identity.
+        $script:NaPsk = Get-SecretData (Invoke-Helm $NaSet).Docs 't-zabbix-node-agent-psk'
+        # Runs the rendered Job's pod to completion. Returns exit code and log. -Env and -Extra:
+        # more environment and docker run arguments for the container (tests only).
+        function Invoke-SetupJob([string[]]$Set = @(), [string]$Name = 'setup', [hashtable]$Sources = @{}, [string]$ApiUrl = "$BBase/api_jsonrpc.php", [string]$Timeout = '60',
+            [hashtable]$Env = @{}, [string[]]$Extra = @()) {
+            $r = Invoke-Helm ($NaSet + $Set)
+            if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+            $src = @{ 't-zabbix-admin' = @{ password = $BAdminPassword }; 't-zabbix-node-agent-psk' = $NaPsk }
+            foreach ($k in $Sources.Keys) { $src[$k] = $Sources[$k] }
+            $setEnv = @{ ZBX_API_URL = $ApiUrl; ZBX_SETUP_TIMEOUT = $Timeout }
+            foreach ($k in $Env.Keys) { $setEnv[$k] = $Env[$k] }
+            $pod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-node-agent-setup' -Name "$Name-$([guid]::NewGuid().ToString('N').Substring(0, 6))" `
+                -Sources $src -SetEnv @{ setup = $setEnv } -Extra @{ setup = $Extra }
+            $c = $pod.Names['setup']
+            $code = docker wait $c
+            [pscustomobject]@{ ExitCode = [int](Join-Output $code); Log = (Join-Output (docker logs $c 2>&1)); Rendered = $r }
+        }
+        $activeSessions = "SELECT count(*) FROM sessions s JOIN users u ON u.userid = s.userid WHERE u.username = 'Admin' AND s.status = 0"
+        $script:SessionsBefore = Invoke-BundledSql $activeSessions
+        $script:Setup1 = Invoke-SetupJob
+        $script:Setup2 = Invoke-SetupJob
+        $script:SessionsAfter = Invoke-BundledSql $activeSessions
+        $script:NaToken = Get-ApiToken $BBase 'Admin' $BAdminPassword
+    }
+
+    It 'configures Zabbix and exits 0' {
+        $Setup1.ExitCode | Should -Be 0 -Because $Setup1.Log
+        $Setup1.Log | Should -Match 'created host group "Kubernetes nodes"'
+        $Setup1.Log | Should -Match 'created autoregistration action "k8s node agents \(t\)"'
+        $Setup1.Log | Should -Match 'autoregistration accepts PSK'
+        $Setup1.Log | Should -Match 'recorded the PSK \(identity and the key''s SHA-256\) in the global macro \{\$K8S\.NODE\.AUTOREG\.PSK\.IDENTITY\}'
+        $Setup1.Log | Should -Not -Match 'takeOverPsk'   # a server without a PSK needs no takeOverPsk
+    }
+
+    It 'creates the host group and the action once (second run updates in place)' {
+        $Setup2.ExitCode | Should -Be 0 -Because $Setup2.Log
+        $Setup2.Log | Should -Match 'host group "Kubernetes nodes" exists'
+        $Setup2.Log | Should -Match 'updated autoregistration action'
+        @((Invoke-ZabbixApi -Base $BBase -Method 'hostgroup.get' -Token $NaToken -Params @{ filter = @{ name = @('Kubernetes nodes') } }).result).Count | Should -Be 1
+        @((Invoke-ZabbixApi -Base $BBase -Method 'action.get' -Token $NaToken -Params @{ filter = @{ name = @('k8s node agents (t)') } }).result).Count | Should -Be 1
+    }
+
+    It 'matches the host metadata and adds the host, its group and the template' {
+        $a = (Invoke-ZabbixApi -Base $BBase -Method 'action.get' -Token $NaToken -Params @{
+            filter = @{ name = @('k8s node agents (t)') }; selectFilter = 'extend'; selectOperations = 'extend' }).result[0]
+        $a.eventsource | Should -Be '2'
+        $a.status | Should -Be '0'
+        $cond = @($a.filter.conditions)
+        $cond.Count | Should -Be 1
+        $cond[0].conditiontype | Should -Be '24'
+        $cond[0].operator | Should -Be '2'
+        $cond[0].value | Should -Be 'k8s-node'
+        @($a.operations | ForEach-Object { $_.operationtype } | Sort-Object) -join ',' | Should -Be '2,4,6'
+        $gid = (Invoke-ZabbixApi -Base $BBase -Method 'hostgroup.get' -Token $NaToken -Params @{ filter = @{ name = @('Kubernetes nodes') } }).result[0].groupid
+        ($a.operations | Where-Object { $_.operationtype -eq '4' }).opgroup[0].groupid | Should -Be $gid
+        $tid = (Invoke-ZabbixApi -Base $BBase -Method 'template.get' -Token $NaToken -Params @{ filter = @{ host = @('Linux by Zabbix agent active') } }).result[0].templateid
+        ($a.operations | Where-Object { $_.operationtype -eq '6' }).optemplate[0].templateid | Should -Be $tid
+    }
+
+    It 'sets the autoregistration PSK and keeps unencrypted autoregistration as it was' {
+        $ar = (Invoke-ZabbixApi -Base $BBase -Method 'autoregistration.get' -Token $NaToken -Params @{ output = 'extend' }).result
+        $ar.tls_accept | Should -Be '3'   # 1 (unencrypted, the default) + 2 (PSK)
+        $NaPsk['psk'] | Should -Match '^[0-9a-f]{64}$'
+        Get-ArPsk | Should -Be "3 $($NaPsk['identity']) $($NaPsk['psk'])"
+    }
+
+    It 'records the PSK identity and the key''s SHA-256 (not the key), and a second run with the same PSK passes' {
+        Get-ArMarker | Should -Be 't-zabbix-node-agent'
+        Get-ArMarkerHash | Should -Be (Get-KeyHash $NaPsk['psk'])
+        Invoke-BundledSql "SELECT count(*) FROM globalmacro WHERE description LIKE '%$($NaPsk['psk'])%' OR value LIKE '%$($NaPsk['psk'])%'" | Should -Be '0'
+        $Setup2.Log | Should -Match 'the autoregistration PSK \(identity and key\) matches the one recorded in \{\$K8S\.NODE\.AUTOREG\.PSK\.IDENTITY\}'
+        $Setup2.Log | Should -Not -Match 'recorded the PSK'
+    }
+
+    It 'refuses to replace the autoregistration PSK with another identity (another cluster), changing nothing' {
+        # As a second release with its own PSK (e.g. a remote cluster's existingSecret) would.
+        $before = Get-ArPsk
+        $other = @{ identity = 'other-cluster'; psk = ('ef' * 32) }
+        $r = Invoke-SetupJob @('nodeAgent.psk.existingSecret=t-other-psk', 'nodeAgent.hostGroup=Other cluster nodes') 'setup-other-id' @{ 't-other-psk' = $other }
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'was set with the identity "t-zabbix-node-agent" \(recorded in the global macro \{\$K8S\.NODE\.AUTOREG\.PSK\.IDENTITY\}\), and this release''s PSK has the identity "other-cluster"'
+        $r.Log | Should -Match 'Use one shared nodeAgent\.psk\.existingSecret'
+        $r.Log | Should -Match 'Nothing was changed'
+        $r.Log | Should -Not -Match $other['psk']
+        Get-ArPsk | Should -Be $before
+        Get-ArMarker | Should -Be 't-zabbix-node-agent'
+        Get-ArMarkerHash | Should -Be (Get-KeyHash $NaPsk['psk'])
+        # Refused before anything changed: no group.
+        (Invoke-ZabbixApi -Base $BBase -Method 'hostgroup.get' -Token $NaToken -Params @{ filter = @{ name = @('Other cluster nodes') } }).result | Should -BeNullOrEmpty
+    }
+
+    It 'refuses to replace the autoregistration PSK with the same identity and another key, changing nothing' {
+        $before = Get-ArPsk
+        $other = @{ identity = $NaPsk['identity']; psk = ('12' * 32) }
+        $r = Invoke-SetupJob @('nodeAgent.hostGroup=Other key nodes') 'setup-other-key' @{ 't-zabbix-node-agent-psk' = $other }
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'has the identity "t-zabbix-node-agent", like this release''s, but another key \(the SHA-256 recorded in the global macro'
+        $r.Log | Should -Match 'set nodeAgent\.autoregistration\.rotatePsk=true for one upgrade'
+        $r.Log | Should -Not -Match '[0-9a-f]{32}'   # neither key nor hash
+        Get-ArPsk | Should -Be $before
+        Get-ArMarkerHash | Should -Be (Get-KeyHash $NaPsk['psk'])
+        (Invoke-ZabbixApi -Base $BBase -Method 'hostgroup.get' -Token $NaToken -Params @{ filter = @{ name = @('Other key nodes') } }).result | Should -BeNullOrEmpty
+    }
+
+    It 'replaces the recorded PSK with rotatePsk (and back)' {
+        $new = @{ identity = 'rotated-identity'; psk = ('34' * 32) }
+        $r = Invoke-SetupJob @('nodeAgent.autoregistration.rotatePsk=true') 'setup-rotate' @{ 't-zabbix-node-agent-psk' = $new }
+        $r.ExitCode | Should -Be 0 -Because $r.Log
+        $r.Log | Should -Match 'NOTE: nodeAgent\.autoregistration\.rotatePsk: the PSK recorded in .+ \(identity "t-zabbix-node-agent"\) is replaced with this release''s \(identity "rotated-identity"\)'
+        $r.Log | Should -Match 'recorded this release''s PSK .+ \(rotatePsk\)'
+        Get-ArPsk | Should -Be "3 rotated-identity $($new['psk'])"
+        Get-ArMarker | Should -Be 'rotated-identity'
+        Get-ArMarkerHash | Should -Be (Get-KeyHash $new['psk'])
+        @(Invoke-BundledSql "SELECT macro FROM globalmacro WHERE macro = '$ArMarker'").Count | Should -Be 1
+        # Back to this Describe's PSK (the same identity, another key).
+        $back = Invoke-SetupJob @('nodeAgent.autoregistration.rotatePsk=true') 'setup-rotate-back'
+        $back.ExitCode | Should -Be 0 -Because $back.Log
+        Get-ArPsk | Should -Be "3 $($NaPsk['identity']) $($NaPsk['psk'])"
+        Get-ArMarker | Should -Be $NaPsk['identity']
+        Get-ArMarkerHash | Should -Be (Get-KeyHash $NaPsk['psk'])
+        # With the same PSK, rotatePsk changes nothing.
+        $same = Invoke-SetupJob @('nodeAgent.autoregistration.rotatePsk=true') 'setup-rotate-same'
+        $same.ExitCode | Should -Be 0 -Because $same.Log
+        $same.Log | Should -Match 'the autoregistration PSK \(identity and key\) matches'
+        $same.Log | Should -Not -Match 'rotatePsk'
+    }
+
+    It 'never logs the password, the token or the PSK' {
+        foreach ($s in $Setup1, $Setup2) {
+            $s.Log | Should -Not -Match ([regex]::Escape($BAdminPassword))
+            $s.Log | Should -Not -Match ([regex]::Escape($NaPsk['psk']))
+            $s.Log | Should -Not -Match '[0-9a-f]{32}'   # API session tokens, the key's hash
+        }
+    }
+
+    It 'logs out its API session' {
+        $SessionsAfter | Should -Be $SessionsBefore
+    }
+
+    It 'fails clearly on a missing template, and leaves the action as it was' {
+        $r = Invoke-SetupJob @('nodeAgent.templates={Linux by Zabbix agent active,No such template}') 'setup-bad'
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'template\(s\) not found: "No such template"'
+        $a = (Invoke-ZabbixApi -Base $BBase -Method 'action.get' -Token $NaToken -Params @{ filter = @{ name = @('k8s node agents (t)') }; selectOperations = 'extend' }).result[0]
+        @(($a.operations | Where-Object { $_.operationtype -eq '6' }).optemplate).Count | Should -Be 1
+    }
+
+    It 'fails clearly when the Admin password is wrong (one login attempt)' {
+        $r = Invoke-Helm $NaSet
+        $pod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-node-agent-setup' -Name 'setup-pw' `
+            -Sources @{ 't-zabbix-admin' = @{ password = 'Wrong-Password-1' } } `
+            -SetEnv @{ setup = @{ ZBX_API_URL = "$BBase/api_jsonrpc.php"; ZBX_SETUP_TIMEOUT = '60' } }
+        $code = Join-Output (docker wait $pod.Names['setup'])
+        $log = Join-Output (docker logs $pod.Names['setup'] 2>&1)
+        [int]$code | Should -Not -Be 0
+        $log | Should -Match 'refused the Admin login'
+        $log | Should -Not -Match 'Wrong-Password-1'
+        # One failed login only; reset the counter so later tests start clean.
+        Invoke-BundledSql "SELECT attempt_failed FROM users WHERE username = 'Admin'" | Should -Be '1'
+        Invoke-BundledSql "UPDATE users SET attempt_failed = 0 WHERE username = 'Admin'" | Out-Null
+    }
+
+    Context 'API token (nodeAgent.autoregistration.apiTokenSecret)' {
+        BeforeAll {
+            # A real API token of Admin, made over the bundled stack's API.
+            $admin = (Invoke-ZabbixApi -Base $BBase -Method 'user.get' -Token $NaToken -Params @{ filter = @{ username = @('Admin') }; output = @('userid') }).result[0].userid
+            $created = Invoke-ZabbixApi -Base $BBase -Method 'token.create' -Token $NaToken -Params @{ name = 'node-agent-setup test'; userid = $admin }
+            $script:ApiTokenId = $created.result.tokenids[0]
+            if (-not $ApiTokenId) { throw "token.create failed: $($created | ConvertTo-Json -Compress -Depth 5)" }
+            $script:ApiToken = (Invoke-ZabbixApi -Base $BBase -Method 'token.generate' -Token $NaToken -Params @($ApiTokenId)).result[0].token
+            $script:TokenSet = @('nodeAgent.autoregistration.apiTokenSecret.name=t-api-token')
+            $script:SessionsBeforeToken = Invoke-BundledSql $activeSessions
+            # With a trailing newline, as a Secret made from a file often has.
+            $script:TokenRun = Invoke-SetupJob $TokenSet 'setup-token' @{ 't-api-token' = @{ token = "$ApiToken`n" } }
+            $script:SessionsAfterToken = Invoke-BundledSql $activeSessions
+        }
+
+        It 'configures Zabbix with the token, without signing in or the admin Secret' {
+            $TokenRun.ExitCode | Should -Be 0 -Because $TokenRun.Log
+            $TokenRun.Log | Should -Match 'using the API token from the Secret'
+            $TokenRun.Log | Should -Not -Match 'signed in as Admin'
+            $TokenRun.Log | Should -Match 'updated autoregistration action "k8s node agents \(t\)"'
+            @((Get-Manifest $TokenRun.Rendered.Docs 'Job' 't-zabbix-node-agent-setup').spec.template.spec.volumes | Where-Object { $_.name -eq 'admin' }).Count | Should -Be 0
+            @((Invoke-ZabbixApi -Base $BBase -Method 'action.get' -Token $NaToken -Params @{ filter = @{ name = @('k8s node agents (t)') } }).result).Count | Should -Be 1
+            $SessionsAfterToken | Should -Be $SessionsBeforeToken   # no login, nothing to log out
+            $TokenRun.Log | Should -Not -Match ([regex]::Escape($ApiToken))
+        }
+
+        It 'doesn''t need the Admin password (a wrong admin Secret doesn''t matter)' {
+            $r = Invoke-SetupJob $TokenSet 'setup-token-pw' @{ 't-api-token' = @{ token = $ApiToken }; 't-zabbix-admin' = @{ password = 'Not-The-Password-9' } }
+            $r.ExitCode | Should -Be 0 -Because $r.Log
+            Invoke-BundledSql "SELECT attempt_failed FROM users WHERE username = 'Admin'" | Should -Be '0'
+        }
+
+        It 'fails clearly on a refused token, without an Admin login' {
+            $r = Invoke-SetupJob $TokenSet 'setup-token-bad' @{ 't-api-token' = @{ token = ('0' * 64) } }
+            $r.ExitCode | Should -Not -Be 0
+            $r.Log | Should -Match 'the API refused the API token \(.+\)\. nodeAgent\.autoregistration\.apiTokenSecret must hold'
+            $r.Log | Should -Not -Match '0{64}'
+            Invoke-BundledSql "SELECT attempt_failed FROM users WHERE username = 'Admin'" | Should -Be '0'
+        }
+
+        AfterAll {
+            if ($ApiTokenId) { Invoke-ZabbixApi -Base $BBase -Method 'token.delete' -Token $NaToken -Params @($ApiTokenId) | Out-Null }
+        }
+    }
+
+    Context 'an autoregistration PSK that no setup Job recorded (takeOverPsk)' {
+        # E.g. set by hand in the UI before the chart's node agents.
+        BeforeAll {
+            Remove-ArMarker
+            Invoke-BundledSql "UPDATE settings SET value_int = 3 WHERE name = 'autoreg_tls_accept'; UPDATE config_autoreg_tls SET tls_psk_identity = 'hand-set', tls_psk = '$('56' * 32)'" | Out-Null
+            $script:HandPsk = Get-ArPsk
+            $script:Unmarked = Invoke-SetupJob @('nodeAgent.hostGroup=Takeover nodes') 'setup-unmarked'
+            $script:AfterUnmarked = Get-ArPsk
+            $script:MarkerAfterUnmarked = Get-ArMarker
+            $script:TakeOver = Invoke-SetupJob @('nodeAgent.autoregistration.takeOverPsk=true') 'setup-takeover'
+        }
+
+        It 'refuses to replace it, changing nothing' {
+            $Unmarked.ExitCode | Should -Not -Be 0
+            $Unmarked.Log | Should -Match 'already has an autoregistration PSK \(Administration > General > Autoregistration\), but no global macro \{\$K8S\.NODE\.AUTOREG\.PSK\.IDENTITY\} records which'
+            $Unmarked.Log | Should -Match 'set nodeAgent\.autoregistration\.takeOverPsk=true \(or create the macro by hand'
+            $Unmarked.Log | Should -Match 'Nothing was changed'
+            $HandPsk | Should -Be "3 hand-set $('56' * 32)"
+            $AfterUnmarked | Should -Be $HandPsk
+            $MarkerAfterUnmarked | Should -BeNullOrEmpty
+            (Invoke-ZabbixApi -Base $BBase -Method 'hostgroup.get' -Token $NaToken -Params @{ filter = @{ name = @('Takeover nodes') } }).result | Should -BeNullOrEmpty
+        }
+
+        It 'replaces it with takeOverPsk, and records it' {
+            $TakeOver.ExitCode | Should -Be 0 -Because $TakeOver.Log
+            $TakeOver.Log | Should -Match 'NOTE: nodeAgent\.autoregistration\.takeOverPsk: the autoregistration PSK set before, not by this chart'
+            $TakeOver.Log | Should -Match 'recorded the PSK \(identity and the key''s SHA-256\)'
+            Get-ArPsk | Should -Be "3 $($NaPsk['identity']) $($NaPsk['psk'])"
+            Get-ArMarker | Should -Be $NaPsk['identity']
+            Get-ArMarkerHash | Should -Be (Get-KeyHash $NaPsk['psk'])
+        }
+
+        It 'needs neither on a server without an autoregistration PSK' {
+            Reset-ArPsk
+            $r = Invoke-SetupJob @() 'setup-fresh'
+            $r.ExitCode | Should -Be 0 -Because $r.Log
+            $r.Log | Should -Match 'recorded the PSK \(identity and the key''s SHA-256\)'
+            Get-ArPsk | Should -Be "3 $($NaPsk['identity']) $($NaPsk['psk'])"
+        }
+    }
+
+    Context 'two runs at once (the record is the lock)' {
+        # Another run (another release installed at the same time) records its PSK between this
+        # run's read of the record and its own create. The test puts a stand-in curl first in the
+        # Job's PATH (a test-only volume, nothing of the chart): when the script is about to
+        # create the record, it first creates it as the other run would, then runs the real curl.
+        BeforeAll {
+            $script:Shim = @'
+#!/bin/sh
+# Test stand-in for curl: the other run's usermacro.createglobal, once, just before the script's.
+for a; do case $a in @*) last=${a#@} ;; esac; done
+if [ -n "${last:-}" ] && grep -q '"method":"usermacro.createglobal"' "$last" 2>/dev/null && [ ! -e /tmp/shim-raced ]; then
+    : > /tmp/shim-raced
+    /usr/bin/curl -sS -o /dev/null -H 'Content-Type: application/json-rpc' -H @/shim/auth --data-binary @/shim/race.json "$ZBX_API_URL"
+fi
+exec /usr/bin/curl "$@"
+'@
+            function Invoke-RacedSetupJob([string]$Identity, [string]$Key, [string[]]$Set, [string]$Name) {
+                $race = @{ jsonrpc = '2.0'; method = 'usermacro.createglobal'; id = 1
+                    params = @{ macro = $ArMarker; value = $Identity; description = "Another run: sha256:$(Get-KeyHash $Key)" } } | ConvertTo-Json -Compress
+                $vol = New-SourceVolume "$Name-shim" @{ curl = $Shim; 'race.json' = $race; auth = "Authorization: Bearer $NaToken`n" } @{ defaultMode = '0555' } '0'
+                Invoke-SetupJob $Set $Name -Env @{ PATH = '/shim:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' } -Extra @('-v', "${vol}:/shim:ro")
+            }
+        }
+
+        It 'refuses when the other run recorded another PSK, changing nothing' {
+            Reset-ArPsk
+            $before = Get-ArPsk
+            $r = Invoke-RacedSetupJob 'racer' ('78' * 32) @('nodeAgent.hostGroup=Race nodes') 'setup-race'
+            $r.ExitCode | Should -Not -Be 0
+            $r.Log | Should -Match 'another run \(another release installed at the same time\?\) recorded a PSK in .+ after this run had read it'
+            $r.Log | Should -Match 'was set with the identity "racer" .+ Nothing was changed'
+            Get-ArPsk | Should -Be $before
+            Get-ArMarker | Should -Be 'racer'
+            (Invoke-ZabbixApi -Base $BBase -Method 'hostgroup.get' -Token $NaToken -Params @{ filter = @{ name = @('Race nodes') } }).result | Should -BeNullOrEmpty
+        }
+
+        It 'goes on when the other run recorded the same PSK' {
+            Reset-ArPsk
+            $r = Invoke-RacedSetupJob $NaPsk['identity'] $NaPsk['psk'] @() 'setup-race-same'
+            $r.ExitCode | Should -Be 0 -Because $r.Log
+            $r.Log | Should -Match 'another run recorded the same PSK in .+ just now: going on'
+            Get-ArPsk | Should -Be "3 $($NaPsk['identity']) $($NaPsk['psk'])"
+            @(Invoke-BundledSql "SELECT macro FROM globalmacro WHERE macro = '$ArMarker'").Count | Should -Be 1
+        }
+    }
+
+    It 'registers a node agent with PSK although the identity file ends with a newline' {
+        # The setup Job and the DaemonSet's agent container (its rendered command, args, env and
+        # probe) read the same identity file with a trailing newline: both must drop it, or the
+        # TLS handshake fails and the node never registers.
+        $psk = @{ identity = "na-psk-identity`n"; psk = ('ab' * 32) }
+        $set = @('nodeAgent.psk.existingSecret=t-known-psk')
+        # Another PSK than the earlier runs': as an administrator would, record it by hand (the
+        # README's alternative to takeOverPsk: identity and the key's SHA-256), so it may take
+        # over (the refusals are tested above).
+        Remove-ArMarker
+        $m = Invoke-ZabbixApi -Base $BBase -Method 'usermacro.createglobal' -Token $NaToken -Params @{ macro = $ArMarker; value = 'na-psk-identity'; description = "By hand: sha256:$(Get-KeyHash $psk['psk'])" }
+        $m.result | Should -Not -BeNullOrEmpty -Because ($m | ConvertTo-Json -Compress -Depth 5)
+        $r = Invoke-SetupJob $set 'setup-known-psk' @{ 't-known-psk' = $psk }
+        $r.ExitCode | Should -Be 0 -Because $r.Log
+        Invoke-BundledSql 'SELECT tls_psk_identity FROM config_autoreg_tls' | Should -Be 'na-psk-identity'
+        $r.Log | Should -Match 'the autoregistration PSK \(identity and key\) matches'
+        Get-ArMarker | Should -Be 'na-psk-identity'   # without the newline, as set
+        $ds = Get-Manifest $r.Rendered.Docs 'DaemonSet' 't-zabbix-node-agent'
+        $c = (Get-ContainerSpec $ds 'agent').Container
+        $vol = New-SourceVolume 'na-psk' $psk ($ds.spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret $ds.spec.template.spec.securityContext.fsGroup
+        $user = "$($ds.spec.template.spec.securityContext.runAsUser):$($ds.spec.template.spec.securityContext.runAsGroup)"
+        # /etc/zabbix as in the pod: an emptyDir (mode 0777) the init container fills with the
+        # image's files, run as the agent's own user (the entrypoint writes its settings there).
+        $etc = New-DockerVolume 'na-etc'
+        docker run --rm -v "${etc}:/v" $AlpineImage chmod 0777 /v | Out-Null
+        Assert-Native "prepare volume $etc"
+        $init = (Get-ContainerSpec $ds 'agent-config').Container
+        docker run --rm --user $user -v "${etc}:/work/etc-zabbix" --entrypoint $init.command[0] $init.image @($init.command | Select-Object -Skip 1) | Out-Null
+        Assert-Native 'node agent config copy (init container)'
+        $a = @('-d', '--name', "$Id-node-agent", '--network', $Id, '--user', $user,
+            '--group-add', $ds.spec.template.spec.securityContext.fsGroup, '-v', "${vol}:/run/secrets/zabbix-node-agent:ro", '-v', "${etc}:/etc/zabbix")
+        foreach ($e in $c.env) { if (-not $e.Contains('valueFrom')) { $a += @('-e', "$($e.name)=$($e.value)") } }
+        $a += @('-e', 'ZBX_HOSTNAME=na-test-node', '-e', 'ZBX_SERVER_HOST=t-zabbix-server:10051', '--entrypoint', $c.command[0], $c.image)
+        $a += @($c.command | Select-Object -Skip 1) + @($c.args)
+        $Containers.Add("$Id-node-agent")
+        docker run @a | Out-Null
+        Assert-Native 'node agent'
+        $script:NaHostId = $null
+        Wait-Until {
+            $h = (Invoke-ZabbixApi -Base $BBase -Method 'host.get' -Token $NaToken -Params @{ filter = @{ host = @('na-test-node') }; output = @('hostid', 'active_available', 'tls_connect') }).result
+            if ($h) { $script:NaHostId = $h[0].hostid }
+            $h -and $h[0].active_available -eq '1'
+        } 120 'the node agent to register with PSK and be available' "$Id-node-agent"
+        $h = (Invoke-ZabbixApi -Base $BBase -Method 'host.get' -Token $NaToken -Params @{ hostids = @($NaHostId); output = @('tls_connect', 'tls_accept'); selectHostGroups = @('name') }).result[0]
+        $h.tls_accept | Should -Be '2'   # registered over PSK
+        $h.hostgroups.name | Should -Contain 'Kubernetes nodes'
+        # The probe sets the identity the same way.
+        docker exec "$Id-node-agent" @($c.livenessProbe.exec.command) | Out-Null
+        $LASTEXITCODE | Should -Be 0
+    }
+
+    It 'reports curl''s error when the API can''t be reached' {
+        $r = Invoke-SetupJob @() 'setup-net' -ApiUrl 'http://no-such-host.invalid:8080/api_jsonrpc.php' -Timeout '1'
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'did not answer within 1s \(curl: \(6\) Could not resolve host: no-such-host\.invalid'
+    }
+
+    AfterAll {
+        if ($NaHostId) { Invoke-ZabbixApi -Base $BBase -Method 'host.delete' -Token $NaToken -Params @($NaHostId) | Out-Null }
+        if ($NaToken) { Invoke-ZabbixApi -Base $BBase -Method 'user.logout' -Token $NaToken | Out-Null }
+        # No PSK and no record left for later Describes (another identity would be refused).
+        Reset-ArPsk
+    }
+}
+
+Describe 'Node agent item keys (denyKeys)' {
+    # The rendered agent container, run like its manifest (its env, own user, the config copy of
+    # the init container) without a network, asked for item keys with zabbix_agent2 -t. The
+    # image's entrypoint writes DenyKey=${ZBX_DENYKEY_<n>} into the configuration when it starts
+    # the agent, and the agent expands the variables when it reads it: so the keys are tested
+    # with docker exec in the running container, which has the same environment.
+    BeforeAll {
+        # Remote mode without PSK: the container runs the image's own entrypoint and command.
+        $r = Invoke-Helm @('nodeAgent.enabled=true', 'nodeAgent.serverActive=127.0.0.1:10051', 'nodeAgent.psk.enabled=false')
+        if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+        $ds = Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent'
+        $c = (Get-ContainerSpec $ds 'agent').Container
+        $psc = $ds.spec.template.spec.securityContext
+        $user = "$($psc.runAsUser):$($psc.runAsGroup)"
+        $etc = New-DockerVolume 'na-keys-etc'
+        docker run --rm -v "${etc}:/v" $AlpineImage chmod 0777 /v | Out-Null
+        Assert-Native "prepare volume $etc"
+        $init = (Get-ContainerSpec $ds 'agent-config').Container
+        docker run --rm --user $user -v "${etc}:/work/etc-zabbix" --entrypoint $init.command[0] $init.image @($init.command | Select-Object -Skip 1) | Out-Null
+        Assert-Native 'node agent config copy (init container)'
+        $script:KeysAgent = "$Id-node-agent-keys"
+        $a = @('-d', '--name', $KeysAgent, '--network', 'none', '--user', $user, '--read-only', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges', '--tmpfs', '/tmp', '-v', "${etc}:/etc/zabbix")
+        foreach ($e in $c.env) { if (-not $e.Contains('valueFrom')) { $a += @('-e', "$($e.name)=$($e.value)") } }
+        $a += @('-e', 'ZBX_HOSTNAME=na-keys-node', $c.image)
+        $Containers.Add($KeysAgent)
+        docker run @a | Out-Null
+        Assert-Native 'node agent'
+        Wait-Until { (docker exec $KeysAgent sh -c 'grep -c "^DenyKey=" /etc/zabbix/zabbix_agent2_item_keys.conf' 2>$null) -gt 0 } 30 'the agent configuration' $KeysAgent
+        function Test-Key([string]$Key) {
+            Join-Output (docker exec $KeysAgent zabbix_agent2 -c /etc/zabbix/zabbix_agent2.conf -t $Key 2>&1)
+        }
+    }
+
+    It 'refuses <Key>' -ForEach @(
+        @{ Key = 'web.page.get[169.254.169.254]' }
+        @{ Key = 'zabbix.stats' }
+        @{ Key = 'zabbix.stats[127.0.0.1,10051]' }
+        @{ Key = 'ember.get' }
+        @{ Key = 'net.dns.record[127.0.0.1,x,A]' }
+        @{ Key = 'net.dns.perf[169.254.169.254,x]' }
+        @{ Key = 'net.tcp.port[127.0.0.1,1]' }
+        @{ Key = 'redis.ping' }
+    ) {
+        Test-Key $Key | Should -Match '\[m\|ZBX_NOTSUPPORTED\] \[Unsupported item key\.\]'
+    }
+
+    It 'answers <Key>' -ForEach @(
+        @{ Key = 'agent.ping'; Value = '\[s\|1\]' }
+        @{ Key = 'proc.num'; Value = '\[[su]\|[1-9][0-9]*\]' }
+        @{ Key = 'vfs.file.cksum[/etc/passwd,sha256]'; Value = '\[s\|[0-9a-f]{64}\]' }
+    ) {
+        Test-Key $Key | Should -Match $Value
+    }
+}
+
+Describe 'Remote mode: proxy, register Job and central setup (bundled stack as the central server)' {
+    # A remote-mode release (no server, frontend or database) whose proxy, register Job and node
+    # agents' setup Job are run like their manifests against the bundled stack, which stands in
+    # for the central Zabbix server: the Jobs use its API with a real API token, the proxy
+    # connects to its trapper with the generated PSK. One render for everything: helm template
+    # generates a new PSK on every render.
+    BeforeAll {
+        # A central server without an autoregistration PSK, whatever ran before.
+        Reset-ArPsk
+        $script:RmSession = Get-ApiToken $BBase 'Admin' $BAdminPassword
+        $admin = (Invoke-ZabbixApi -Base $BBase -Method 'user.get' -Token $RmSession -Params @{ filter = @{ username = @('Admin') }; output = @('userid') }).result[0].userid
+        $created = Invoke-ZabbixApi -Base $BBase -Method 'token.create' -Token $RmSession -Params @{ name = 'remote mode test'; userid = $admin }
+        $script:RmTokenId = $created.result.tokenids[0]
+        if (-not $RmTokenId) { throw "token.create failed: $($created | ConvertTo-Json -Compress -Depth 5)" }
+        $script:RmToken = (Invoke-ZabbixApi -Base $BBase -Method 'token.generate' -Token $RmSession -Params @($RmTokenId)).result[0].token
+        # Not a real ServiceAccount token (no cluster here), but shaped like one.
+        $script:RmKubeToken = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZW1vdGUtbW9kZS10ZXN0In0.c2lnbmF0dXJlLW9mLXRoZS10ZXN0'
+        $script:RmArPsk = @{ identity = 'rm-autoreg'; psk = ('cd' * 32) }
+        $script:RmBase = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=rm',
+            'proxy.enabled=true', 'proxy.serverAddress=t-zabbix-server', 'proxy.hostname=rm-proxy',
+            "nodeAgent.autoregistration.apiUrl=$BBase/api_jsonrpc.php", 'nodeAgent.autoregistration.apiTokenSecret.name=rm-api-token',
+            # The bundled stack's frontend is plain HTTP (a test network).
+            'nodeAgent.autoregistration.allowInsecureHttp=true')
+        $script:RmSet = $RmBase + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true',
+            'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.psk.existingSecret=rm-ar-psk')
+        $script:Rm = Invoke-Helm $RmSet 'rm'
+        if ($Rm.ExitCode -ne 0) { throw "helm template (remote mode) failed: $($Rm.Text)" }
+        $script:RmProxyPsk = Get-SecretData $Rm.Docs 'rm-zabbix-proxy-psk'
+        foreach ($img in @((Get-ContainerSpec (Get-Manifest $Rm.Docs 'Deployment' 'rm-zabbix-proxy') 'proxy').Image,
+                (Get-ContainerSpec (Get-Manifest $Rm.Docs 'Job' 'rm-zabbix-proxy-register') 'register').Image)) {
+            docker image inspect $img 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { docker pull -q $img | Out-Null; Assert-Native "docker pull $img" }
+        }
+        $script:RmSources = @{ 'rm-api-token' = @{ token = "$RmToken`n" }; 'rm-zabbix-kubernetes-token' = @{ token = $RmKubeToken }; 'rm-ar-psk' = $RmArPsk }
+
+        # Runs a rendered hook Job's pod to completion. Returns exit code and log.
+        function Invoke-RmJob($Rendered, [string]$Job, [string]$Container, [string]$Name, [hashtable]$Sources = $RmSources) {
+            $pod = Start-RenderedPod -Rendered $Rendered -Workload $Job -Name "$Name-$([guid]::NewGuid().ToString('N').Substring(0, 6))" -Sources $Sources
+            $c = $pod.Names[$Container]
+            $code = docker wait $c
+            [pscustomobject]@{ ExitCode = [int](Join-Output $code); Log = (Join-Output (docker logs $c 2>&1)) }
+        }
+        function Invoke-Rm([string]$Method, $Params) { Invoke-ZabbixApi -Base $BBase -Method $Method -Token $RmSession -Params $Params }
+        # The value of the proxy's record macro (the cluster that registered it), or nothing.
+        function Get-RmRecord([string]$Proxy) {
+            (Invoke-Rm 'usermacro.get' @{ globalmacro = $true; output = @('value'); filter = @{ macro = @("{`$K8S.PROXY.CLUSTER:`"$Proxy`"}") } }).result.value
+        }
+        # The proxy's PSK as the server has it.
+        function Get-RmProxyPsk([string]$Proxy) { Invoke-BundledSql "SELECT tls_accept || ' ' || tls_psk_identity || ' ' || tls_psk FROM proxy WHERE name = '$Proxy'" }
+        # The sources with this Describe's proxy PSK, for renders other than $Rm (each render
+        # generates a new one, which the register Job would push to the server).
+        $script:RmSourcesSamePsk = $RmSources + @{ 'rm-zabbix-proxy-psk' = $RmProxyPsk }
+        function Get-RmHost { (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rm') }; output = @('hostid', 'monitored_by', 'proxyid')
+            selectParentTemplates = @('host'); selectHostGroups = @('name'); selectMacros = @('macro', 'value', 'type') }).result }
+
+        $script:Reg1 = Invoke-RmJob $Rm 'rm-zabbix-proxy-register' 'register' 'rm-reg1'
+        $script:RmProxy = (Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-proxy') }; output = 'extend' }).result
+        $script:RmHost1 = Get-RmHost
+        # Things an administrator added on the central server, which a later run must keep.
+        if ($RmHost1) {
+            $hid = $RmHost1[0].hostid
+            Invoke-Rm 'usermacro.create' @{ hostid = $hid; macro = '{$RM.ADMIN.MACRO}'; value = 'kept' } | Out-Null
+            Invoke-Rm 'usermacro.update' @{ hostmacroid = (Invoke-Rm 'usermacro.get' @{ hostids = @($hid); filter = @{ macro = '{$KUBE.API.URL}' } }).result[0].hostmacroid; value = 'https://changed.invalid' } | Out-Null
+            $gid = (Invoke-Rm 'hostgroup.get' @{ filter = @{ name = @('Linux servers') } }).result[0].groupid
+            $tid = (Invoke-Rm 'template.get' @{ filter = @{ host = @('ICMP Ping') } }).result[0].templateid
+            Invoke-Rm 'host.massadd' @{ hosts = @(@{ hostid = $hid }); groups = @(@{ groupid = $gid }); templates = @(@{ templateid = $tid }) } | Out-Null
+        }
+        $script:Reg2 = Invoke-RmJob $Rm 'rm-zabbix-proxy-register' 'register' 'rm-reg2'
+        $script:RmHost2 = Get-RmHost
+    }
+
+    It 'registers the proxy: active, PSK from the generated Secret' {
+        $Reg1.ExitCode | Should -Be 0 -Because $Reg1.Log
+        $Reg1.Log | Should -Match 'using the API token from the Secret'
+        $Reg1.Log | Should -Match 'created proxy "rm-proxy" \(\d+, active, PSK\)'
+        @($RmProxy).Count | Should -Be 1
+        $RmProxy[0].operating_mode | Should -Be '0'
+        $RmProxy[0].tls_accept | Should -Be '2'
+        Invoke-BundledSql "SELECT tls_psk_identity || ' ' || tls_psk FROM proxy WHERE name = 'rm-proxy'" | Should -Be "$($RmProxyPsk['identity']) $($RmProxyPsk['psk'])"
+        $RmProxyPsk['identity'] | Should -Be 'rm-proxy'
+        # The record of the proxy's owner, a global macro with the proxy's name as its context.
+        $Reg1.Log | Should -Match 'recorded cluster "rm" as the owner of proxy "rm-proxy" in the global macro \{\$K8S\.PROXY\.CLUSTER:"rm-proxy"\}'
+        Get-RmRecord 'rm-proxy' | Should -Be 'rm'
+        $RmProxyPsk['psk'] | Should -Match '^[0-9a-f]{64}$'
+    }
+
+    It 'creates the cluster host monitored by the proxy, with the template, group and macros' {
+        $Reg1.Log | Should -Match 'created host group "Kubernetes clusters"'
+        $Reg1.Log | Should -Match 'created host "k8s-rm" \(\d+\), monitored by proxy "rm-proxy", template "Kubernetes Cluster by HTTP"'
+        $h = $RmHost1[0]
+        $h.monitored_by | Should -Be '1'
+        $h.proxyid | Should -Be $RmProxy[0].proxyid
+        $h.parentTemplates.host | Should -Be 'Kubernetes Cluster by HTTP'
+        $h.hostgroups.name | Should -Be 'Kubernetes clusters'
+        ($h.macros | Where-Object { $_.macro -eq '{$KUBE.API.URL}' }).value | Should -Be 'https://kubernetes.default.svc'
+        ($h.macros | Where-Object { $_.macro -eq '{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}' }).value | Should -Be 'none'
+        ($h.macros | Where-Object { $_.macro -eq '{$KUBE.API.TOKEN}' }).type | Should -Be '1'   # secret text
+        Invoke-BundledSql "SELECT value FROM hostmacro WHERE hostid = $($h.hostid) AND macro = '{`$KUBE.API.TOKEN}'" | Should -Be $RmKubeToken
+    }
+
+    It 'updates in place on the next run: no duplicates, the administrator''s additions kept' {
+        $Reg2.ExitCode | Should -Be 0 -Because $Reg2.Log
+        $Reg2.Log | Should -Match 'updated proxy "rm-proxy"'
+        $Reg2.Log | Should -Match 'updated host "k8s-rm"'
+        @((Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-proxy') } }).result).Count | Should -Be 1
+        @($RmHost2).Count | Should -Be 1
+        @((Invoke-Rm 'hostgroup.get' @{ filter = @{ name = @('Kubernetes clusters') } }).result).Count | Should -Be 1
+        $h = $RmHost2[0]
+        $h.monitored_by | Should -Be '1'
+        $h.proxyid | Should -Be $RmProxy[0].proxyid
+        @((Invoke-Rm 'usermacro.get' @{ globalmacro = $true; search = @{ macro = '{$K8S.PROXY.CLUSTER:' } }).result | Where-Object { $_.macro -like '*"rm-proxy"*' }).Count | Should -Be 1
+        ($h.macros | Where-Object { $_.macro -eq '{$KUBE.API.URL}' }).value | Should -Be 'https://kubernetes.default.svc'   # put back
+        ($h.macros | Where-Object { $_.macro -eq '{$RM.ADMIN.MACRO}' }).value | Should -Be 'kept'
+        @($h.macros | Where-Object { $_.macro -eq '{$KUBE.API.TOKEN}' }).Count | Should -Be 1
+        @($h.parentTemplates.host | Sort-Object) -join ',' | Should -Be 'ICMP Ping,Kubernetes Cluster by HTTP'
+        @($h.hostgroups.name | Sort-Object) -join ',' | Should -Be 'Kubernetes clusters,Linux servers'
+    }
+
+    It 'refuses a cluster host monitored by the server (made by hand, or changed), changing nothing; takes it over with proxy.register.takeOver' {
+        $hid = $RmHost2[0].hostid
+        Invoke-Rm 'host.update' @{ hostid = $hid; monitored_by = 0 } | Out-Null
+        $before = Get-RmProxyPsk 'rm-proxy'
+        $j = Invoke-RmJob $Rm 'rm-zabbix-proxy-register' 'register' 'rm-reg-byserver'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'the host "k8s-rm" exists on the central server \(\d+\), monitored by the server, not by proxy "rm-proxy": it was made by hand, or changed since\. .+ Nothing was changed\. If it is this cluster''s host, set proxy\.register\.takeOver=true'
+        (Get-RmHost)[0].monitored_by | Should -Be '0'
+        Get-RmProxyPsk 'rm-proxy' | Should -Be $before
+        # The same release with takeOver (and this Describe's proxy PSK).
+        $r = Invoke-Helm ($RmSet + @('proxy.register.takeOver=true')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-takeover-host' $RmSourcesSamePsk
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'NOTE: proxy\.register\.takeOver: the host "k8s-rm" \(\d+\), monitored by the server, is taken over'
+        $h = (Get-RmHost)[0]
+        $h.monitored_by | Should -Be '1'
+        $h.proxyid | Should -Be $RmProxy[0].proxyid
+        Get-RmProxyPsk 'rm-proxy' | Should -Be $before
+    }
+
+    It 'refuses the proxy of another cluster (proxy.hostname used twice), changing nothing' {
+        $before = Get-RmProxyPsk 'rm-proxy'
+        $r = Invoke-Helm ($RmBase + @('clusterName=rm2', 'proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-twice'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'proxy\.hostname "rm-proxy" is already registered by cluster "rm" on this central server \(global macro \{\$K8S\.PROXY\.CLUSTER:"rm-proxy"\}\), not by this cluster \("rm2"\)\. Proxy names must be unique per central server'
+        $j.Log | Should -Match 'Nothing was changed'
+        # The generated PSK of this render differs: it was not pushed.
+        Get-RmProxyPsk 'rm-proxy' | Should -Be $before
+        Get-RmRecord 'rm-proxy' | Should -Be 'rm'
+        (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rm2') } }).result | Should -BeNullOrEmpty
+        # The node agents' setup Job of that cluster refuses the proxy too.
+        $r = Invoke-Helm ($RmBase + @('clusterName=rm2', 'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.psk.existingSecret=rm-ar-psk', 'nodeAgent.hostGroup=RM2 nodes')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-node-agent-setup' 'setup' 'rm-setup-twice'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'the proxy "rm-proxy" on the server at .+ is registered by cluster "rm" \(global macro \{\$K8S\.PROXY\.CLUSTER:"rm-proxy"\}\), not by this cluster \("rm2"\)'
+        (Invoke-Rm 'action.get' @{ filter = @{ name = @('k8s node agents (rm2)') } }).result | Should -BeNullOrEmpty
+        (Invoke-Rm 'hostgroup.get' @{ filter = @{ name = @('RM2 nodes') } }).result | Should -BeNullOrEmpty
+    }
+
+    It 'refuses a proxy made by hand (no record), changing nothing; adopts it with proxy.register.takeOver' {
+        $created = Invoke-Rm 'proxy.create' @{ name = 'rm-hand-proxy'; operating_mode = 0; description = 'made by hand' }
+        $created.result | Should -Not -BeNullOrEmpty -Because ($created | ConvertTo-Json -Compress -Depth 5)
+        $handId = $created.result.proxyids[0]
+        $set = $RmBase + @('proxy.hostname=rm-hand-proxy', 'clusterName=rmhand', 'proxy.register.enabled=true')
+        $r = Invoke-Helm $set 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-hand'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'the proxy "rm-hand-proxy" exists on the central server \(\d+\), but no global macro \{\$K8S\.PROXY\.CLUSTER:"rm-hand-proxy"\} records which cluster registered it'
+        $j.Log | Should -Match 'set proxy\.register\.takeOver=true for one upgrade'
+        $j.Log | Should -Match 'Nothing was changed'
+        Get-RmRecord 'rm-hand-proxy' | Should -BeNullOrEmpty
+        Get-RmProxyPsk 'rm-hand-proxy' | Should -Be '1'
+        $r = Invoke-Helm ($set + @('proxy.register.takeOver=true')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $psk = Get-SecretData $r.Docs 'rm-zabbix-proxy-psk'
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-hand-takeover'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'NOTE: proxy\.register\.takeOver: the proxy "rm-hand-proxy" \(\d+\), not registered by this chart'
+        $j.Log | Should -Match 'updated proxy "rm-hand-proxy"'
+        Get-RmRecord 'rm-hand-proxy' | Should -Be 'rmhand'
+        Get-RmProxyPsk 'rm-hand-proxy' | Should -Be "2 $($psk['identity']) $($psk['psk'])"
+        $p = (Invoke-Rm 'proxy.get' @{ proxyids = @($handId); output = @('description') }).result[0]
+        $p.description | Should -Be 'made by hand'
+        # From now on the record says it is this cluster's: no takeOver needed.
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-hand-again'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j = Invoke-RmJob (Invoke-Helm $set 'rm') 'rm-zabbix-proxy-register' 'register' 'rm-reg-hand-plain' ($RmSources + @{ 'rm-zabbix-proxy-psk' = $psk })
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Not -Match 'takeOver'
+    }
+
+    It 'never logs the API token, the PSK or the ServiceAccount token' {
+        foreach ($l in $Reg1.Log, $Reg2.Log) {
+            $l | Should -Not -Match ([regex]::Escape($RmToken))
+            $l | Should -Not -Match ([regex]::Escape($RmProxyPsk['psk']))
+            $l | Should -Not -Match ([regex]::Escape($RmKubeToken))
+            $l | Should -Not -Match 'eyJ'
+        }
+    }
+
+    It 'fails clearly on a missing template' {
+        $r = Invoke-Helm ($RmBase + @('proxy.hostname=rm-bad-proxy', 'clusterName=rmbad', 'proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true',
+            'proxy.register.template=No such template')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-bad'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'template "No such template" not found on the central server \(proxy\.register\.template'
+        (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmbad') } }).result | Should -BeNullOrEmpty
+        (Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-bad-proxy') } }).result | Should -BeNullOrEmpty
+        Get-RmRecord 'rm-bad-proxy' | Should -BeNullOrEmpty
+    }
+
+    It 'fails clearly on a refused API token' {
+        $j = Invoke-RmJob $Rm 'rm-zabbix-proxy-register' 'register' 'rm-reg-token' @{ 'rm-api-token' = @{ token = ('0' * 64) }; 'rm-zabbix-kubernetes-token' = @{ token = $RmKubeToken } }
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'the API refused the API token \(.+\)\. nodeAgent\.autoregistration\.apiTokenSecret must hold'
+    }
+
+    It 'runs the proxy as rendered: it connects to the server with the PSK and is online' {
+        $pod = Start-RenderedPod -Rendered $Rm -Workload 'rm-zabbix-proxy' -Name 'rm-proxy' -Alias 'rm-zabbix-proxy'
+        $script:RmProxyPod = $pod
+        $since = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        Wait-Until {
+            $p = (Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-proxy') }; output = @('state', 'lastaccess') }).result
+            $p -and $p[0].state -eq '2' -and [long]$p[0].lastaccess -ge $since
+        } 120 'the proxy to be online on the server' $pod.Names['proxy']
+        $logs = Join-Output (docker logs $pod.Names['proxy'] 2>&1)
+        $logs | Should -Match 'Starting Zabbix Proxy \(active\) \[rm-proxy\]'
+        $logs | Should -Not -Match ([regex]::Escape($RmProxyPsk['psk']))
+        $probes = Test-AllProbes @($pod)
+        $probes.Count | Should -Be 3
+        $probes.Failed | Should -BeNullOrEmpty
+    }
+
+    It 'refuses to set the central server''s autoregistration PSK over another release''s identity' {
+        # The central server's own node agents (or another cluster) registered with another
+        # identity: this cluster's setup Job must not overwrite their PSK.
+        Remove-ArMarker
+        Invoke-Rm 'usermacro.createglobal' @{ macro = $ArMarker; value = 'central-own-agents' } | Out-Null
+        $tls = 'SELECT tls_psk_identity || '' '' || tls_psk FROM config_autoreg_tls'
+        $before = Invoke-BundledSql $tls
+        $j = Invoke-RmJob $Rm 'rm-zabbix-node-agent-setup' 'setup' 'rm-setup-other'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'was set with the identity "central-own-agents" .+ this release''s PSK has the identity "rm-autoreg"'
+        $j.Log | Should -Not -Match ([regex]::Escape($RmArPsk['psk']))
+        Invoke-BundledSql $tls | Should -Be $before
+        (Invoke-Rm 'action.get' @{ filter = @{ name = @('k8s node agents (rm)') } }).result | Should -BeNullOrEmpty
+        # The administrator decides the old identity is gone.
+        Remove-ArMarker
+    }
+
+    It 'sets up the central server for the node agents: the action matches the cluster and the proxy' {
+        Remove-ArMarker
+        $j = Invoke-RmJob $Rm 'rm-zabbix-node-agent-setup' 'setup' 'rm-setup'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'proxy "rm-proxy" exists'
+        $j.Log | Should -Not -Match ([regex]::Escape($RmToken))
+        $j.Log | Should -Not -Match ([regex]::Escape($RmArPsk['psk']))
+        $a = (Invoke-Rm 'action.get' @{ filter = @{ name = @('k8s node agents (rm)') }; selectFilter = 'extend'; selectOperations = 'extend' }).result
+        @($a).Count | Should -Be 1
+        $c = @($a[0].filter.conditions | Sort-Object conditiontype)
+        "$($c[0].conditiontype) $($c[0].operator) $($c[0].value)" | Should -Be "20 0 $($RmProxy[0].proxyid)"
+        "$($c[1].conditiontype) $($c[1].operator) $($c[1].value)" | Should -Be '24 2 k8s-node rm'
+        Invoke-BundledSql 'SELECT tls_psk_identity FROM config_autoreg_tls' | Should -Be 'rm-autoreg'
+        Get-ArMarker | Should -Be 'rm-autoreg'
+        # The same identity again (the next upgrade, or another cluster with the shared Secret).
+        $j2 = Invoke-RmJob $Rm 'rm-zabbix-node-agent-setup' 'setup' 'rm-setup2'
+        $j2.ExitCode | Should -Be 0 -Because $j2.Log
+        $j2.Log | Should -Match 'the autoregistration PSK \(identity and key\) matches'
+        @((Invoke-Rm 'action.get' @{ filter = @{ name = @('k8s node agents (rm)') } }).result).Count | Should -Be 1
+    }
+
+    # Needs the proxy pod of 'runs the proxy as rendered' above (Pester runs the tests in file
+    # order): skipped when that one couldn't start it.
+    It 'registers a node agent through the proxy, monitored by the proxy' {
+        if (-not $RmProxyPod) { Set-ItResult -Skipped -Because 'the proxy pod didn''t start (see the test that runs it)'; return }
+        $ds = Get-Manifest $Rm.Docs 'DaemonSet' 'rm-zabbix-node-agent'
+        $c = (Get-ContainerSpec $ds 'agent').Container
+        (Get-ContainerSpec $ds 'agent').Env['ZBX_SERVER_HOST'] | Should -Be 'rm-zabbix-proxy.default.svc:10051'
+        (Get-ContainerSpec $ds 'agent').Env['ZBX_METADATA'] | Should -Be 'k8s-node rm'
+        $psc = $ds.spec.template.spec.securityContext
+        $user = "$($psc.runAsUser):$($psc.runAsGroup)"
+        $vol = New-SourceVolume 'rm-na-psk' $RmArPsk ($ds.spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret $psc.fsGroup
+        $etc = New-DockerVolume 'rm-na-etc'
+        docker run --rm -v "${etc}:/v" $AlpineImage chmod 0777 /v | Out-Null
+        Assert-Native "prepare volume $etc"
+        $init = (Get-ContainerSpec $ds 'agent-config').Container
+        docker run --rm --user $user -v "${etc}:/work/etc-zabbix" --entrypoint $init.command[0] $init.image @($init.command | Select-Object -Skip 1) | Out-Null
+        Assert-Native 'node agent config copy (init container)'
+        $a = @('-d', '--name', "$Id-rm-node-agent", '--network', $Id, '--user', $user, '--group-add', $psc.fsGroup,
+            '-v', "${vol}:/run/secrets/zabbix-node-agent:ro", '-v', "${etc}:/etc/zabbix")
+        foreach ($e in $c.env) { if (-not $e.Contains('valueFrom')) { $a += @('-e', "$($e.name)=$($e.value)") } }
+        # The proxy's Service name, as the alias of the proxy pod here.
+        $a += @('-e', 'ZBX_HOSTNAME=rm-test-node', '-e', 'ZBX_SERVER_HOST=rm-zabbix-proxy:10051', '--entrypoint', $c.command[0], $c.image)
+        $a += @($c.command | Select-Object -Skip 1) + @($c.args)
+        # The server and the proxy load the new action and autoregistration PSK into their
+        # configuration caches on their next sync. Reload the server's now and wait until it is
+        # done; then restart the proxy, whose first sync fetches the whole configuration from
+        # the server (logged as "received configuration data"; later syncs log only changes, so
+        # they can't tell "already up to date" from "not synced yet").
+        $since = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        docker exec $BServer zabbix_server -R config_cache_reload | Out-Null
+        Wait-Until { (Join-Output (docker logs --since $since $BServer 2>&1)) -match 'finished forced reloading of the configuration cache' } 60 'the server to reload its configuration cache' $BServer
+        $proxyC = $RmProxyPod.Names['proxy']
+        $since = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        docker restart $proxyC | Out-Null
+        Assert-Native 'restart the proxy'
+        Wait-Until { (Join-Output (docker logs --since $since $proxyC 2>&1)) -match 'received configuration data from server' } 60 'the proxy to fetch its configuration' $proxyC
+        $Containers.Add("$Id-rm-node-agent")
+        docker run @a | Out-Null
+        Assert-Native 'node agent'
+        Wait-Until {
+            $h = (Invoke-Rm 'host.get' @{ filter = @{ host = @('rm-test-node') }; output = @('hostid', 'active_available') }).result
+            if ($h) { $script:RmNodeId = $h[0].hostid }
+            $h -and $h[0].active_available -eq '1'
+        } 180 'the node agent to register through the proxy and be available' "$Id-rm-node-agent"
+        $h = (Invoke-Rm 'host.get' @{ hostids = @($RmNodeId); output = @('monitored_by', 'proxyid', 'tls_accept'); selectHostGroups = @('name') }).result[0]
+        $h.monitored_by | Should -Be '1'
+        $h.proxyid | Should -Be $RmProxy[0].proxyid
+        $h.tls_accept | Should -Be '2'
+        $h.hostgroups.name | Should -Contain 'Kubernetes nodes'
+    }
+
+    It 'refuses to take over the cluster host of another proxy (clusterName used twice), changing nothing' {
+        $r = Invoke-Helm ($RmBase + @('proxy.hostname=rm-dup-proxy', 'proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-dup'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'the host "k8s-rm" on the central server is monitored by another proxy \(id \d+\), not by "rm-dup-proxy": it belongs to another cluster with the same clusterName\. clusterName must be unique per central server'
+        $j.Log | Should -Match 'Nothing was changed'
+        (Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-dup-proxy') } }).result | Should -BeNullOrEmpty
+        Get-RmRecord 'rm-dup-proxy' | Should -BeNullOrEmpty
+        $j.Log | Should -Match 'If you renamed proxy\.hostname, rename the proxy on the central server first'
+        $h = Get-RmHost
+        $h[0].monitored_by | Should -Be '1'
+        $h[0].proxyid | Should -Be $RmProxy[0].proxyid
+    }
+
+    It 'refuses to take over the node agents'' action of another proxy (clusterName used twice), changing nothing' {
+        $created = Invoke-Rm 'proxy.create' @{ name = 'rm-other-proxy'; operating_mode = 0 }
+        $created.result | Should -Not -BeNullOrEmpty -Because ($created | ConvertTo-Json -Compress -Depth 5)
+        $get = { (Invoke-Rm 'action.get' @{ filter = @{ name = @('k8s node agents (rm)') }; selectFilter = 'extend'; selectOperations = 'extend' }).result | ConvertTo-Json -Compress -Depth 10 }
+        $before = & $get
+        $r = Invoke-Helm ($RmBase + @('proxy.hostname=rm-other-proxy', 'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.psk.existingSecret=rm-ar-psk', 'nodeAgent.hostGroup=RM dup nodes')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-node-agent-setup' 'setup' 'rm-setup-dup'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'the autoregistration action "k8s node agents \(rm\)" on the server at .+ is not this cluster''s: its condition "Proxy" names another proxy \(id \d+\), not "rm-other-proxy" \(\d+\)'
+        $j.Log | Should -Match 'clusterName must be unique per central server'
+        & $get | Should -Be $before
+        (Invoke-Rm 'hostgroup.get' @{ filter = @{ name = @('RM dup nodes') } }).result | Should -BeNullOrEmpty
+    }
+
+    It 'refuses an autoregistration PSK on the central server that nothing recorded, and takes it over with takeOverPsk' {
+        # The PSK this Describe's setup Job set, as if set by hand: no record.
+        Remove-ArMarker
+        $before = Get-ArPsk
+        $j = Invoke-RmJob $Rm 'rm-zabbix-node-agent-setup' 'setup' 'rm-setup-unmarked'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'already has an autoregistration PSK .+ but no global macro .+ records which'
+        Get-ArPsk | Should -Be $before
+        Get-ArMarker | Should -BeNullOrEmpty
+        $r = Invoke-Helm ($RmSet + @('nodeAgent.autoregistration.takeOverPsk=true')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 'rm-zabbix-node-agent-setup') 'setup').Env['ZBX_PSK_TAKEOVER'] | Should -Be 'true'
+        $j = Invoke-RmJob $r 'rm-zabbix-node-agent-setup' 'setup' 'rm-setup-takeover'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'NOTE: nodeAgent\.autoregistration\.takeOverPsk'
+        Get-ArPsk | Should -Be "3 rm-autoreg $($RmArPsk['psk'])"
+        Get-ArMarker | Should -Be 'rm-autoreg'
+        Get-ArMarkerHash | Should -Be (Get-KeyHash $RmArPsk['psk'])
+    }
+
+    It 'fails the setup Job clearly when the proxy doesn''t exist on the central server' {
+        $r = Invoke-Helm ($RmBase + @('proxy.hostname=rm-no-such-proxy', 'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.psk.existingSecret=rm-ar-psk')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-node-agent-setup' 'setup' 'rm-setup-noproxy'
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match 'proxy "rm-no-such-proxy" not found on the server at .+: create it'
+    }
+
+    It 'imports the templates into the central server and moves the cluster host to the wrapper, keeping its items (kubernetesMonitoring.templates)' {
+        # The host is linked to "Kubernetes Cluster by HTTP" directly (registered above).
+        $before = Get-RmHost
+        $before[0].parentTemplates.host | Should -Contain 'Kubernetes Cluster by HTTP'
+        $hid = $before[0].hostid
+        $items = @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid', 'key_'); inherited = $true }).result)
+        $items.Count | Should -BeGreaterThan 0
+        $r = Invoke-Helm ($RmSet + @('kubernetesMonitoring.templates.enabled=true')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        # Central mode: the central API with the API token.
+        $jobEnv = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 'rm-zabbix-template-import') 'import').Env
+        $jobEnv['ZBX_API_URL'] | Should -Be "$BBase/api_jsonrpc.php"
+        $jobEnv['ZBX_API_TOKEN_FILE'] | Should -Be '/run/secrets/zabbix-api/token'
+        $imp = Invoke-RmJob $r 'rm-zabbix-template-import' 'import' 'rm-tpl' $RmSourcesSamePsk
+        $imp.ExitCode | Should -Be 0 -Because $imp.Log
+        $imp.Log | Should -Match 'using the API token from the Secret'
+        $imp.Log | Should -Match 'imported kubernetes_pvc_usage\.yaml'
+        $imp.Log | Should -Match 'imported kubernetes_cluster_extended\.yaml'
+        $imp.Log | Should -Not -Match ([regex]::Escape($RmToken))
+        $reg = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-wrapper' $RmSourcesSamePsk
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $reg.Log | Should -Match 'moved host "k8s-rm" \(\d+\) from template "Kubernetes Cluster by HTTP" to "Kubernetes Cluster by HTTP \(extended\)"'
+        $after = Get-RmHost
+        $after[0].parentTemplates.host | Should -Contain 'Kubernetes Cluster by HTTP extended'
+        $after[0].parentTemplates.host | Should -Not -Contain 'Kubernetes Cluster by HTTP'
+        # The administrator's own template (added above) stays.
+        $after[0].parentTemplates.host | Should -Contain 'ICMP Ping'
+        # Unlinked without clearing: the same items (and so their history), now from the wrapper.
+        $now = @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid', 'key_'); inherited = $true }).result)
+        foreach ($i in $items) { $now.itemid | Should -Contain $i.itemid }
+        @($now | Group-Object key_ | Where-Object Count -gt 1).Count | Should -Be 0
+        # Again: nothing to move, no duplicates.
+        $reg2 = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-reg-wrapper2' $RmSourcesSamePsk
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Not -Match 'moved host'
+        @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid'); inherited = $true }).result).Count | Should -Be $now.Count
+    }
+
+    It 'moves the cluster host back to "Kubernetes Cluster by HTTP" when kubernetesMonitoring.templates is turned off again, keeping its items' {
+        # The host has the wrapper (the test above); $Rm has kubernetesMonitoring on, its templates off.
+        $before = Get-RmHost
+        $before[0].parentTemplates.host | Should -Contain 'Kubernetes Cluster by HTTP extended'
+        $hid = $before[0].hostid
+        $items = @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid', 'key_') }).result)
+        $items.Count | Should -BeGreaterThan 0
+        (Get-ContainerSpec (Get-Manifest $Rm.Docs 'Job' 'rm-zabbix-proxy-register') 'register').Env['ZBX_TEMPLATE'] | Should -Be '"Kubernetes Cluster by HTTP"'
+        $reg = Invoke-RmJob $Rm 'rm-zabbix-proxy-register' 'register' 'rm-reg-back'
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $reg.Log | Should -Match 'moved host "k8s-rm" \(\d+\) from template "Kubernetes Cluster by HTTP extended" back to "Kubernetes Cluster by HTTP"'
+        $reg.Log | Should -Not -Match 'would be linked twice'
+        $after = Get-RmHost
+        $after[0].parentTemplates.host | Should -Contain 'Kubernetes Cluster by HTTP'
+        $after[0].parentTemplates.host | Should -Not -Contain 'Kubernetes Cluster by HTTP extended'
+        $after[0].parentTemplates.host | Should -Contain 'ICMP Ping'
+        # Unlinked without clearing: the same items (and so their history); the vendor's linked to it again.
+        $now = @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid', 'key_') }).result)
+        foreach ($i in $items) { $now.itemid | Should -Contain $i.itemid }
+        @($now | Group-Object key_ | Where-Object Count -gt 1).Count | Should -Be 0
+        $vendorId = (Invoke-Rm 'template.get' @{ filter = @{ host = @('Kubernetes Cluster by HTTP') }; output = @('templateid') }).result[0].templateid
+        $vendorItems = @((Invoke-Rm 'item.get' @{ templateids = @($vendorId); output = @('itemid', 'key_') }).result)
+        $vendorItems.Count | Should -BeGreaterThan 0
+        foreach ($vi in $vendorItems) {
+            $hi = @($now | Where-Object key_ -eq $vi.key_)
+            $hi.Count | Should -Be 1 -Because $vi.key_
+            (Invoke-Rm 'item.get' @{ itemids = @($hi[0].itemid); output = @('templateid') }).result[0].templateid | Should -Be $vi.itemid -Because $vi.key_
+        }
+        # Again: nothing to move, nothing changes.
+        $reg2 = Invoke-RmJob $Rm 'rm-zabbix-proxy-register' 'register' 'rm-reg-back2'
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Not -Match 'moved host'
+        @((Get-RmHost)[0].parentTemplates.host | Sort-Object) -join ',' | Should -Be (@($after[0].parentTemplates.host | Sort-Object) -join ',')
+        @((Invoke-Rm 'item.get' @{ hostids = @($hid); output = @('itemid') }).result).Count | Should -Be $now.Count
+    }
+
+    It 'links templates.link of the cluster host on a first install: the import Job leaves it to the register Job, which creates the host' {
+        $set = $RmSet + @('clusterName=rmlink', 'proxy.hostname=rmlink-proxy', 'templates.link.k8s-rmlink={ICMP Ping}')
+        $r = Invoke-Helm $set 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $hostOf = { (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmlink') }; output = @('hostid'); selectParentTemplates = @('host') }).result }
+        & $hostOf | Should -BeNullOrEmpty
+        # A host of templates.link that doesn't exist (not the cluster's) still fails the import Job before it imports anything.
+        $bad = Invoke-Helm ($set + @('templates.link.rm-no-such-host={ICMP Ping}')) 'rm'
+        $badJob = Invoke-RmJob $bad 'rm-zabbix-template-import' 'import' 'rm-link-bad'
+        $badJob.ExitCode | Should -Not -Be 0
+        $badJob.Log | Should -Match 'templates\.link: host "rm-no-such-host"; not found in Zabbix'
+        $badJob.Log | Should -Not -Match 'k8s-rmlink'
+        # Hook order: the import Job, then the register Job.
+        $imp = Invoke-RmJob $r 'rm-zabbix-template-import' 'import' 'rm-link-imp'
+        $imp.ExitCode | Should -Be 0 -Because $imp.Log
+        $imp.Log | Should -Match 'templates\.link of host "k8s-rmlink" \(the cluster''s host\): linked by the proxy register Job'
+        $reg = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-link-reg'
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $reg.Log | Should -Match 'created host "k8s-rmlink"'
+        $reg.Log | Should -Match 'linked template "ICMP Ping" to host "k8s-rmlink" \(templates\.link\)'
+        $h = & $hostOf
+        @($h[0].parentTemplates.host | Sort-Object) -join ',' | Should -Be 'ICMP Ping,Kubernetes Cluster by HTTP'
+        # Again (the next upgrade): nothing changes.
+        $imp2 = Invoke-RmJob $r 'rm-zabbix-template-import' 'import' 'rm-link-imp2'
+        $imp2.ExitCode | Should -Be 0 -Because $imp2.Log
+        $reg2 = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-link-reg2'
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Match 'host "k8s-rmlink" has template "ICMP Ping" \(templates\.link\)'
+        $reg2.Log | Should -Not -Match 'linked template'
+        @((& $hostOf)[0].parentTemplates.host | Sort-Object) -join ',' | Should -Be 'ICMP Ping,Kubernetes Cluster by HTTP'
+    }
+
+    It 'leaves a cluster host that has the vendor template through another template without the wrapper, with a warning' {
+        # A host registered with the vendor template, then moved by hand to a template that links it.
+        $set = $RmSet + @('clusterName=rmvia', 'proxy.hostname=rmvia-proxy')
+        $r = Invoke-Helm $set 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $reg = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-via-reg'
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $hid = (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmvia') }; output = @('hostid') }).result[0].hostid
+        $vendor = (Invoke-Rm 'template.get' @{ filter = @{ host = @('Kubernetes Cluster by HTTP') }; output = @('templateid') }).result[0].templateid
+        $tgid = (Invoke-Rm 'templategroup.get' @{ filter = @{ name = @('Templates/Applications') }; output = @('groupid') }).result[0].groupid
+        $via = (Invoke-Rm 'template.create' @{ host = 'Test rm via'; groups = @(@{ groupid = $tgid }); templates = @(@{ templateid = $vendor }) }).result.templateids[0]
+        $via | Should -Not -BeNullOrEmpty
+        Invoke-Rm 'host.update' @{ hostid = $hid; templates = @(@{ templateid = $via }) } | Out-Null
+        # The built-in templates on: the wrapper would link the vendor template a second time.
+        $on = Invoke-Helm ($set + @('kubernetesMonitoring.templates.enabled=true')) 'rm'
+        $on.ExitCode | Should -Be 0 -Because $on.Text
+        $imp = Invoke-RmJob $on 'rm-zabbix-template-import' 'import' 'rm-via-imp'
+        $imp.ExitCode | Should -Be 0 -Because $imp.Log
+        $reg2 = Invoke-RmJob $on 'rm-zabbix-proxy-register' 'register' 'rm-via-reg2'
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Match 'WARNING: host "k8s-rmvia" \(\d+\) has template "Kubernetes Cluster by HTTP" through another template it links \(template ids: \d+\), not directly: not linking "Kubernetes Cluster by HTTP \(extended\)"'
+        $reg2.Log | Should -Not -Match 'would be linked twice'
+        @((Invoke-Rm 'host.get' @{ hostids = @($hid); output = @('hostid'); selectParentTemplates = @('host') }).result[0].parentTemplates.host) -join ',' | Should -Be 'Test rm via'
+    }
+
+    It 'leaves the vendor template to a templates.link template that links it: not linked directly, no move back (the administrator''s own wrapper)' {
+        $vendor = (Invoke-Rm 'template.get' @{ filter = @{ host = @('Kubernetes Cluster by HTTP') }; output = @('templateid') }).result[0].templateid
+        $tgid = (Invoke-Rm 'templategroup.get' @{ filter = @{ name = @('Templates/Applications') }; output = @('groupid') }).result[0].groupid
+        $own = (Invoke-Rm 'template.create' @{ host = 'Test rm own'; groups = @(@{ groupid = $tgid }); templates = @(@{ templateid = $vendor }) }).result.templateids[0]
+        $own | Should -Not -BeNullOrEmpty
+        $hostOf = { (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmown') }; output = @('hostid'); selectParentTemplates = @('host') }).result }
+        # A first install: the host is created without the vendor template, which "Test rm own" brings.
+        $r = Invoke-Helm ($RmSet + @('clusterName=rmown', 'proxy.hostname=rmown-proxy', 'templates.link.k8s-rmown={Test rm own}')) 'rm'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $reg = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-own-reg'
+        $reg.ExitCode | Should -Be 0 -Because $reg.Log
+        $reg.Log | Should -Match 'templates\.link of host "k8s-rmown" has "Test rm own", which links "Kubernetes Cluster by HTTP": not linking "Kubernetes Cluster by HTTP" directly'
+        $reg.Log | Should -Match 'created host "k8s-rmown" \(\d+\), monitored by proxy "rmown-proxy", macros set'
+        $reg.Log | Should -Match 'linked template "Test rm own" to host "k8s-rmown" \(templates\.link\)'
+        @((& $hostOf)[0].parentTemplates.host) -join ',' | Should -Be 'Test rm own'
+        # Again: nothing changes.
+        $reg2 = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-own-reg2'
+        $reg2.ExitCode | Should -Be 0 -Because $reg2.Log
+        $reg2.Log | Should -Match 'host "k8s-rmown" has template "Test rm own" \(templates\.link\)'
+        $reg2.Log | Should -Not -Match 'linked template|moved host'
+        @((& $hostOf)[0].parentTemplates.host) -join ',' | Should -Be 'Test rm own'
+        # The chart's wrapper in ZBX_EXTRA_TEMPLATES with the built-ins off (the render refuses it;
+        # given to the script directly): a host on the wrapper stays on it, not moved back.
+        $wrapper = (Invoke-Rm 'template.get' @{ filter = @{ host = @('Kubernetes Cluster by HTTP extended') }; output = @('templateid') }).result[0].templateid
+        $wrapper | Should -Not -BeNullOrEmpty
+        Invoke-Rm 'host.update' @{ hostid = (& $hostOf)[0].hostid; templates = @(@{ templateid = $wrapper }) } | Out-Null
+        $pod = Start-RenderedPod -Rendered $r -Workload 'rm-zabbix-proxy-register' -Name "rm-own-wrap-$([guid]::NewGuid().ToString('N').Substring(0, 6))" `
+            -Sources $RmSources -SetEnv @{ register = @{ ZBX_EXTRA_TEMPLATES = '"Kubernetes Cluster by HTTP (extended)"' } }
+        $c = $pod.Names['register']
+        $code = [int](Join-Output (docker wait $c))
+        $log = Join-Output (docker logs $c 2>&1)
+        $code | Should -Be 0 -Because $log
+        $log | Should -Match 'has "Kubernetes Cluster by HTTP \(extended\)", which links "Kubernetes Cluster by HTTP": not linking'
+        $log | Should -Match 'host "k8s-rmown" has template "Kubernetes Cluster by HTTP \(extended\)" \(templates\.link\)'
+        $log | Should -Not -Match 'moved host|would be linked twice'
+        @((& $hostOf)[0].parentTemplates.host) -join ',' | Should -Be 'Kubernetes Cluster by HTTP extended'
+    }
+
+    AfterAll {
+        if ($RmProxyPod) { docker rm -f @($RmProxyPod.Names.Values) $RmProxyPod.Holder 2>$null | Out-Null }
+        docker rm -f "$Id-rm-node-agent" 2>$null | Out-Null
+        if ($RmSession) {
+            $hosts = @((Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rm', 'k8s-rmbad', 'rm-test-node', 'k8s-rmlink', 'k8s-rmvia', 'k8s-rmown') }; output = @('hostid') }).result.hostid | Where-Object { $_ })
+            if ($hosts) { Invoke-Rm 'host.delete' $hosts | Out-Null }
+            $tpls = @((Invoke-Rm 'template.get' @{ filter = @{ host = @('Test rm via', 'Test rm own') }; output = @('templateid') }).result.templateid | Where-Object { $_ })
+            if ($tpls) { Invoke-Rm 'template.delete' $tpls | Out-Null }
+            $actions = @((Invoke-Rm 'action.get' @{ filter = @{ name = @('k8s node agents (rm)') } }).result.actionid | Where-Object { $_ })
+            if ($actions) { Invoke-Rm 'action.delete' $actions | Out-Null }
+            $proxies = @((Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-proxy', 'rm-bad-proxy', 'rm-dup-proxy', 'rm-other-proxy', 'rm-hand-proxy', 'rmlink-proxy', 'rmvia-proxy', 'rmown-proxy') } }).result.proxyid | Where-Object { $_ })
+            if ($proxies) { Invoke-Rm 'proxy.delete' $proxies | Out-Null }
+            $records = @((Invoke-Rm 'usermacro.get' @{ globalmacro = $true; output = @('globalmacroid'); search = @{ macro = '{$K8S.PROXY.CLUSTER:' } }).result.globalmacroid | Where-Object { $_ })
+            if ($records) { Invoke-Rm 'usermacro.deleteglobal' $records | Out-Null }
+            if ($RmTokenId) { Invoke-Rm 'token.delete' @($RmTokenId) | Out-Null }
+            Invoke-Rm 'user.logout' @() | Out-Null
+        }
+        # The record and the autoregistration PSK the setup Jobs set: later Describes start from
+        # a server without them (another identity would be refused).
+        Reset-ArPsk
+    }
+}
+
+Describe 'Zabbix templates: import Job and template-sync (bundled)' {
+    # The template import Job (kubernetesMonitoring.templates, templates.import, templates.link)
+    # and the template-sync container (templates.folder), run like their manifests against the
+    # bundled stack's API.
+    BeforeAll {
+        $script:TplSession = Get-ApiToken $BBase 'Admin' $BAdminPassword
+        function Invoke-Tpl([string]$Method, $Params) { Invoke-ZabbixApi -Base $BBase -Method $Method -Token $TplSession -Params $Params }
+        # A fixed UUIDv4 (32 hex digits, as Zabbix wants it) for a name, so a file imported again
+        # updates the same template.
+        function Get-TplUuid([string]$Name) {
+            $h = ([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes($Name)) | ForEach-Object { $_.ToString('x2') }) -join ''
+            $h.Substring(0, 12) + '4' + $h.Substring(13, 3) + '8' + $h.Substring(17)
+        }
+        # A Zabbix 8.0 template export (YAML) with trapper items "<key>" named "<name>", linking $Links.
+        function New-TplYaml([string]$Name, [hashtable]$Items, [string[]]$Links = @()) {
+            $y = "zabbix_export:`n  version: '8.0'`n  template_groups:`n    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6`n      name: Templates/Applications`n"
+            $y += "  templates:`n    - uuid: $(Get-TplUuid $Name)`n      template: '$Name'`n      name: '$Name'`n"
+            if ($Links) { $y += "      templates:`n" + (($Links | ForEach-Object { "        - name: '$_'`n" }) -join '') }
+            $y += "      groups:`n        - name: Templates/Applications`n"
+            if ($Items.Count) {
+                $y += "      items:`n"
+                foreach ($k in ($Items.Keys | Sort-Object)) {
+                    $y += "        - uuid: $(Get-TplUuid "$Name/$k")`n          name: '$($Items[$k])'`n          type: TRAP`n          key: $k`n"
+                }
+            }
+            $y
+        }
+        function Get-Tpl([string]$Name) {
+            (Invoke-Tpl 'template.get' @{ filter = @{ host = @($Name) }; output = @('templateid', 'host', 'name')
+                selectParentTemplates = @('host'); selectItems = @('itemid', 'key_', 'name') }).result
+        }
+        function Export-Tpl([string[]]$Names) {
+            $ids = @(foreach ($n in $Names) { (Get-Tpl $n).templateid })
+            (Invoke-Tpl 'configuration.export' @{ format = 'yaml'; options = @{ templates = $ids } }).result
+        }
+
+        # The user's templates: a_child links z_base (name order is the wrong order), plus JSON.
+        $script:TplFiles = @{
+            'a_child.yaml' = New-TplYaml 'Test tpl child' @{ 'test.child' = 'Child item' } @('Test tpl base')
+            'z_base.yaml'  = New-TplYaml 'Test tpl base' @{ 'test.base.a' = 'Base item A'; 'test.base.b' = 'Base item B' }
+            't.json'       = '{"zabbix_export":{"version":"8.0","template_groups":[{"uuid":"a571c0d144b14fd4a87a9d9b2aa9fcd6","name":"Templates/Applications"}],"templates":[{"uuid":"' + (Get-TplUuid 'Test tpl json') + '","template":"Test tpl json","name":"Test tpl json","groups":[{"name":"Templates/Applications"}]}]}}'
+        }
+        $script:TplFileArgs = @(foreach ($k in $TplFiles.Keys) {
+            $p = Join-Path $Work "tpl-$k"
+            [IO.File]::WriteAllText($p, $TplFiles[$k])
+            '--set-file'; "templates.import.$($k -replace '\.', '\.')=$p"
+        })
+        # Hosts to link to (the Job never creates hosts).
+        $gid = (Invoke-Tpl 'hostgroup.get' @{ filter = @{ name = @('Linux servers') } }).result[0].groupid
+        $vendor = (Get-Tpl 'Kubernetes Cluster by HTTP').templateid
+        foreach ($h in @{ host = 'tpl-host' }, @{ host = 'tpl-vendor'; templates = @(@{ templateid = $vendor }) }) {
+            Invoke-Tpl 'host.create' ($h + @{ groups = @(@{ groupid = $gid }) }) | Out-Null
+        }
+        $script:TplSet = @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true',
+            'templates.link.tpl-host={Test tpl child,Kubernetes Cluster by HTTP (extended)}')
+
+        # Renders the chart and runs the template import Job's pod to completion.
+        function Invoke-TplJob([string[]]$Set = $TplSet, [string]$Name = 'tpl', [hashtable]$Sources = @{}, [string[]]$Extra = $TplFileArgs) {
+            $r = Invoke-Helm $Set 't' $Extra
+            if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+            $src = @{ 't-zabbix-admin' = @{ password = $BAdminPassword } }
+            foreach ($k in $Sources.Keys) { $src[$k] = $Sources[$k] }
+            $pod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-template-import' -Name "$Name-$([guid]::NewGuid().ToString('N').Substring(0, 6))" `
+                -Sources $src -SetEnv @{ import = @{ ZBX_API_URL = "$BBase/api_jsonrpc.php"; ZBX_IMPORT_TIMEOUT = '60' } }
+            $c = $pod.Names['import']
+            $code = docker wait $c
+            [pscustomobject]@{ ExitCode = [int](Join-Output $code); Log = (Join-Output (docker logs $c 2>&1)); Rendered = $r }
+        }
+        $activeSessions = "SELECT count(*) FROM sessions s JOIN users u ON u.userid = s.userid WHERE u.username = 'Admin' AND s.status = 0"
+        $script:TplSessionsBefore = Invoke-BundledSql $activeSessions
+        $script:Tpl1 = Invoke-TplJob -Name 'tpl1'
+        $script:TplNames = @('Kubernetes PVC usage by HTTP', 'Kubernetes Cluster by HTTP extended', 'Test tpl child', 'Test tpl base', 'Test tpl json')
+        $script:TplExport1 = Export-Tpl $TplNames
+        $script:TplItems1 = @(foreach ($n in $TplNames) { (Get-Tpl $n).items.itemid })
+        $script:Tpl2 = Invoke-TplJob -Name 'tpl2'
+        $script:TplExport2 = Export-Tpl $TplNames
+        $script:TplItems2 = @(foreach ($n in $TplNames) { (Get-Tpl $n).items.itemid })
+        $script:TplSessionsAfter = Invoke-BundledSql $activeSessions
+    }
+
+    It 'imports the built-in templates, then the user''s in passes (YAML and JSON), then links' {
+        $Tpl1.ExitCode | Should -Be 0 -Because $Tpl1.Log
+        $Tpl1.Log | Should -Match 'imported kubernetes_pvc_usage\.yaml(.|\n)*imported kubernetes_cluster_extended\.yaml'
+        $Tpl1.Log | Should -Match 'imported t\.json \(json\)'
+        # a_child links z_base: tried again after it.
+        $Tpl1.Log | Should -Match 'trying again after the templates imported in this pass: a_child\.yaml'
+        $Tpl1.Log | Should -Match 'imported z_base\.yaml \(yaml\)(.|\n)*imported a_child\.yaml \(yaml\)'
+        $Tpl1.Log | Should -Match 'linked template "Test tpl child" to host "tpl-host"'
+        $Tpl1.Log | Should -Match 'linked template "Kubernetes Cluster by HTTP \(extended\)" to host "tpl-host"'
+        $w = Get-Tpl 'Kubernetes Cluster by HTTP extended'
+        $w.name | Should -Be 'Kubernetes Cluster by HTTP (extended)'
+        @($w.parentTemplates.host | Sort-Object) -join ',' | Should -Be 'Kubernetes Cluster by HTTP,Kubernetes PVC usage by HTTP'
+        @((Get-Tpl 'Kubernetes PVC usage by HTTP').items.key_ | Sort-Object) -join ',' | Should -Be 'kube.pvc.usage.errors,kube.pvc.usage.errors.nodes,kube.pvc.usage.get'
+        # The script as in the file, backslashes and quotes included (the request is JSON-escaped).
+        $js = (Invoke-Tpl 'item.get' @{ templated = $true; output = @('params'); filter = @{ key_ = @('kube.pvc.usage.get') } }).result[0].params
+        $js | Should -Match ([regex]::Escape('!/^https:\/\//i.test(url)'))
+        $js | Should -Match ([regex]::Escape('or set {$'' + ''HTTP.TLS.VERIFY} to `none`'))
+        (Get-Tpl 'Test tpl child').parentTemplates.host | Should -Be 'Test tpl base'
+        Get-Tpl 'Test tpl json' | Should -Not -BeNullOrEmpty
+        $h = (Invoke-Tpl 'host.get' @{ filter = @{ host = @('tpl-host') }; selectParentTemplates = @('host') }).result[0]
+        @($h.parentTemplates.host | Sort-Object) -join ',' | Should -Be 'Kubernetes Cluster by HTTP extended,Test tpl child'
+    }
+
+    It 'changes nothing on a second run (same export, same items, links kept)' {
+        $Tpl2.ExitCode | Should -Be 0 -Because $Tpl2.Log
+        $Tpl2.Log | Should -Match 'host "tpl-host" has template "Test tpl child"'
+        $Tpl2.Log | Should -Not -Match 'linked template'
+        $Tpl2.Log | Should -Not -Match 'trying again'   # z_base is there now
+        $TplExport2 | Should -BeExactly $TplExport1
+        @($TplItems2 | Sort-Object) -join ',' | Should -Be (@($TplItems1 | Sort-Object) -join ',')
+    }
+
+    It 'updates an edited item in place, deletes an item the file no longer has, and makes no duplicates' {
+        $pvc = (Get-Manifest $Tpl1.Rendered.Docs 'ConfigMap' 't-zabbix-template-builtin').data
+        $edited = @{}; foreach ($k in $pvc.Keys) { $edited[$k] = $pvc[$k] }
+        $edited['kubernetes_pvc_usage.yaml'] = $pvc['kubernetes_pvc_usage.yaml'].Replace("name: 'Get PVC usage'", "name: 'Get PVC usage (edited)'")
+        $edited['kubernetes_pvc_usage.yaml'] | Should -Not -Be $pvc['kubernetes_pvc_usage.yaml']
+        $get = (Get-Tpl 'Kubernetes PVC usage by HTTP').items | Where-Object key_ -eq 'kube.pvc.usage.get'
+        # z_base.yaml (the user's third ConfigMap, by name order) without item B, and item A renamed.
+        $base = New-TplYaml 'Test tpl base' @{ 'test.base.a' = 'Base item A (edited)' }
+        $r = Invoke-TplJob -Name 'tpl-edit' -Sources @{ 't-zabbix-template-builtin' = $edited; 't-zabbix-template-import-2' = @{ 'z_base.yaml' = $base } }
+        $r.ExitCode | Should -Be 0 -Because $r.Log
+        $now = (Get-Tpl 'Kubernetes PVC usage by HTTP').items | Where-Object key_ -eq 'kube.pvc.usage.get'
+        @($now).Count | Should -Be 1
+        $now.itemid | Should -Be $get.itemid
+        $now.name | Should -Be 'Get PVC usage (edited)'
+        $b = Get-Tpl 'Test tpl base'
+        @($b.items.key_) -join ',' | Should -Be 'test.base.a'
+        $b.items[0].name | Should -Be 'Base item A (edited)'
+        # On the host too: one item per key.
+        $hostItems = (Invoke-Tpl 'item.get' @{ host = 'tpl-host'; output = @('key_', 'name') }).result
+        @($hostItems | Group-Object key_ | Where-Object Count -gt 1).Count | Should -Be 0
+        ($hostItems | Where-Object key_ -eq 'kube.pvc.usage.get').name | Should -Be 'Get PVC usage (edited)'
+        $hostItems.key_ | Should -Not -Contain 'test.base.b'
+        # And back, as the chart has it.
+        $back = Invoke-TplJob -Name 'tpl-back'
+        $back.ExitCode | Should -Be 0 -Because $back.Log
+        ((Get-Tpl 'Kubernetes PVC usage by HTTP').items | Where-Object key_ -eq 'kube.pvc.usage.get').name | Should -Be 'Get PVC usage'
+        @((Get-Tpl 'Test tpl base').items.key_ | Sort-Object) -join ',' | Should -Be 'test.base.a,test.base.b'
+    }
+
+    It 'never logs the password, and logs out its API session' {
+        foreach ($j in $Tpl1, $Tpl2) {
+            $j.Log | Should -Not -Match ([regex]::Escape($BAdminPassword))
+            $j.Log | Should -Not -Match '[0-9a-f]{32}'
+        }
+        $TplSessionsAfter | Should -Be $TplSessionsBefore
+    }
+
+    It 'fails before importing anything when a host of templates.link doesn''t exist' {
+        $r = Invoke-TplJob -Set ($TplSet + @('templates.link.no-such-host={Test tpl json}')) -Name 'tpl-nohost'
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'templates\.link: host "no-such-host"; not found in Zabbix'
+        $r.Log | Should -Match 'Nothing was imported or linked'
+        $r.Log | Should -Not -Match 'template-import: imported '
+    }
+
+    It 'fails on a template file Zabbix refuses, with its reason, and links nothing' {
+        $bad = Join-Path $Work 'tpl-bad.yaml'
+        [IO.File]::WriteAllText($bad, "zabbix_export:`n  version: '8.0'`n  templates:`n    - template: 'Test tpl bad'`n")
+        $r = Invoke-TplJob -Set @('templates.link.tpl-vendor={Test tpl json}') -Name 'tpl-bad' -Extra ($TplFileArgs + @('--set-file', "templates.import.bad\.yaml=$bad"))
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'ERROR: configuration\.import of bad\.yaml failed: .+'
+        $r.Log | Should -Match 'these templates \(templates\.import\) were not imported: bad\.yaml'
+        $h = (Invoke-Tpl 'host.get' @{ filter = @{ host = @('tpl-vendor') }; selectParentTemplates = @('host') }).result[0]
+        $h.parentTemplates.host | Should -Not -Contain 'Test tpl json'
+    }
+
+    It 'refuses to link the wrapper next to the vendor template, with how to move the host' {
+        $r = Invoke-TplJob -Set @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true',
+            'templates.link.tpl-vendor={Kubernetes Cluster by HTTP (extended)}') -Name 'tpl-twice' -Extra @()
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'would be linked twice'
+        $r.Log | Should -Match 'unlink that one from the host WITHOUT clearing'
+        $h = (Invoke-Tpl 'host.get' @{ filter = @{ host = @('tpl-vendor') }; selectParentTemplates = @('host') }).result[0]
+        $h.parentTemplates.host | Should -Be 'Kubernetes Cluster by HTTP'
+    }
+
+    It 'fails before importing anything without "Kubernetes Cluster by HTTP"' {
+        $v = Get-Tpl 'Kubernetes Cluster by HTTP'
+        Invoke-Tpl 'template.update' @{ templateid = $v.templateid; host = 'Kubernetes Cluster by HTTP renamed'; name = 'Kubernetes Cluster by HTTP renamed' } | Out-Null
+        try {
+            $r = Invoke-TplJob -Name 'tpl-novendor' -Extra @() -Set @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true')
+        } finally {
+            Invoke-Tpl 'template.update' @{ templateid = $v.templateid; host = 'Kubernetes Cluster by HTTP'; name = 'Kubernetes Cluster by HTTP' } | Out-Null
+        }
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'import Kubernetes Cluster by HTTP first'
+        $r.Log | Should -Match 'Nothing was imported'
+        $r.Log | Should -Not -Match 'template-import: imported '
+    }
+
+    It 'skips a built-in that Zabbix has in a newer revision, and imports it on an equal or older one' {
+        $t = Get-Tpl 'Kubernetes PVC usage by HTTP'
+        function Set-TplRevision([string]$Rev) {
+            Invoke-Tpl 'template.update' @{ templateid = $t.templateid; tags = @(@{ tag = 'chart-template-revision'; value = $Rev }) } | Out-Null
+        }
+        function Get-TplRevision {
+            ((Invoke-Tpl 'template.get' @{ templateids = @($t.templateid); output = @('templateid'); selectTags = @('tag', 'value') }).result[0].tags |
+                Where-Object tag -eq 'chart-template-revision').value
+        }
+        function Get-PvcGetName { ((Get-Tpl 'Kubernetes PVC usage by HTTP').items | Where-Object key_ -eq 'kube.pvc.usage.get').name }
+        # A changed file (as an older chart's would be), so an import shows.
+        $pvc = (Get-Manifest $Tpl1.Rendered.Docs 'ConfigMap' 't-zabbix-template-builtin').data
+        $edited = @{}; foreach ($k in $pvc.Keys) { $edited[$k] = $pvc[$k] }
+        $edited['kubernetes_pvc_usage.yaml'] = $pvc['kubernetes_pvc_usage.yaml'].Replace("name: 'Get PVC usage'", "name: 'Get PVC usage (other chart)'")
+        Get-TplRevision | Should -Be '1'
+        try {
+            # Newer in Zabbix (another cluster's newer chart): skipped, nothing of it changes.
+            Set-TplRevision '999'
+            $r = Invoke-TplJob -Name 'tpl-newer' -Sources @{ 't-zabbix-template-builtin' = $edited }
+            $r.ExitCode | Should -Be 0 -Because $r.Log
+            $r.Log | Should -Match 'skipped kubernetes_pvc_usage\.yaml: "Kubernetes PVC usage by HTTP" in Zabbix has revision 999 \(chart-template-revision tag\), newer than this chart''s 1'
+            $r.Log | Should -Not -Match 'imported kubernetes_pvc_usage\.yaml'
+            $r.Log | Should -Match 'imported kubernetes_cluster_extended\.yaml'
+            Get-PvcGetName | Should -Be 'Get PVC usage'
+            Get-TplRevision | Should -Be '999'
+            # Older in Zabbix: imported, with this file's revision.
+            Set-TplRevision '0'
+            $r = Invoke-TplJob -Name 'tpl-older' -Sources @{ 't-zabbix-template-builtin' = $edited }
+            $r.ExitCode | Should -Be 0 -Because $r.Log
+            $r.Log | Should -Match 'imported kubernetes_pvc_usage\.yaml'
+            Get-PvcGetName | Should -Be 'Get PVC usage (other chart)'
+            Get-TplRevision | Should -Be '1'
+        } finally {
+            if ((Get-TplRevision) -ne '1') { Set-TplRevision '0' }
+            # Equal: imported (the chart's file again).
+            $back = Invoke-TplJob -Name 'tpl-rev-back'
+        }
+        $back.ExitCode | Should -Be 0 -Because $back.Log
+        $back.Log | Should -Match 'imported kubernetes_pvc_usage\.yaml'
+        Get-PvcGetName | Should -Be 'Get PVC usage'
+        Get-TplRevision | Should -Be '1'
+    }
+
+    It 'gives the API''s error message unescaped in the curl image (busybox sed)' {
+        $img = (Get-ContainerSpec (Get-Manifest $Tpl1.Rendered.Docs 'Job' 't-zabbix-template-import') 'import').Image
+        $dir = Join-Path $Work 'api-error'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Copy-Item "$Chart/files/zabbix-api.sh" $dir
+        [IO.File]::WriteAllText((Join-Path $dir 'reply'), '{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params.","data":"Template \"a\/b\" has a \\ and \"q\"."},"id":1}')
+        $out = docker run --rm -v "${dir}:/w:ro" --entrypoint /bin/sh $img -c 'LOG_NAME=t WORK=/w; . /w/zabbix-api.sh; api_error'
+        $LASTEXITCODE | Should -Be 0
+        Join-Output $out | Should -BeExactly 'Template "a/b" has a \ and "q".'
+    }
+
+    It 'stops a hanging Admin login at once on TERM, leaving no request file (api_login like every request)' {
+        $img = (Get-ContainerSpec (Get-Manifest $Tpl1.Rendered.Docs 'Job' 't-zabbix-template-import') 'import').Image
+        # An API that accepts the connection and never answers (nc on the container's loopback).
+        # (The password only in a file, so no command line of the container has it but a leak.)
+        $sh = 'WORK=$(mktemp -d); export WORK; ' +
+            '(sleep 60 | nc -l -p 8080 > /dev/null) & usleep 500000; ' +
+            '( LOG_NAME=t API=http://127.0.0.1:8080/api_jsonrpc.php CA_FILE= TIMEOUT=5; . /s/zabbix-api.sh; trap api_cleanup EXIT; trap "exit 1" TERM; api_login /s/pw ) & p=$!; ' +
+            'sleep 1; echo "args=$(ps -o args | grep -c "[s]3cret-login-pw")"; ' +
+            's=$(date +%s); kill -TERM $p; wait $p; echo "rc=$? took=$(( $(date +%s) - s )) left=$(ls "$WORK" | tr "\n" " ")"'
+        $dir = Join-Path $Work 'api-login-term'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Copy-Item "$Chart/files/zabbix-api.sh" $dir
+        [IO.File]::WriteAllText("$dir/pw", 's3cret-login-pw')
+        $out = Join-Output (docker run --rm --network none --read-only --tmpfs /tmp:mode=1777 --user 1997:1995 -v "${dir}:/s:ro" --entrypoint /bin/sh $img -c $sh 2>&1)
+        $out | Should -Match 'args=0'
+        $out | Should -Match 'rc=1 took=[01] '
+        # The request (with the password) and any reply are gone; curl's error file holds no secret.
+        $out | Should -Match 'left=(curl\.err )?$'
+        $out | Should -Not -Match 's3cret-login-pw'
+    }
+
+    It 'waits ZBX_SYNC_BACKOFF_MIN, never 1 s, when no retry is due: after a refused Admin login, and once the failed file is gone' {
+        $img = (Get-ContainerSpec (Get-Manifest $Tpl1.Rendered.Docs 'Job' 't-zabbix-template-import') 'import').Image
+        $dir = Join-Path $Work 'sync-spin'
+        New-Item -ItemType Directory -Path "$dir/s", "$dir/sw", "$dir/api" -Force | Out-Null
+        Copy-Item "$Chart/files/template-sync.sh", "$Chart/files/zabbix-api.sh" "$dir/s"
+        # A sleep that records each pause of the loop, then sleeps.
+        $sw = Join-Path $dir 'sw/sleep'
+        [IO.File]::WriteAllText($sw, "#!/bin/sh`necho `"`$1`" >> /tmp/sleeps`nexec /bin/sleep `"`$@`"`n")
+        [IO.File]::SetUnixFileMode($sw, [IO.UnixFileMode]493)   # 0755
+        # A fake API (file://): every request gets this reply. It answers apiinfo.version and an API
+        # token's check; as a login reply it has no session id, so the Admin login is refused.
+        [IO.File]::WriteAllText("$dir/api/reply.json", '{"jsonrpc":"2.0","result":"8.0.0","id":1}')
+        [IO.File]::WriteAllText("$dir/api/password", 'not-the-password')
+        [IO.File]::WriteAllText("$dir/api/token", 'fake-token')
+        $cases = [ordered]@{
+            # A file to import; the login is refused.
+            refused = @('ZBX_ADMIN_PASSWORD_FILE=/api/password', 'printf "zabbix_export: {}\n" > /t/x.yaml; sh /s/template-sync.sh & until [ -s /tmp/sleeps ]; do usleep 100000; done; wait')
+            # A file that fails (a control character, refused before any API call), deleted once
+            # the first round is over: nothing left to retry.
+            deleted = @('ZBX_API_TOKEN_FILE=/api/token', 'printf "a\001b\n" > /t/x.yaml; sh /s/template-sync.sh & until [ -s /tmp/sleeps ]; do usleep 100000; done; rm /t/x.yaml; wait')
+        }
+        $names = @{}
+        try {
+            foreach ($k in $cases.Keys) {
+                $n = "$Id-spin-$k"
+                $names[$k] = $n
+                docker run -d --name $n --user 1997:1995 --read-only --tmpfs /tmp:mode=1777 --tmpfs /t:mode=1777 `
+                    -v "$dir/s:/s:ro" -v "$dir/sw:/sw:ro" -v "$dir/api:/api:ro" -e PATH=/sw:/usr/bin:/bin `
+                    -e ZBX_API_URL=file:///api/reply.json -e ZBX_TEMPLATE_DIR=/t -e ZBX_SYNC_BACKOFF_MIN=3 -e ZBX_RESCAN_INTERVAL=0 `
+                    -e $cases[$k][0] --entrypoint /bin/sh $img -c $cases[$k][1] | Out-Null
+                Assert-Native "docker run $n"
+            }
+            Start-Sleep -Seconds 11
+            $sleeps = @{}; $logs = @{}
+            foreach ($k in $cases.Keys) {
+                $sleeps[$k] = @((Join-Output (docker exec $names[$k] cat /tmp/sleeps)) -split "`n" | Where-Object { $_ })
+                $logs[$k] = Join-Output (docker logs $names[$k] 2>&1)
+            }
+            # Refused: the password file is checked every 3 s, without signing in again.
+            $sleeps['refused'] | Should -Not -Contain '1' -Because $logs['refused']
+            @($sleeps['refused'] | Where-Object { $_ -ne '3' }).Count | Should -Be 0 -Because ($sleeps['refused'] -join ',')
+            $sleeps['refused'].Count | Should -BeLessOrEqual 5
+            ([regex]::Matches($logs['refused'], 'refused the Admin login')).Count | Should -Be 1
+            $logs['refused'] | Should -Match 'not trying again until the admin Secret changes'
+            $logs['refused'] | Should -Not -Match 'trying again in 3s'
+            # Deleted: the retry pause, then nothing more to do (no rescan interval).
+            $logs['deleted'] | Should -Match 'x\.yaml was not imported: the file has control characters'
+            $sleeps['deleted'] -join ',' | Should -Be '3,3600'
+        } finally {
+            docker rm -f @($names.Values) 2>$null | Out-Null
+        }
+    }
+
+    Context 'templates.folder (template-sync container in the server pod)' {
+        BeforeAll {
+            # A claim laid out like a ConfigMap volume (the kubelet's ..data link to a
+            # timestamped folder, a link per key), with a subfolder, a file of another type and
+            # a dotfile that would fail if imported.
+            $script:SyncVol = New-EmptyVolume 'tsync-claim' '1995' '2775'
+            function Set-SyncFiles([hashtable]$Files, [string]$Stamp) {
+                $dir = Join-Path $Work "sync-$Stamp"
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $dir $k), $Files[$k]) }
+                $links = ($Files.Keys | ForEach-Object { "ln -sfn ..data/$_ /v/tpl/$_" }) -join ' && '
+                # Swapped like the kubelet does: the new folder first, then ..data in one rename.
+                docker run --rm -v "${dir}:/src:ro" -v "${SyncVol}:/v" $AlpineImage sh -c (
+                    "mkdir -p /v/tpl/..$Stamp && cp /src/* /v/tpl/..$Stamp/ && chmod 0644 /v/tpl/..$Stamp/* && " +
+                    "ln -sfn ..$Stamp /v/tpl/..data_tmp && mv -T /v/tpl/..data_tmp /v/tpl/..data && $links") | Out-Null
+                Assert-Native 'sync files'
+            }
+            $script:SyncFiles = @{
+                'a-child.yaml' = New-TplYaml 'Test sync child' @{ 'sync.child' = 'Sync child' } @('Test sync base')
+                'b-base.yaml'  = New-TplYaml 'Test sync base' @{ 'sync.base' = 'Sync base' }
+                'readme.txt'   = 'not a template'
+            }
+            Set-SyncFiles $SyncFiles '2026_01_01_00_00_00.1'
+            docker run --rm -v "${SyncVol}:/v" $AlpineImage sh -c "printf 'not: [valid' > /v/tpl/.hidden.yaml && mkdir -p /v/tpl/sub && cp /v/tpl/..data/b-base.yaml /v/tpl/sub/" | Out-Null
+            $r = Invoke-Helm @('templates.folder.enabled=true', 'templates.folder.volume.persistentVolumeClaim.claimName=tsync',
+                'templates.folder.volume.persistentVolumeClaim.readOnly=true', 'templates.folder.subPath=tpl', 'templates.folder.rescanInterval=3')
+            if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+            $script:SyncPod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-server' -Name 'tsync' -Only 'template-sync' `
+                -Sources @{ 't-zabbix-admin' = @{ password = $BAdminPassword } } -Claims @{ tsync = $SyncVol } `
+                -SetEnv @{ 'template-sync' = @{ ZBX_API_URL = "$BBase/api_jsonrpc.php" } }
+            $script:SyncC = $SyncPod.Names['template-sync']
+            function Get-SyncLog { Join-Output (docker logs $SyncC 2>&1) }
+            Wait-Until { (Get-SyncLog) -match 'all templates in /var/lib/zabbix-templates/tpl are imported' } 120 'the first sync' $SyncC
+            $script:SyncLog1 = Get-SyncLog
+        }
+
+        It 'imports the folder''s templates in passes, skipping other files, subfolders and dotfiles' {
+            $SyncLog1 | Should -Match 'importing the templates in /var/lib/zabbix-templates/tpl, checking for changes every 3s'
+            $SyncLog1 | Should -Match 'imported b-base\.yaml(.|\n)*imported a-child\.yaml'
+            $SyncLog1 | Should -Match 'skipped \(not \*\.yaml.*readme\.txt'
+            $SyncLog1 | Should -Not -Match 'hidden|\.\.data|\.\.2026'
+            (Get-Tpl 'Test sync child').parentTemplates.host | Should -Be 'Test sync base'
+        }
+
+        It 'imports nothing again while the files are unchanged' {
+            Start-Sleep -Seconds 8
+            $log = Get-SyncLog
+            ([regex]::Matches($log, 'imported a-child\.yaml')).Count | Should -Be 1
+            ([regex]::Matches($log, 'imported b-base\.yaml')).Count | Should -Be 1
+        }
+
+        It 'imports only the file that changed when the ConfigMap-style folder is updated' {
+            $files = @{} + $SyncFiles
+            $files['b-base.yaml'] = New-TplYaml 'Test sync base' @{ 'sync.base' = 'Sync base (edited)' }
+            Set-SyncFiles $files '2026_01_01_00_05_00.2'
+            Wait-Until { ([regex]::Matches((Get-SyncLog), 'imported b-base\.yaml')).Count -ge 2 } 60 'the changed file' $SyncC
+            Start-Sleep -Seconds 4
+            $log = Get-SyncLog
+            ([regex]::Matches($log, 'imported a-child\.yaml')).Count | Should -Be 1
+            ([regex]::Matches($log, 'imported b-base\.yaml')).Count | Should -Be 2
+            ((Get-Tpl 'Test sync base').items | Where-Object key_ -eq 'sync.base').name | Should -Be 'Sync base (edited)'
+            @((Get-Tpl 'Test sync base').items).Count | Should -Be 1
+        }
+
+        It 'waits after a refused Admin login until the password file changes, and keeps running on a bad rescan interval' {
+            $vol = New-EmptyVolume 'tsync-refused' '1995' '2775'
+            $src = Join-Path $Work 'sync-refused.yaml'
+            [IO.File]::WriteAllText($src, (New-TplYaml 'Test sync refused' @{ 'sync.refused' = 'Sync refused' }))
+            $pw = Join-Path $Work 'sync-refused-password'
+            [IO.File]::WriteAllText($pw, $BAdminPassword)
+            docker run --rm -v "${src}:/src.yaml:ro" -v "${vol}:/v" $AlpineImage sh -c 'cp /src.yaml /v/r.yaml && chmod 0644 /v/r.yaml' | Out-Null
+            Assert-Native 'refused sync files'
+            $r = Invoke-Helm @('templates.folder.enabled=true', 'templates.folder.volume.persistentVolumeClaim.claimName=tsyncr',
+                'templates.folder.volume.persistentVolumeClaim.readOnly=true')
+            if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+            $pod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-server' -Name 'tsyncr' -Only 'template-sync' `
+                -Sources @{ 't-zabbix-admin' = @{ password = 'not-the-admin-password' } } -Claims @{ tsyncr = $vol } `
+                -SetEnv @{ 'template-sync' = @{ ZBX_API_URL = "$BBase/api_jsonrpc.php"; ZBX_RESCAN_INTERVAL = 'often'; ZBX_SYNC_BACKOFF_MIN = '2' } }
+            try {
+                $c = $pod.Names['template-sync']
+                function Get-RefusedLog { Join-Output (docker logs $c 2>&1) }
+                Wait-Until { (Get-RefusedLog) -match 'not trying again until the admin Secret changes' } 90 'the refused login' $c
+                # It checks the file every 2 s (ZBX_SYNC_BACKOFF_MIN), without signing in again.
+                Start-Sleep -Seconds 8
+                $log = Get-RefusedLog
+                $log | Should -Match 'ZBX_RESCAN_INTERVAL must be a whole number of seconds, not "often" \(templates\.folder\.rescanInterval\): importing only when the pod starts'
+                ([regex]::Matches($log, 'refused the Admin login')).Count | Should -Be 1
+                $log | Should -Not -Match 'not-the-admin-password'
+                (docker inspect -f '{{.State.Running}}' $c) | Should -Be 'true'
+                # The Secret is updated, as the kubelet does it: a new file in its place.
+                docker run --rm -v "${pw}:/pw:ro" -v "$($pod.Vols['template-sync-credentials']):/v" $AlpineImage sh -c `
+                    'cp /pw /v/.new && chown 0:1995 /v/.new && chmod 0440 /v/.new && mv /v/.new /v/password' | Out-Null
+                Assert-Native 'new password file'
+                Wait-Until { (Get-RefusedLog) -match 'all templates in /var/lib/zabbix-templates are imported' } 60 'the import after the Secret changed' $c
+                Get-Tpl 'Test sync refused' | Should -Not -BeNullOrEmpty
+                Get-RefusedLog | Should -Not -Match ([regex]::Escape($BAdminPassword))
+                (docker inspect -f '{{.State.Running}}' $c) | Should -Be 'true'
+            } finally {
+                docker rm -f @($pod.Names.Values) $pod.Holder 2>$null | Out-Null
+            }
+        }
+
+        It 'runs as the pod''s user with a read-only root filesystem, and never logs the password' {
+            (docker inspect -f '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}}' $SyncC) | Should -Be '1997:1995 true'
+            Get-SyncLog | Should -Not -Match ([regex]::Escape($BAdminPassword))
+            (docker inspect -f '{{.State.Running}}' $SyncC) | Should -Be 'true'
+        }
+
+        AfterAll {
+            if ($SyncPod) { docker rm -f @($SyncPod.Names.Values) $SyncPod.Holder 2>$null | Out-Null }
+        }
+    }
+
+    AfterAll {
+        if ($TplSession) {
+            $hosts = @((Invoke-Tpl 'host.get' @{ filter = @{ host = @('tpl-host', 'tpl-vendor') }; output = @('hostid') }).result.hostid | Where-Object { $_ })
+            if ($hosts) { Invoke-Tpl 'host.delete' $hosts | Out-Null }
+            # The test templates (children first); the chart's built-ins stay, as in a cluster.
+            foreach ($n in 'Test tpl child', 'Test tpl base', 'Test tpl json', 'Test sync child', 'Test sync base', 'Test sync refused') {
+                $t = Get-Tpl $n
+                if ($t) { Invoke-Tpl 'template.delete' @($t.templateid) | Out-Null }
+            }
+            Invoke-Tpl 'user.logout' @() | Out-Null
+        }
+    }
+}
+
 Describe 'External PostgreSQL over TLS (connection URI)' {
     It 'created the schema in the external database' {
         docker logs $EServer 2>&1 | Select-String "Database schema successfully created" | Should -Not -BeNullOrEmpty
@@ -1571,7 +3076,7 @@ Describe 'Chart' {
                 $l = $lines[$i]
                 $ind = $l.Length - $l.TrimStart().Length
                 if ($block -ge 0) { if ($l.Trim() -eq '' -or $ind -gt $block) { continue } else { $block = -1 } }
-                if ($l -match '^\s*(- )?[^\s#].*:\s*[|>][+-]?\s*$') { $block = $ind; continue }
+                if ($l -match '^\s*(- )?[^\s#].*:\s*[|>][+-]?[1-9]?[+-]?\s*$') { $block = $ind; continue }
                 if ($l -notmatch '^(?<ind>\s*)(?<dash>- )?(?<key>[^\s#-][^#]*?):\s*$') { continue }
                 $col = $Matches.ind.Length + "$($Matches.dash)".Length
                 $j = $i + 1
@@ -1677,6 +3182,31 @@ Describe 'Chart' {
         $srv.spec.replicas | Should -Be '1'
         $srv.spec.strategy.type | Should -Be 'Recreate'
         (Get-Manifest (Get-Rendered @('web.replicas=3')).Docs 'Deployment' 't-zabbix-web').spec.replicas | Should -Be '3'
+    }
+
+    It 'keeps a stopping web pod serving for web.preStopSleepSeconds' {
+        $web = Get-Manifest $Default.Docs 'Deployment' 't-zabbix-web'
+        $c = $web.spec.template.spec.containers | Where-Object name -eq 'web'
+        $c.lifecycle.preStop.sleep.seconds | Should -Be '20'
+        $c = (Get-Manifest (Get-Rendered @('web.preStopSleepSeconds=45')).Docs 'Deployment' 't-zabbix-web').spec.template.spec.containers | Where-Object name -eq 'web'
+        $c.lifecycle.preStop.sleep.seconds | Should -Be '45'
+        # 0 = no hook at all (a zero sleep needs a newer API server than the sleep action itself).
+        $c = (Get-Manifest (Get-Rendered @('web.preStopSleepSeconds=0')).Docs 'Deployment' 't-zabbix-web').spec.template.spec.containers | Where-Object name -eq 'web'
+        $c.Contains('lifecycle') | Should -BeFalse
+        # Only the web container stops slowly.
+        $srv = Get-Manifest $Default.Docs 'Deployment' 't-zabbix-server'
+        @($srv.spec.template.spec.containers | Where-Object { $_.Contains('lifecycle') }) | Should -BeNullOrEmpty
+    }
+
+    It 'refuses web.preStopSleepSeconds <Value>' -ForEach @(
+        @{ Value = '60'; Set = @('web.preStopSleepSeconds=60'); Why = 'must be less than terminationGracePeriodSeconds \(60\)' }
+        @{ Value = 'above a shorter grace period'; Set = @('terminationGracePeriodSeconds=15'); Why = 'web.preStopSleepSeconds \(20\) must be less than terminationGracePeriodSeconds \(15\)' }
+        @{ Value = '-1'; Set = @('web.preStopSleepSeconds=-1'); Why = 'must be a whole number of seconds' }
+        @{ Value = 'abc'; Set = @('web.preStopSleepSeconds=abc'); Why = 'must be a whole number of seconds' }
+    ) {
+        $r = Get-Rendered $Set
+        $r.ExitCode | Should -Not -Be 0
+        $r.Text | Should -Match $Why
     }
 
     It 'renders the server and database as <Kind>' -ForEach @(
@@ -1871,6 +3401,474 @@ Describe 'Chart' {
         }
     }
 
+    Context 'node agents (nodeAgent)' {
+        BeforeAll {
+            $script:NaOn = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24,10.0.1.0/24}')
+            $script:Na = Get-Rendered $NaOn
+            $script:NaDs = Get-Manifest $Na.Docs 'DaemonSet' 't-zabbix-node-agent'
+            $script:NaAgent = Get-ContainerSpec $NaDs 'agent'
+            $script:NaJob = Get-Manifest $Na.Docs 'Job' 't-zabbix-node-agent-setup'
+            function Get-NaWithCluster([hashtable]$Objects, [string[]]$Set = @()) {
+                $f = Join-Path $TestDrive "na-lookups-$([guid]::NewGuid().ToString('N')).json"
+                @{ zzTestOnlyLookups = $Objects } | ConvertTo-Json -Depth 20 | Set-Content $f
+                Invoke-Helm ($NaOn + $Set) 't' @('-f', $f)
+            }
+            # The rendered text without ConfigMaps (the scripts ConfigMap mentions node agents in
+            # the scripts' comments).
+            function Get-NonScripts([string]$Text) {
+                (($Text -split '(?m)^---\s*$') | Where-Object { $_ -notmatch '(?m)^kind: ConfigMap\s*$' }) -join "---`n"
+            }
+        }
+
+        It 'renders no node agent, Secret, Job or hook by default' {
+            $Default.Text | Should -Not -Match 'node-agent'
+            $Default.Text | Should -Not -Match '(?m)^kind: (DaemonSet|Job)\s*$'
+            $Default.Text | Should -Not -Match 'helm\.sh/hook'
+            $Default.Text | Should -Not -Match 'ipBlock'
+        }
+
+        It 'renders the DaemonSet with the agent pinned like the server''s agent' {
+            $Na.ExitCode | Should -Be 0 -Because $Na.Text
+            $NaAgent.Image | Should -Be (Get-ContainerSpec (Get-Manifest $Default.Docs 'Deployment' 't-zabbix-server') 'agent').Image
+            $NaAgent.Image | Should -Match '@sha256:[0-9a-f]{64}$'
+            (Get-ContainerSpec $NaDs 'agent-config').Image | Should -Be $NaAgent.Image
+        }
+
+        It 'runs active checks only, as the node, towards the in-cluster trapper' {
+            $e = $NaAgent.Env
+            $e['ZBX_PASSIVE_ALLOW'] | Should -Be 'false'
+            $e['ZBX_ACTIVE_ALLOW'] | Should -Be 'true'
+            $e['ZBX_SERVER_HOST'] | Should -Be 't-zabbix-server.default.svc:10051'
+            $e['ZBX_METADATA'] | Should -Be 'k8s-node'
+            $h = $NaAgent.Container.env | Where-Object { $_.name -eq 'ZBX_HOSTNAME' }
+            $h.valueFrom.fieldRef.fieldPath | Should -Be 'spec.nodeName'
+            ($NaAgent.Container.env | Where-Object { $_.name -eq 'ZBX_HOSTINTERFACE' }).valueFrom.fieldRef.fieldPath | Should -Be 'status.hostIP'
+            @($NaAgent.Container.Keys) | Should -Not -Contain 'ports'
+            $NaAgent.Container.livenessProbe.exec.command -join ' ' | Should -Match '-R metrics'
+            (Get-Rendered ($NaOn + 'server.service.port=10061')).Text | Should -Match 'value: "t-zabbix-server\.default\.svc:10061"'
+        }
+
+        It 'sees the node: host network, PID namespace and read-only host root' {
+            $s = $NaDs.spec.template.spec
+            $s.hostNetwork | Should -Be 'true'
+            $s.hostPID | Should -Be 'true'
+            $s.dnsPolicy | Should -Be 'ClusterFirstWithHostNet'
+            $s.Contains('hostIPC') | Should -BeFalse
+            $root = $s.volumes | Where-Object { $_.name -eq 'host-root' }
+            $root.hostPath.path | Should -Be '/'
+            $m = $NaAgent.Container.volumeMounts | Where-Object { $_.name -eq 'host-root' }
+            $m.mountPath | Should -Be '/host'
+            $m.readOnly | Should -Be 'true'
+            # Node mounts made or removed later propagate in: the agent pins no private copies.
+            $m.mountPropagation | Should -Be 'HostToContainer'
+            # (Kubernetes allows recursiveReadOnly only with propagation None.)
+            $m.Contains('recursiveReadOnly') | Should -BeFalse
+            @($s.volumes | Where-Object { $_.Contains('hostPath') }).Count | Should -Be 1
+            foreach ($v in $s.volumes | Where-Object { $_.Contains('emptyDir') }) { $v.emptyDir.medium | Should -Be 'Memory' -Because $v.name }
+        }
+
+        It 'keeps privileges minimal: non-root, read-only, no capabilities, no token' {
+            $s = $NaDs.spec.template.spec
+            $s.automountServiceAccountToken | Should -Be 'false'
+            $s.securityContext.runAsNonRoot | Should -Be 'true'
+            $s.securityContext.runAsUser | Should -Not -Be '0'
+            $s.securityContext.seccompProfile.type | Should -Be 'RuntimeDefault'
+            foreach ($c in Get-PodContainers $NaDs) {
+                $c.securityContext.privileged | Should -Be 'false' -Because $c.name
+                $c.securityContext.allowPrivilegeEscalation | Should -Be 'false' -Because $c.name
+                $c.securityContext.readOnlyRootFilesystem | Should -Be 'true' -Because $c.name
+                $c.securityContext.capabilities.drop | Should -Contain 'ALL' -Because $c.name
+                $c.securityContext.capabilities.Contains('add') | Should -BeFalse -Because $c.name
+            }
+        }
+
+        It 'runs as a user and group of its own, not those of the other pods (hostPID exposes same-id processes)' {
+            # With hostPID a process may read /proc/<pid>/environ and /proc/<pid>/root/... of every
+            # process with its own uid and gid: the agent must not share them with the Zabbix or
+            # PostgreSQL pods (their database and Admin passwords).
+            $sc = $NaDs.spec.template.spec.securityContext
+            $sc.runAsUser | Should -Be '10050'
+            $sc.runAsGroup | Should -Be '10050'
+            $sc.fsGroup | Should -Be '10050'
+            $others = @((Get-Manifest $Na.Docs 'Deployment' 't-zabbix-server'), (Get-Manifest $Na.Docs 'Deployment' 't-zabbix-web'),
+                (Get-Manifest $Na.Docs 'Deployment' 't-zabbix-postgresql'), $NaJob)
+            foreach ($w in $others) {
+                $o = $w.spec.template.spec.securityContext
+                $o.runAsUser | Should -Not -BeNullOrEmpty -Because $w.metadata.name
+                $o.runAsUser | Should -Not -Be $sc.runAsUser -Because $w.metadata.name
+                $o.runAsGroup | Should -Not -Be $sc.runAsGroup -Because $w.metadata.name
+            }
+            # The values the other pods use, as configured.
+            $r = Get-Rendered ($NaOn + @('podSecurityContext.runAsUser=2001', 'podSecurityContext.runAsGroup=2002', 'nodeAgent.podSecurityContext.runAsUser=3001',
+                'nodeAgent.podSecurityContext.runAsGroup=3002'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $s = (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.spec.securityContext
+            "$($s.runAsUser):$($s.runAsGroup)" | Should -Be '3001:3002'
+            $s = (Get-Manifest $r.Docs 'Deployment' 't-zabbix-web').spec.template.spec.securityContext
+            "$($s.runAsUser):$($s.runAsGroup)" | Should -Be '2001:2002'
+        }
+
+        It 'refuses item keys that connect elsewhere from the node''s network (denyKeys)' {
+            $deny = @($NaAgent.Container.env | Where-Object { $_.name -like 'ZBX_DENYKEY*' })
+            $deny.Count | Should -BeGreaterThan 5
+            # Numbered from 0 without gaps: the image refuses anything else.
+            for ($i = 0; $i -lt $deny.Count; $i++) { $deny[$i].name | Should -Be "ZBX_DENYKEY_$i" }
+            $vals = @($deny | ForEach-Object { $_.value })
+            foreach ($k in 'web.page.*[*]', 'web.certificate.get[*]', 'net.tcp.port[*]', 'net.tcp.service*[*]', 'net.udp.service*[*]', 'net.dns*[*]',
+                'zabbix.stats', 'zabbix.stats[*]', 'ember.get', 'ember.get[*]', 'redis.*', 'redis.*[*]', 'pgsql.*[*]') {
+                $vals | Should -Contain $k
+            }
+            # Nothing that "Linux by Zabbix agent active" uses (its keys start like these).
+            foreach ($k in $vals) { $k | Should -Not -Match '^(vfs|system|proc|net\.if|vm|kernel|agent)\.' }
+            # [] = no DenyKey at all (system.run stays refused by the agent itself).
+            $f = Join-Path $TestDrive 'deny-none.yaml'
+            "nodeAgent:`n  denyKeys: []" | Set-Content $f
+            $r = Invoke-Helm $NaOn 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $r.Text | Should -Not -Match 'ZBX_DENYKEY'
+            # An own list, with extraEnv next to it: the extra variables come after the numbered keys.
+            $r = Get-Rendered ($NaOn + @('nodeAgent.denyKeys[0]=vfs.dir.get[*]', 'nodeAgent.denyKeys[1]=web.page.get[*]',
+                'nodeAgent.extraEnv[0].name=ZBX_ALLOWKEY_0', 'nodeAgent.extraEnv[0].value=vfs.dir.get[/host/var/log]',
+                'nodeAgent.extraEnv[1].name=ZBX_DENYKEY_REGEXP_0', 'nodeAgent.extraEnv[1].value=^x'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $e = (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent').Env
+            $e['ZBX_DENYKEY_0'] | Should -Be 'vfs.dir.get[*]'
+            $e['ZBX_DENYKEY_1'] | Should -Be 'web.page.get[*]'
+            $e.Contains('ZBX_DENYKEY_2') | Should -BeFalse
+            $e['ZBX_ALLOWKEY_0'] | Should -Be 'vfs.dir.get[/host/var/log]'
+            $e['ZBX_DENYKEY_REGEXP_0'] | Should -Be '^x'
+            $keys = @($e.Keys)
+            $keys.IndexOf('ZBX_ALLOWKEY_0') | Should -BeGreaterThan $keys.IndexOf('ZBX_DENYKEY_1')
+            # The remote mode refuses the same keys.
+            $r = Get-Rendered @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false')
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent').Env['ZBX_DENYKEY_0'] | Should -Be $vals[0]
+        }
+
+        It 'gives the config copy (init container) the agent''s resources, not dbInit''s' {
+            $init = (Get-ContainerSpec $NaDs 'agent-config').Container.resources
+            ($init | ConvertTo-Json -Depth 5) | Should -Be ($NaAgent.Container.resources | ConvertTo-Json -Depth 5)
+            $r = Get-Rendered ($NaOn + @('dbInit.resources.limits.memory=999Mi', 'nodeAgent.resources.limits.memory=77Mi'))
+            $ds = Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent'
+            (Get-ContainerSpec $ds 'agent-config').Container.resources.limits.memory | Should -Be '77Mi'
+            (Get-ContainerSpec $ds 'agent').Container.resources.limits.memory | Should -Be '77Mi'
+        }
+
+        It 'runs on every node by default, with its own scheduling settings' {
+            $s = $NaDs.spec.template.spec
+            @($s.tolerations).Count | Should -Be 1
+            $s.tolerations[0].operator | Should -Be 'Exists'
+            $s.Contains('nodeSelector') | Should -BeFalse
+            $r = Get-Rendered ($NaOn + @('nodeAgent.nodeSelector.kubernetes\.io/os=linux', 'nodeAgent.priorityClassName=system-node-critical',
+                'nodeAgent.tolerations=null', 'nodeSelector.pool=infra', 'nodeAgent.extraEnv[0].name=ZBX_DEBUGLEVEL', 'nodeAgent.extraEnv[0].value=4'))
+            $s = (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.spec
+            $s.nodeSelector['kubernetes.io/os'] | Should -Be 'linux'
+            $s.nodeSelector.Contains('pool') | Should -BeFalse   # the server pods' nodeSelector is not used
+            $s.priorityClassName | Should -Be 'system-node-critical'
+            $s.Contains('tolerations') | Should -BeFalse
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent').Env['ZBX_DEBUGLEVEL'] | Should -Be '4'
+        }
+
+        It 'encrypts with a generated PSK: identity and key from files of the Secret' {
+            $e = $NaAgent.Env
+            $e['ZBX_TLSCONNECT'] | Should -Be 'psk'
+            $e['ZBX_TLSACCEPT'] | Should -Be 'psk'
+            $e['ZBX_TLSPSKFILE'] | Should -Be '/run/secrets/zabbix-node-agent/psk'
+            # The identity comes from its file (trailing line breaks dropped, as the setup Job
+            # reads it), for the agent and its probe alike; then the image's entrypoint.
+            $e.Contains('ZBX_TLSPSKIDENTITY') | Should -BeFalse
+            $cmd = @($NaAgent.Container.command)
+            $cmd[0..1] -join ' ' | Should -Be '/bin/sh -c'
+            $cmd[2] | Should -Match 'ZBX_TLSPSKIDENTITY=\$\(cat /run/secrets/zabbix-node-agent/identity\); export ZBX_TLSPSKIDENTITY; exec /usr/bin/docker-entrypoint "\$@"'
+            @($NaAgent.Container.args) -join ' ' | Should -Be '/usr/sbin/zabbix_agent2 --foreground -c /etc/zabbix/zabbix_agent2.conf'
+            $NaAgent.Container.livenessProbe.exec.command[2] | Should -Match 'export ZBX_TLSPSKIDENTITY; exec zabbix_agent2 .* -R metrics'
+            $v = $NaDs.spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }
+            $v.secret.secretName | Should -Be 't-zabbix-node-agent-psk'
+            @($v.secret.items | ForEach-Object { "$($_.key)=$($_.path)" }) -join ',' | Should -Be 'identity=identity,psk=psk'
+            $d = Get-SecretData $Na.Docs 't-zabbix-node-agent-psk'
+            $d['identity'] | Should -Be 't-zabbix-node-agent'
+            $d['psk'] | Should -Match '^[0-9a-f]{64}$'
+            $sec = Get-Manifest $Na.Docs 'Secret' 't-zabbix-node-agent-psk'
+            $sec.metadata.annotations['helm.sh/resource-policy'] | Should -Be 'keep'
+            $sec.metadata.labels['app.kubernetes.io/component'] | Should -Be 'node-agent'
+            $sec.metadata.labels['app.kubernetes.io/managed-by'] | Should -Be 'Helm'
+            $Na.Text | Should -Not -Match ([regex]::Escape($d['psk']))   # only base64, only in the Secret
+        }
+
+        It 'keeps the PSK of an installed release (lookup)' {
+            $kept = @{ identity = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('kept-identity'))
+                       psk = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('00112233445566778899aabbccddeeff')) }
+            $r = Get-NaWithCluster @{ 'v1/Secret/default/t-zabbix-node-agent-psk' = @{ data = $kept } }
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $d = Get-SecretData $r.Docs 't-zabbix-node-agent-psk'
+            $d['identity'] | Should -Be 'kept-identity'
+            $d['psk'] | Should -Be '00112233445566778899aabbccddeeff'
+            # A different key on each render without the Secret (nothing is cached across renders).
+            (Get-SecretData (Get-Rendered $NaOn).Docs 't-zabbix-node-agent-psk')['psk'] | Should -Not -Be (Get-SecretData $Na.Docs 't-zabbix-node-agent-psk')['psk']
+        }
+
+        It 'restarts the agents when the generated PSK changes (checksum/psk of the saved key)' {
+            $sum = { param($r) (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.metadata.annotations['checksum/psk'] }
+            $b64 = { param($t) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t)) }
+            $stored = @{ 'v1/Secret/default/t-zabbix-node-agent-psk' = @{ data = @{ identity = (& $b64 'kept-identity'); psk = (& $b64 ('ab' * 32)) } } }
+            $a = Get-NaWithCluster $stored
+            $b = Get-NaWithCluster $stored
+            & $sum $a | Should -Match '^[0-9a-f]{64}$'
+            & $sum $b | Should -Be (& $sum $a)   # stable across renders
+            $stored['v1/Secret/default/t-zabbix-node-agent-psk'].data.psk = & $b64 ('cd' * 32)
+            & $sum (Get-NaWithCluster $stored) | Should -Not -Be (& $sum $a)
+            # First install: the checksum is of the key the Secret saves (one draw, cached), not
+            # of a second random key that would change on the next upgrade.
+            foreach ($r in $Na, (Get-NaWithCluster @{})) {
+                $sec = Get-Manifest $r.Docs 'Secret' 't-zabbix-node-agent-psk'
+                $json = '{"identity":"' + $sec.data['identity'] + '","psk":"' + $sec.data['psk'] + '"}'
+                $hash = ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json)) | ForEach-Object { $_.ToString('x2') }) -join ''
+                & $sum $r | Should -Be $hash
+            }
+        }
+
+        It 'checksums psk.existingSecret as lookup finds it (nothing without cluster access)' {
+            $sum = { param($r) (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.metadata.annotations['checksum/psk'] }
+            $set = @('nodeAgent.psk.existingSecret=my-psk')
+            $r = Get-Rendered ($NaOn + $set)
+            (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.metadata.annotations.Contains('checksum/psk') | Should -BeFalse
+            $one = Get-NaWithCluster @{ 'v1/Secret/default/my-psk' = @{ data = @{ identity = 'aWQ='; psk = 'MDA=' } } } $set
+            $two = Get-NaWithCluster @{ 'v1/Secret/default/my-psk' = @{ data = @{ identity = 'aWQ='; psk = 'MTE=' } } } $set
+            & $sum $one | Should -Match '^[0-9a-f]{64}$'
+            & $sum $two | Should -Not -Be (& $sum $one)
+            (Get-Rendered ($NaOn + 'nodeAgent.psk.enabled=false')).Text | Should -Not -Match 'checksum/psk'
+        }
+
+        It 'ships the setup script in its own ConfigMap: the server and web pods don''t restart for it' {
+            $cm = Get-Manifest $Na.Docs 'ConfigMap' 't-zabbix-node-agent-setup'
+            $cm.data['node-agent-setup.sh'] | Should -Match 'node-agent-setup: configures'
+            ($NaJob.spec.template.spec.volumes | Where-Object { $_.name -eq 'scripts' }).configMap.name | Should -Be 't-zabbix-node-agent-setup'
+            (Get-Manifest $Na.Docs 'ConfigMap' 't-zabbix-scripts').data.Contains('node-agent-setup.sh') | Should -BeFalse
+            $Default.Text | Should -Not -Match 'node-agent-setup'
+            # checksum/scripts of server and web: the same with and without node agents, and
+            # after a chart version bump (it hashes the scripts, not the labels).
+            $sums = { param($r) foreach ($n in 't-zabbix-server', 't-zabbix-web') { (Get-Manifest $r.Docs 'Deployment' $n).spec.template.metadata.annotations['checksum/scripts'] } }
+            $want = (& $sums $Default) -join ','
+            $want | Should -Match '^[0-9a-f]{64},[0-9a-f]{64}$'
+            (& $sums $Na) -join ',' | Should -Be $want
+            $copy = Join-Path $TestDrive 'chart-bumped'
+            Copy-Item -Recurse $Chart $copy
+            (Get-Content "$copy/Chart.yaml") -replace '^version: .*', 'version: 99.0.0' | Set-Content "$copy/Chart.yaml"
+            Add-Content "$copy/files/node-agent-setup.sh" '# changed'
+            $out = helm template t $copy 2>&1
+            $LASTEXITCODE | Should -Be 0 -Because (Join-Output $out)
+            (& $sums ([pscustomobject]@{ Docs = (ConvertFrom-HelmYaml (Join-Output $out)) })) -join ',' | Should -Be $want
+            Add-Content "$copy/files/web-config.sh" '# changed'
+            $out = helm template t $copy 2>&1
+            (& $sums ([pscustomobject]@{ Docs = (ConvertFrom-HelmYaml (Join-Output $out)) })) -join ',' | Should -Not -Be $want
+        }
+
+        It 'uses psk.existingSecret instead of generating one' {
+            $r = Get-Rendered ($NaOn + 'nodeAgent.psk.existingSecret=my-psk')
+            $r.Text | Should -Not -Match 't-zabbix-node-agent-psk'
+            $ds = Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent'
+            ($ds.spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret.secretName | Should -Be 'my-psk'
+            ((Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup').spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret.secretName | Should -Be 'my-psk'
+        }
+
+        It 'runs unencrypted with psk.enabled=false' {
+            $r = Get-Rendered ($NaOn + 'nodeAgent.psk.enabled=false')
+            $r.Text | Should -Not -Match 'node-agent-psk|ZBX_TLS'
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup').Env['ZBX_PSK'] | Should -Be 'false'
+        }
+
+        It 'configures Zabbix in a post-install/post-upgrade hook Job' {
+            $NaJob.metadata.annotations['helm.sh/hook'] | Should -Be 'post-install,post-upgrade'
+            $NaJob.metadata.annotations['helm.sh/hook-delete-policy'] | Should -Be 'before-hook-creation,hook-succeeded'
+            $NaJob.spec.backoffLimit | Should -Be '2'
+            # Hooks survive helm uninstall: a failed Job goes after a day.
+            $NaJob.spec.ttlSecondsAfterFinished | Should -Be '86400'
+            $s = $NaJob.spec.template.spec
+            $s.restartPolicy | Should -Be 'Never'
+            $s.automountServiceAccountToken | Should -Be 'false'
+            $c = Get-ContainerSpec $NaJob 'setup'
+            $c.Image | Should -Match '^docker\.io/curlimages/curl:[0-9.]+@sha256:[0-9a-f]{64}$'
+            $c.Env['ZBX_API_URL'] | Should -Be 'http://t-zabbix-web.default.svc:80/api_jsonrpc.php'
+            $c.Env['ZBX_GROUP'] | Should -Be '"Kubernetes nodes"'
+            $c.Env['ZBX_METADATA'] | Should -Be '"k8s-node"'
+            $c.Env['ZBX_ACTION_NAME'] | Should -Be '"k8s node agents (t)"'
+            $c.Env['ZBX_TEMPLATES'] | Should -Be '"Linux by Zabbix agent active"'
+            ($s.volumes | Where-Object { $_.name -eq 'admin' }).secret.secretName | Should -Be 't-zabbix-admin'
+            $r = Get-Rendered ($NaOn + @('nodeAgent.templates={A "quoted" one,B\\back}', 'nodeAgent.hostGroup=Nodes/k8s'))
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env['ZBX_TEMPLATES'] | Should -Be "`"A \`"quoted\`" one`"`n`"B\\back`""
+            $c.Env['ZBX_GROUP'] | Should -Be '"Nodes/k8s"'
+            # Non-string values stay JSON strings (--set turns true, 123, 1.5 into other types).
+            $r = Get-Rendered ($NaOn + @('nodeAgent.hostGroup=true', 'nodeAgent.hostMetadata=123', 'nodeAgent.templates={1.5}'))
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env['ZBX_GROUP'] | Should -Be '"true"'
+            $c.Env['ZBX_METADATA'] | Should -Be '"123"'
+            $c.Env['ZBX_TEMPLATES'] | Should -Be '"1.5"'
+            $c = Get-ContainerSpec (Get-Manifest (Get-Rendered ($NaOn + 'admin.setPassword=false', 'admin.existingSecret=adm', 'admin.passwordKey=pw')).Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            ($c.Container.volumeMounts | Where-Object { $_.name -eq 'admin' }).mountPath | Should -Be '/run/secrets/zabbix-admin'
+        }
+
+        It 'uses an API token instead of the Admin login with autoregistration.apiTokenSecret' {
+            $c = Get-ContainerSpec $NaJob 'setup'
+            $c.Env.Contains('ZBX_API_TOKEN_FILE') | Should -BeFalse
+            $r = Get-Rendered ($NaOn + @('nodeAgent.autoregistration.apiTokenSecret.name=zbx-token', 'nodeAgent.autoregistration.apiTokenSecret.key=tok',
+                'admin.setPassword=false'))   # no admin Secret needed
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $job = Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup'
+            $c = Get-ContainerSpec $job 'setup'
+            $c.Env['ZBX_API_TOKEN_FILE'] | Should -Be '/run/secrets/zabbix-api/token'
+            $v = $job.spec.template.spec.volumes | Where-Object { $_.name -eq 'api-token' }
+            $v.secret.secretName | Should -Be 'zbx-token'
+            "$($v.secret.items[0].key)=$($v.secret.items[0].path)" | Should -Be 'tok=token'
+            ($c.Container.volumeMounts | Where-Object { $_.name -eq 'api-token' }).mountPath | Should -Be '/run/secrets/zabbix-api'
+            @($job.spec.template.spec.volumes | Where-Object { $_.name -eq 'admin' }).Count | Should -Be 0
+            # The NetworkPolicies are the same as with the Admin login.
+            (Get-Doc $r.Text 'NetworkPolicy' 't-zabbix-node-agent-setup') | Should -Be (Get-Doc $Na.Text 'NetworkPolicy' 't-zabbix-node-agent-setup')
+        }
+
+        It 'keeps every pod but the node agents restricted' {
+            $r = Get-Rendered ($NaOn + @('javaGateway.enabled=true', 'snmptraps.enabled=true'))
+            $pods = $r.Docs | Where-Object { $_.kind -in 'Deployment', 'Job' }
+            @($pods).Count | Should -Be 4
+            foreach ($w in $pods) {
+                $s = $w.spec.template.spec
+                $s.Contains('hostNetwork') -or $s.Contains('hostPID') | Should -BeFalse -Because $w.metadata.name
+                @($s.volumes | Where-Object { $_.Contains('hostPath') }).Count | Should -Be 0
+                $s.securityContext.runAsNonRoot | Should -Be 'true'
+                $s.securityContext.seccompProfile.type | Should -Be 'RuntimeDefault'
+                foreach ($c in Get-PodContainers $w) {
+                    $c.securityContext.capabilities.drop | Should -Contain 'ALL' -Because $c.name
+                    $c.securityContext.allowPrivilegeEscalation | Should -Be 'false' -Because $c.name
+                }
+            }
+        }
+
+        It 'lets the nodes in to the trapper (ipBlock) and the setup Job to the API only' {
+            $srv = Get-Doc $Na.Text 'NetworkPolicy' 't-zabbix-server'
+            $srv | Should -Match '(?s)port: 10051.*ipBlock:\s+cidr: "10\.0\.0\.0/24"\s+- ipBlock:\s+cidr: "10\.0\.1\.0/24"'
+            $web = Get-Doc $Na.Text 'NetworkPolicy' 't-zabbix-web'
+            $web | Should -Match '(?s)port: 8080.*component: "node-agent-setup"'
+            $job = Get-Manifest $Na.Docs 'NetworkPolicy' 't-zabbix-node-agent-setup'
+            @($job.spec.policyTypes) -join ',' | Should -Be 'Ingress,Egress'
+            $job.spec.Contains('ingress') | Should -BeFalse
+            $job.spec.egress[0].to[0].podSelector.matchLabels['app.kubernetes.io/component'] | Should -Be 'web'
+            $job.spec.egress[0].ports[0].port | Should -Be '8080'
+            (Get-Doc (Get-Rendered @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={fd00::/64}')).Text 'NetworkPolicy' 't-zabbix-server') | Should -Match 'cidr: "fd00::/64"'
+            $r = Get-Rendered @('nodeAgent.enabled=true', 'networkPolicy.enabled=false')
+            $r.ExitCode | Should -Be 0 -Because $r.Text   # nodeCidrs only needed with the policy
+            $r.Text | Should -Not -Match 'kind: NetworkPolicy'
+        }
+
+        It 'sends to a remote server without the hook, the PSK Secret or nodeCidrs (<Why>)' -ForEach @(
+            @{ Why = 'PSK from existingSecret'; Set = @('nodeAgent.psk.existingSecret=remote-psk'); Tls = $true }
+            @{ Why = 'unencrypted, chosen'; Set = @('nodeAgent.psk.enabled=false'); Tls = $false }
+        ) {
+            $r = Get-Rendered (@('nodeAgent.enabled=true', 'nodeAgent.serverActive=zabbix.example.net:10051') + $Set)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NonScripts $r.Text | Should -Not -Match 'helm\.sh/hook|node-agent-setup|node-agent-psk|ipBlock'
+            $a = Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent'
+            $a.Env['ZBX_SERVER_HOST'] | Should -Be 'zabbix.example.net:10051'
+            if ($Tls) {
+                $a.Env['ZBX_TLSCONNECT'] | Should -Be 'psk'
+                ((Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret.secretName | Should -Be 'remote-psk'
+            } else {
+                $a.Env.Contains('ZBX_TLSCONNECT') | Should -BeFalse
+            }
+        }
+
+        It 'renders no Job with nodeAgent.setup.enabled=false' {
+            $r = Get-Rendered ($NaOn + 'nodeAgent.setup.enabled=false')
+            Get-NonScripts $r.Text | Should -Not -Match 'helm\.sh/hook|node-agent-setup'
+            $r.Text | Should -Match 'kind: DaemonSet'
+        }
+
+        It 'refuses <Why>' -ForEach @(
+            @{ Set = @('nodeAgent.enabled=true'); Why = 'nodeAgent.nodeCidrs is required with networkPolicy.enabled' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=zbx.example.net'); Why = 'choose how they authenticate' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'admin.setPassword=false'); Why = 'nodeAgent.setup needs credentials for the Zabbix API' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.autoregistration.apiTokenSecret.name=t', 'nodeAgent.autoregistration.apiTokenSecret.key='); Why = 'apiTokenSecret.key must not be empty' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.autoregistration.apiTokenSecret=t'); Why = 'apiTokenSecret must be a map' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs[0]='); Why = 'nodeAgent.nodeCidrs: "" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24,10.0.1.0}'); Why = 'nodeAgent.nodeCidrs: "10.0.1.0" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs=10.0.0.0/24'); Why = 'nodeAgent.nodeCidrs must be a list' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/33}'); Why = 'nodeAgent.nodeCidrs: "10\.0\.0\.0/33" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={999.1.1.1/8}'); Why = 'nodeAgent.nodeCidrs: "999\.1\.1\.1/8" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.256.0/24}'); Why = 'nodeAgent.nodeCidrs: "10\.0\.256\.0/24" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={fd00::/129}'); Why = 'nodeAgent.nodeCidrs: "fd00::/129" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'securityContext.runAsUser=1997'); Why = 'securityContext\.runAsUser is applied to every container, the node agents'' included, and would override nodeAgent\.podSecurityContext\.runAsUser' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false', 'securityContext.runAsGroup=1995'); Why = 'securityContext\.runAsGroup is applied to every container' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.setup.backoffLimit=null'); Why = 'backoffLimit must be a whole number from 0 to 3 \(got <nil>\)' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.setup.backoffLimit=4'); Why = 'backoffLimit must be a whole number from 0 to 3 \(got 4\)' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.hostMetadata='); Why = 'hostMetadata must not be empty' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.templates=x'); Why = 'templates must be a list' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.podSecurityContext.runAsUser=1997'); Why = 'nodeAgent\.podSecurityContext\.runAsUser \(1997\) must differ from podSecurityContext\.runAsUser' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.podSecurityContext.runAsGroup=70'); Why = 'runAsGroup \(70\) must differ from postgresqlPodSecurityContext\.runAsGroup' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'podSecurityContext.runAsGroup=10050'); Why = 'runAsGroup \(10050\) must differ from podSecurityContext\.runAsGroup' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.podSecurityContext=null'); Why = 'runAsUser must be set to a non-zero id' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.podSecurityContext.runAsGroup=0'); Why = 'runAsGroup must be set to a non-zero id' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.setup=null'); Why = 'nodeAgent\.setup must be a map' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.psk=null'); Why = 'nodeAgent\.psk must be a map' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk=null'); Why = 'nodeAgent\.psk must be a map' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.denyKeys=x'); Why = 'denyKeys must be a list' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.extraEnv[0].name=ZBX_DENYKEY_0', 'nodeAgent.extraEnv[0].value=x[*]'); Why = 'extraEnv: ZBX_DENYKEY_0 is not allowed: put the item keys to refuse in nodeAgent\.denyKeys' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.extraEnv[0].name=ZBX_DENYKEY', 'nodeAgent.extraEnv[0].value=x[*]'); Why = 'extraEnv: ZBX_DENYKEY is not allowed' }
+        ) {
+            $r = Get-Rendered $Set
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match $Why
+        }
+
+        It 'accepts IPv4 and IPv6 CIDRs with valid prefixes in nodeCidrs' {
+            $r = Get-Rendered @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={0.0.0.0/0,10.0.0.0/32,255.255.255.255/32,172.18.0.0/16,fd00::/64,::/0,fd00::1/128}')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $np = Get-Doc $r.Text 'NetworkPolicy' 't-zabbix-server'
+            foreach ($c in '0.0.0.0/0', '10.0.0.0/32', '255.255.255.255/32', '172.18.0.0/16', 'fd00::/64', '::/0', 'fd00::1/128') {
+                $np | Should -Match ([regex]::Escape("cidr: `"$c`""))
+            }
+        }
+
+        It 'keeps container runAsUser/runAsGroup out of securityContext only with the node agents on' {
+            # Chart-wide container ids would override the agents' own (pod-level) ids; without node
+            # agents the setting stays the user's business.
+            $r = Get-Rendered @('securityContext.runAsUser=1997', 'securityContext.runAsGroup=1995')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $r = Get-Rendered ($NaOn + @('securityContext.runAsNonRoot=true'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            foreach ($n in 'agent', 'agent-config') {
+                $c = (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') $n).Container.securityContext
+                $c.Contains('runAsUser') | Should -BeFalse -Because $n
+                $c.Contains('runAsGroup') | Should -BeFalse -Because $n
+            }
+        }
+
+        It 'renders with nodeAgent.setup or nodeAgent.psk null while the node agents are off' {
+            $r = Get-Rendered @('nodeAgent.setup=null', 'nodeAgent.psk=null')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+        }
+
+        It 'renders no null values' {
+            foreach ($set in @($NaOn, ($NaOn + 'nodeAgent.psk.enabled=false'), ($NaOn + 'nodeAgent.autoregistration.apiTokenSecret.name=tok'),
+                    @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false'))) {
+                $r = Get-Rendered $set
+                $r.ExitCode | Should -Be 0 -Because $r.Text
+                Get-NullKeys $r.Text | Should -BeNullOrEmpty -Because ($set -join ' ')
+            }
+        }
+
+        It 'says in the notes what it created and what the namespace needs (<Why>)' -ForEach @(
+            @{ Why = 'in-cluster'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}')
+               Match = @('privileged', 'n-zabbix-node-agent', 'Kubernetes nodes', 'host\.get', 'signed in as Admin', 'put the new one in the Secret too',
+                   'logs -l app\.kubernetes\.io/instance=n,app\.kubernetes\.io/component=node-agent -c agent --prefix') }
+            @{ Why = 'in-cluster, API token'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.autoregistration.apiTokenSecret.name=zbx-token')
+               Match = @('with the API token\s+from the Secret zbx-token', 'Change it in the UI') }
+            @{ Why = 'remote, unencrypted'; Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false'); Match = @('privileged', 'unencrypted', 'remote') }
+        ) {
+            $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default')
+            foreach ($s in $Set) { $a += @('--set', $s) }
+            $out = Join-Output (helm @a 2>&1)
+            foreach ($m in $Match) { $out | Should -Match $m }
+        }
+    }
+
     It 'renders the bundled database mode' {
         $Default.Text | Should -Match '(?m)^  name: t-zabbix-postgresql$'
         $db = Get-ContainerSpec (Get-Manifest $Default.Docs 'Deployment' 't-zabbix-server') 'db'
@@ -1942,6 +3940,1022 @@ Describe 'Chart' {
         $r.Text | Should -Not -Match 't-zabbix-admin'
     }
 
+    Context 'remote mode and Kubernetes monitoring' {
+        BeforeAll {
+            $script:RmOn = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1',
+                'proxy.enabled=true', 'proxy.serverAddress=zabbix.example.net', 'proxy.hostname=c1-proxy')
+            $script:RmR = Get-Rendered $RmOn
+            $script:RmDep = Get-Manifest $RmR.Docs 'Deployment' 't-zabbix-proxy'
+            $script:RmProxyC = Get-ContainerSpec $RmDep 'proxy'
+            $script:RmApi = @('nodeAgent.autoregistration.apiUrl=https://zabbix.example.net/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=central-token')
+            # Every rendered object as "Kind name".
+            function Get-Objects($R) { @($R.Docs | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.kind } | ForEach-Object { "$($_.kind) $($_.metadata.name)" } | Sort-Object) }
+            # The rendered text with generated values (passwords, PSKs, their checksums) and the
+            # chart version label masked.
+            # -NoSetupScript: without the node agents' setup script ConfigMap (its text changed
+            # since: remote mode, the PSK identity record, the CA file, the exact metadata match).
+            # -ListNodes: without the ClusterRole's comments and its "list nodes" rule (added for
+            # the PVC usage template). The scripts' ConfigMaps of the register Job too (it and
+            # the setup Job source the shared API client since).
+            function Get-Masked([string]$Text, [switch]$NoSetupScript, [switch]$ListNodes) {
+                if ($NoSetupScript) {
+                    $Text = (($Text -split "`n---`n") | Where-Object { $_ -notmatch '(?s)kind: ConfigMap.*(node-agent-setup|proxy-register)\.sh: \|' }) -join "`n---`n"
+                }
+                if ($ListNodes) {
+                    $Text = (($Text -split "`n---`n") | ForEach-Object {
+                        if ($_ -match 'kind: ClusterRole\n') {
+                            (($_ -replace '(?m)^  - apiGroups: \[""\]\n    resources: \[nodes\]\n    verbs: \[list\]\n', '') -split "`n" | Where-Object { $_ -notmatch '^#' }) -join "`n"
+                        } else { $_ }
+                    }) -join "`n---`n"
+                }
+                ($Text -split "`r?`n" | Where-Object { $_ -notmatch '^\s+helm\.sh/chart: "zabbix-[0-9.]+"$' } |
+                    ForEach-Object { $_ -replace '^(\s+(password|psk|identity)): .*', '$1: X' -replace '(checksum/psk): .*', '$1: X' }) -join "`n"
+            }
+        }
+
+        It 'renders the same as $env:ZABBIX_BASE_REF, apart from the chart version label (<Why>)' -ForEach @(
+            @{ Why = 'defaults'; Set = @() }
+            @{ Why = 'StatefulSet, Java gateway, SNMP traps'; Set = @('workload.kind=StatefulSet', 'javaGateway.enabled=true', 'snmptraps.enabled=true') }
+            @{ Why = 'external database, no NetworkPolicy'; Set = @('database.mode=external', 'database.external.existingSecret=s', 'networkPolicy.enabled=false') }
+            @{ Why = 'node agents to a remote server'; Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.existingSecret=p') }
+            @{ Why = 'node agents with the in-cluster server and setup Job, without its script'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}'); NoSetupScript = $true }
+            @{ Why = 'Kubernetes monitoring, without the ClusterRole''s list nodes'; Set = @('kubernetesMonitoring.enabled=true'); ListNodes = $true }
+            @{ Why = 'remote mode with every Job, without their scripts and list nodes'; Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1',
+                'proxy.enabled=true', 'proxy.serverAddress=z.example', 'proxy.hostname=c1-proxy', 'kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true',
+                'nodeAgent.autoregistration.apiUrl=https://z.example/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=tok',
+                'nodeAgent.enabled=true', 'nodeAgent.psk.existingSecret=p', 'nodeAgent.nodeCidrs={10.0.0.0/24}'); NoSetupScript = $true; ListNodes = $true }
+        ) {
+            # The chart as of $env:ZABBIX_BASE_REF (opt-in: see .NOTES at the top).
+            $ref = $env:ZABBIX_BASE_REF
+            if (-not $ref) { Set-ItResult -Skipped -Because 'set $env:ZABBIX_BASE_REF to a git ref to compare the renders with that commit''s chart'; return }
+            $base = Join-Path $TestDrive "base-$($ref -replace '[^A-Za-z0-9._-]', '_')"
+            if (-not (Test-Path $base)) {
+                git -C $Root rev-parse --verify -q "$ref^{commit}" 2>$null | Out-Null
+                # Asked for, so a ref git can't find fails the test (rather than skipping it).
+                $LASTEXITCODE | Should -Be 0 -Because "git can't find ZABBIX_BASE_REF $ref"
+                New-Item -ItemType Directory -Path $base | Out-Null
+                # The chart's path in the commit: under this directory's prefix, or at the top.
+                $prefix = (Join-Output (git -C $Root rev-parse --show-prefix)).Trim()
+                git -C $Root cat-file -e "${ref}:${prefix}chart/Chart.yaml" 2>$null
+                if ($LASTEXITCODE -ne 0) { $prefix = '' }
+                # (From the top of the repository: in a subdirectory, git archive only takes that one.)
+                $top = (Join-Output (git -C $Root rev-parse --show-toplevel)).Trim()
+                git -C $top archive --format=tar --prefix=chart/ "${ref}:${prefix}chart" | tar -x -C $base
+                Assert-Native 'git archive'
+            }
+            $a = @('template', 't', "$base/chart"); foreach ($s in $Set) { $a += @('--set', $s) }
+            $old = Join-Output (helm @a 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $old
+            $new = Get-Rendered $Set
+            $new.ExitCode | Should -Be 0 -Because $new.Text
+            if ($NoSetupScript) {
+                # The script's ConfigMap is there in both, and only it is left out.
+                $old | Should -Match 'node-agent-setup\.sh: \|'
+                $new.Text | Should -Match 'node-agent-setup\.sh: \|'
+                $new.Text | Should -Match 'kind: Job'
+            }
+            if ($ListNodes) { $new.Text | Should -Match 'resources: \[nodes\]\n    verbs: \[list\]' }
+            Get-Masked $new.Text -NoSetupScript:$NoSetupScript -ListNodes:$ListNodes | Should -BeExactly (Get-Masked $old -NoSetupScript:$NoSetupScript -ListNodes:$ListNodes)
+        }
+
+        It 'renders no proxy, RBAC or Kubernetes token by default' {
+            $Default.Text | Should -Not -Match 'proxy|ClusterRole|service-account-token'
+        }
+
+        It 'renders only the proxy, its Service, PSK Secret and NetworkPolicy in remote mode' {
+            $RmR.ExitCode | Should -Be 0 -Because $RmR.Text
+            (Get-Objects $RmR) -join ', ' | Should -Be 'Deployment t-zabbix-proxy, NetworkPolicy t-zabbix-proxy, Secret t-zabbix-proxy-psk, Service t-zabbix-proxy, ServiceAccount t-zabbix'
+            Get-NullKeys $RmR.Text | Should -BeNullOrEmpty
+        }
+
+        It 'runs the proxy active, pinned, towards the central server' {
+            $RmProxyC.Image | Should -Be 'docker.io/zabbix/zabbix-proxy-sqlite3:alpine-8.0.0@sha256:7be029140ccdb35da8cdd64e1f0156d93d85b59e7980232454f12d3199122800'
+            $e = $RmProxyC.Env
+            $e['ZBX_PROXYMODE'] | Should -Be '0'
+            $e['ZBX_SERVER_HOST'] | Should -Be 'zabbix.example.net:10051'
+            $e['ZBX_HOSTNAME'] | Should -Be 'c1-proxy'
+            $e['ZBX_PROXYCONFIGFREQUENCY'] | Should -Be '10'
+            $e['ZBX_DATASENDERFREQUENCY'] | Should -Be '1'
+            $e['ZBX_CACHESIZE'] | Should -Be '32M'
+            $e['ZBX_STARTPOLLERS'] | Should -Be '5'
+            $e['ZBX_STARTHTTPPOLLERS'] | Should -Be '1'
+            $e['ZBX_TLSCONNECT'] | Should -Be 'psk'
+            $e['ZBX_TLSACCEPT'] | Should -Be 'psk'
+            $e['ZBX_TLSPSKFILE'] | Should -Be '/run/secrets/zabbix-proxy/psk'
+            $RmProxyC.Container.command -join ' ' | Should -Match 'ZBX_TLSPSKIDENTITY=\$\(cat /run/secrets/zabbix-proxy/identity\)'
+            $p = $RmDep.spec.template.spec.containers[0]
+            foreach ($k in 'startupProbe', 'readinessProbe', 'livenessProbe') { $p[$k].tcpSocket.port | Should -Be 'trapper' -Because $k }
+            $RmDep.spec.replicas | Should -Be '1'
+            $RmDep.spec.strategy.type | Should -Be 'Recreate'
+            $s = Get-Manifest $RmR.Docs 'Service' 't-zabbix-proxy'
+            $s.spec.type | Should -Be 'ClusterIP'
+            $s.spec.ports[0].port | Should -Be '10051'
+            $r = Get-Rendered ($RmOn + @('proxy.serverAddress=fd00::10', 'proxy.serverPort=31051', 'proxy.cacheSize=64M', 'proxy.startHTTPAgentPollers=3', 'proxy.extraEnv[0].name=ZBX_DEBUGLEVEL', 'proxy.extraEnv[0].value=4'))
+            $e = (Get-ContainerSpec (Get-Manifest $r.Docs 'Deployment' 't-zabbix-proxy') 'proxy').Env
+            $e['ZBX_SERVER_HOST'] | Should -Be '[fd00::10]:31051'
+            $e['ZBX_CACHESIZE'] | Should -Be '64M'
+            $e['ZBX_STARTHTTPAGENTPOLLERS'] | Should -Be '3'
+            $e['ZBX_DEBUGLEVEL'] | Should -Be '4'
+        }
+
+        It 'keeps the proxy pod restricted: non-root, read-only, no capabilities, no token' {
+            $s = $RmDep.spec.template.spec
+            $s.securityContext.runAsNonRoot | Should -Be 'true'
+            $s.securityContext.runAsUser | Should -Be '1997'
+            $s.securityContext.seccompProfile.type | Should -Be 'RuntimeDefault'
+            $s.automountServiceAccountToken | Should -Be 'false'
+            $c = $s.containers[0]
+            $c.securityContext.readOnlyRootFilesystem | Should -Be 'true'
+            $c.securityContext.allowPrivilegeEscalation | Should -Be 'false'
+            $c.securityContext.capabilities.drop | Should -Contain 'ALL'
+            @($s.volumes | Where-Object { $_.Contains('hostPath') }).Count | Should -Be 0
+            ($s.volumes | Where-Object { $_.name -eq 'data' }).emptyDir.sizeLimit | Should -Be '2Gi'
+        }
+
+        It 'puts the SQLite database on a claim with proxy.persistence (<Kind>)' -ForEach @(
+            @{ Kind = 'Deployment' }, @{ Kind = 'StatefulSet' }, @{ Kind = 'Singleton' }
+        ) {
+            $r = Get-Rendered ($RmOn + @("workload.kind=$Kind", 'proxy.persistence.enabled=true', 'proxy.persistence.size=5Gi'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty
+            $w = Get-Manifest $r.Docs $Kind 't-zabbix-proxy'
+            switch ($Kind) {
+                'Deployment' {
+                    (Get-Manifest $r.Docs 'PersistentVolumeClaim' 't-zabbix-proxy-data').spec.resources.requests.storage | Should -Be '5Gi'
+                    ($w.spec.template.spec.volumes | Where-Object { $_.name -eq 'data' }).persistentVolumeClaim.claimName | Should -Be 't-zabbix-proxy-data'
+                }
+                'StatefulSet' {
+                    $w.spec.volumeClaimTemplates[0].spec.resources.requests.storage | Should -Be '5Gi'
+                    (Get-Manifest $r.Docs 'Service' 't-zabbix-proxy-headless').spec.clusterIP | Should -Be 'None'
+                }
+                'Singleton' { $r.Text | Should -Match 'mountPath: /var/lib/zabbix/db_data' }
+            }
+        }
+
+        It 'uses an existing PSK Secret, or none with proxy.psk.enabled=false' {
+            $r = Get-Rendered ($RmOn + 'proxy.psk.existingSecret=my-proxy-psk')
+            (Get-Objects $r) | Should -Not -Contain 'Secret t-zabbix-proxy-psk'
+            ((Get-Manifest $r.Docs 'Deployment' 't-zabbix-proxy').spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret.secretName | Should -Be 'my-proxy-psk'
+            $r = Get-Rendered ($RmOn + 'proxy.psk.enabled=false')
+            (Get-Objects $r) | Should -Not -Contain 'Secret t-zabbix-proxy-psk'
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Deployment' 't-zabbix-proxy') 'proxy'
+            $c.Env.Keys -join ',' | Should -Not -Match 'ZBX_TLS'
+            $c.Container.Contains('command') | Should -BeFalse
+        }
+
+        It 'generates the proxy PSK once per render: identity = proxy name, 32-byte hex key, kept' {
+            $d = Get-SecretData $RmR.Docs 't-zabbix-proxy-psk'
+            $d['identity'] | Should -Be 'c1-proxy'
+            $d['psk'] | Should -Match '^[0-9a-f]{64}$'
+            $sec = Get-Manifest $RmR.Docs 'Secret' 't-zabbix-proxy-psk'
+            $sec.metadata.annotations['helm.sh/resource-policy'] | Should -Be 'keep'
+            $RmDep.spec.template.metadata.annotations['checksum/psk'] | Should -Match '^[0-9a-f]{64}$'
+        }
+
+        It 'lets agents in and the proxy out (NetworkPolicy)' {
+            $np = Get-Manifest $RmR.Docs 'NetworkPolicy' 't-zabbix-proxy'
+            $np.spec.ingress[0].ports[0].port | Should -Be '10051'
+            $np.spec.ingress[0].from[0].Contains('podSelector') | Should -BeTrue
+            $np.spec.egress[0].ports[0].port | Should -Be '10051'
+            $np.spec.egress[0].Contains('to') | Should -BeFalse
+            $ports = @($np.spec.egress | ForEach-Object { $_.ports } | ForEach-Object { "$($_.port)/$($_.protocol)" })
+            $ports | Should -Contain '10050/TCP'
+            $ports | Should -Contain '161/UDP'
+            $ports | Should -Not -Contain '6443/TCP'
+            $r = Get-Rendered ($RmOn + @('kubernetesMonitoring.enabled=true', 'proxy.serverEgress[0].ipBlock.cidr=203.0.113.10/32', 'nodeAgent.enabled=true',
+                'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.enabled=false'))
+            $np = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-proxy'
+            $np.spec.ingress[1].from[0].ipBlock.cidr | Should -Be '10.0.0.0/24'
+            $np.spec.egress[0].to[0].ipBlock.cidr | Should -Be '203.0.113.10/32'
+            $ports = @($np.spec.egress | ForEach-Object { $_.ports } | ForEach-Object { "$($_.port)/$($_.protocol)" })
+            foreach ($p in '443/TCP', '6443/TCP', '8080/TCP', '9100/TCP') { $ports | Should -Contain $p }
+            $r = Get-Rendered ($RmOn + @('kubernetesMonitoring.enabled=true', 'proxy.egress[0].ports[0].port=12345'))
+            $ports = @((Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-proxy').spec.egress | ForEach-Object { $_.ports } | ForEach-Object { "$($_.port)" })
+            $ports | Should -Contain '12345'
+            $ports | Should -Not -Contain '10050'
+            $ports | Should -Not -Contain '6443'
+        }
+
+        It 'gives the Kubernetes template exactly the access it needs (<Why>)' -ForEach @(
+            @{ Why = 'full mode'; Set = @('kubernetesMonitoring.enabled=true'); NodeProxy = $true }
+            @{ Why = 'remote mode, without nodes/proxy'; Remote = $true; Set = @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.nodeProxy=false'); NodeProxy = $false }
+        ) {
+            $r = Get-Rendered ($(if ($Remote) { $RmOn } else { @() }) + $Set)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty
+            $sa = Get-Manifest $r.Docs 'ServiceAccount' 't-zabbix-kubernetes'
+            $sa.automountServiceAccountToken | Should -Be 'false'
+            $tok = Get-Manifest $r.Docs 'Secret' 't-zabbix-kubernetes-token'
+            $tok.type | Should -Be 'kubernetes.io/service-account-token'
+            $tok.metadata.annotations['kubernetes.io/service-account.name'] | Should -Be 't-zabbix-kubernetes'
+            $cr = Get-Manifest $r.Docs 'ClusterRole' 'default-t-zabbix-kubernetes'
+            $rules = @($cr.rules | ForEach-Object { "$((@($_.resources) + @($_.nonResourceURLs) | Where-Object { $_ }) -join '+'):$(@($_.verbs) -join '+')" })
+            # list nodes: for the PVC usage template (kubernetesMonitoring.templates).
+            $want = @('endpoints:list', 'nodes:list') + $(if ($NodeProxy) { @('nodes/proxy:get') } else { @() }) + @('/livez+/readyz:get')
+            $rules -join ' ' | Should -Be ($want -join ' ')
+            $b = Get-Manifest $r.Docs 'ClusterRoleBinding' 'default-t-zabbix-kubernetes'
+            $b.roleRef.name | Should -Be 'default-t-zabbix-kubernetes'
+            $b.subjects[0].name | Should -Be 't-zabbix-kubernetes'
+            $b.subjects[0].namespace | Should -Be 'default'
+            if (-not $Remote) {
+                $ports = @((Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-server').spec.egress | ForEach-Object { $_.ports } | ForEach-Object { "$($_.port)" })
+                foreach ($p in '443', '6443', '8080', '9100') { $ports | Should -Contain $p }
+            }
+        }
+
+        It 'sends the Kubernetes token only to kubernetesMonitoring''s peers (<Why>)' -ForEach @(
+            @{ Why = 'full mode, the server'; Np = 't-zabbix-server' }
+            @{ Why = 'remote mode, the proxy'; Remote = $true; Np = 't-zabbix-proxy' }
+        ) {
+            # The egress rules with this port.
+            function Get-Rule($R, [string]$Port) {
+                @((Get-Manifest $R.Docs 'NetworkPolicy' $Np).spec.egress | Where-Object { @($_.ports | ForEach-Object { "$($_.port)" }) -contains $Port })
+            }
+            $on = $(if ($Remote) { $RmOn } else { @() }) + @('kubernetesMonitoring.enabled=true')
+            # Default: any address, so it works out of the box.
+            $r = Get-Rendered $on
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            foreach ($port in '443', '6443', '8080', '9100') {
+                $rule = @(Get-Rule $r $port)
+                $rule.Count | Should -Be 1 -Because $port
+                $rule[0].Contains('to') | Should -BeFalse -Because $port
+            }
+            $r = Get-Rendered ($on + @('kubernetesMonitoring.stateMetricsPeers[0].namespaceSelector.matchLabels.team=monitoring',
+                'kubernetesMonitoring.stateMetricsPeers[0].podSelector.matchLabels.app=ksm', 'kubernetesMonitoring.nodeExporterPeers[0].ipBlock.cidr=10.0.0.0/24',
+                'kubernetesMonitoring.apiServerPeers[0].ipBlock.cidr=10.0.0.10/32'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty
+            $ksm = @(Get-Rule $r '8080')
+            $ksm.Count | Should -Be 1
+            @($ksm[0].ports).Count | Should -Be 1
+            $ksm[0].to[0].namespaceSelector.matchLabels.team | Should -Be 'monitoring'
+            $ksm[0].to[0].podSelector.matchLabels.app | Should -Be 'ksm'
+            @(Get-Rule $r '9100')[0].to[0].ipBlock.cidr | Should -Be '10.0.0.0/24'
+            $api = @(Get-Rule $r '6443')
+            $api[0].to[0].ipBlock.cidr | Should -Be '10.0.0.10/32'
+            @($api[0].ports | ForEach-Object { "$($_.port)" }) -join ',' | Should -Be '443,6443'
+        }
+
+        It 'warns in the notes that the Kubernetes token goes to any kube-state-metrics endpoint until stateMetricsPeers is set (<Why>)' -ForEach @(
+            @{ Why = 'full mode'; Set = @('kubernetesMonitoring.enabled=true'); Warn = $true; Match = 'Narrow where the server may connect' }
+            @{ Why = 'remote mode'; Remote = $true; Set = @('kubernetesMonitoring.enabled=true'); Warn = $true; Match = 'Narrow where the proxy may connect' }
+            @{ Why = 'peers set'; Set = @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.stateMetricsPeers[0].podSelector.matchLabels.app=ksm'); Warn = $false }
+        ) {
+            $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default')
+            foreach ($s in $(if ($Remote) { $RmOn } else { @() }) + $Set) { $a += @('--set', $s) }
+            $out = Join-Output (helm @a 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $notes = $out.Substring($out.IndexOf('NOTES:'))
+            if ($Warn) {
+                $notes | Should -Match 'WARNING: the template sends the token to the kube-state-metrics endpoint it finds by name'
+                $notes | Should -Match $Match
+                $notes | Should -Match 'namespaceSelector: \{ matchLabels: \{ kubernetes\.io/metadata\.name: monitoring \} \}'
+                $notes | Should -Match 'podSelector: \{ matchLabels: \{ app\.kubernetes\.io/name: kube-state-metrics \} \}'
+                $notes | Should -Match 'kubernetesMonitoring\.nodeProxy=false'
+            } else {
+                $notes | Should -Not -Match 'WARNING: the template sends the token'
+            }
+        }
+
+        It 'says in the notes that Kubernetes monitoring without a proxy needs a proxy in the cluster' {
+            $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default')
+            foreach ($s in @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'kubernetesMonitoring.enabled=true')) { $a += @('--set', $s) }
+            $out = Join-Output (helm @a 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $notes = $out.Substring($out.IndexOf('NOTES:'))
+            $notes | Should -Match 'This release runs no proxy: the cluster''s host must be monitored by a Zabbix proxy that runs inside\s+this cluster'
+            $notes | Should -Not -Match 'monitored by server'
+            $notes | Should -Match 'monitored by that proxy'
+        }
+
+        It 'matches only its own node agents with clusterName in full mode (central server of remote clusters)' {
+            $na = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}')
+            $r = Get-Rendered ($na + @('clusterName=prod.eu'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent').Env['ZBX_METADATA'] | Should -Be 'k8s-node prod.eu'
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env['ZBX_METADATA'] | Should -Be '"k8s-node prod.eu"'
+            # A JSON string with a regular expression: exactly this metadata (the dot escaped), so
+            # "k8s-node prod.eu2" or "k8s-node prodXeu" from another cluster doesn't match.
+            $c.Env['ZBX_METADATA_MATCH'] | Should -Be '"^k8s-node prod\\.eu$"'
+            $c.Env['ZBX_ACTION_NAME'] | Should -Be '"k8s node agents (t)"'
+            $c.Env['ZBX_PROXY_NAME'] | Should -BeNullOrEmpty
+            # Without clusterName: "contains", as before.
+            $c = Get-ContainerSpec (Get-Manifest (Get-Rendered $na).Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env['ZBX_METADATA'] | Should -Be '"k8s-node"'
+            $c.Env.Contains('ZBX_METADATA_MATCH') | Should -BeFalse
+            # Remote mode keeps "contains" plus the proxy condition.
+            $r = Get-Rendered ($RmOn + $RmApi + @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk'))
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup').Env.Contains('ZBX_METADATA_MATCH') | Should -BeFalse
+        }
+
+        It 'verifies the central API with nodeAgent.autoregistration.caSecret in both Jobs' {
+            $r = Get-Rendered ($RmOn + $RmApi + @('nodeAgent.autoregistration.caSecret.name=central-ca', 'proxy.register.enabled=true',
+                'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty
+            foreach ($j in @(@{ Job = 't-zabbix-proxy-register'; C = 'register' }, @{ Job = 't-zabbix-node-agent-setup'; C = 'setup' })) {
+                $m = Get-Manifest $r.Docs 'Job' $j.Job
+                $c = Get-ContainerSpec $m $j.C
+                $c.Env['ZBX_API_CA_FILE'] | Should -Be '/run/secrets/zabbix-api-ca/ca.crt' -Because $j.Job
+                ($c.Container.volumeMounts | Where-Object { $_.name -eq 'api-ca' }).mountPath | Should -Be '/run/secrets/zabbix-api-ca' -Because $j.Job
+                $v = ($m.spec.template.spec.volumes | Where-Object { $_.name -eq 'api-ca' }).secret
+                $v.secretName | Should -Be 'central-ca' -Because $j.Job
+                $v.items[0].key | Should -Be 'ca.crt'
+                $v.items[0].path | Should -Be 'ca.crt'
+            }
+            # Without it: the image's CA bundle, nothing mounted.
+            $r = Get-Rendered ($RmOn + $RmApi + @('proxy.register.enabled=true'))
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register'
+            $c.Env.Contains('ZBX_API_CA_FILE') | Should -BeFalse
+            $r.Text | Should -Not -Match 'api-ca'
+        }
+
+        It 'registers on the central server with proxy.register (hook Job, token only, restricted)' {
+            $r = Get-Rendered ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty
+            $j = Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register'
+            $j.metadata.annotations['helm.sh/hook'] | Should -Be 'post-install,post-upgrade'
+            $j.metadata.annotations['helm.sh/hook-weight'] | Should -Be '-1'
+            $s = $j.spec.template.spec
+            $s.securityContext.runAsNonRoot | Should -Be 'true'
+            $s.securityContext.seccompProfile.type | Should -Be 'RuntimeDefault'
+            $s.automountServiceAccountToken | Should -Be 'false'
+            $c = Get-ContainerSpec $j 'register'
+            $c.Container.securityContext.readOnlyRootFilesystem | Should -Be 'true'
+            $c.Container.securityContext.capabilities.drop | Should -Contain 'ALL'
+            $c.Env['ZBX_API_URL'] | Should -Be 'https://zabbix.example.net/api_jsonrpc.php'
+            # (JSON strings: the script puts them into its API calls as they are.)
+            $c.Env['ZBX_HOST_NAME'] | Should -Be '"k8s-c1"'
+            $c.Env['ZBX_PROXY_NAME'] | Should -Be '"c1-proxy"'
+            ($s.volumes | Where-Object { $_.name -eq 'api-token' }).secret.secretName | Should -Be 'central-token'
+            ($s.volumes | Where-Object { $_.name -eq 'kubernetes-token' }).secret.secretName | Should -Be 't-zabbix-kubernetes-token'
+            @($s.volumes | Where-Object { $_.name -eq 'admin' }).Count | Should -Be 0
+            $np = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-proxy-register'
+            $np.spec.egress[0].ports[0].port | Should -Be '443'
+            $np.spec.Contains('ingress') | Should -BeFalse
+        }
+
+        It 'points the node agents at the proxy, with the cluster in their metadata' {
+            $r = Get-Rendered ($RmOn + @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $a = Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent'
+            $a.Env['ZBX_SERVER_HOST'] | Should -Be 't-zabbix-proxy.default.svc:10051'
+            $a.Env['ZBX_METADATA'] | Should -Be 'k8s-node c1'
+            # No central API: no Job, no hook.
+            (Get-Objects $r) | Should -Not -Contain 'Job t-zabbix-node-agent-setup'
+            $r.Text | Should -Not -Match 'helm\.sh/hook'
+            # An explicit serverActive still wins.
+            $r = Get-Rendered ($RmOn + @('nodeAgent.enabled=true', 'nodeAgent.serverActive=other.example.net:10051', 'nodeAgent.psk.enabled=false'))
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent').Env['ZBX_SERVER_HOST'] | Should -Be 'other.example.net:10051'
+        }
+
+        It 'sets up the central server for the node agents with its API' {
+            $r = Get-Rendered ($RmOn + $RmApi + @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env['ZBX_API_URL'] | Should -Be 'https://zabbix.example.net/api_jsonrpc.php'
+            $c.Env['ZBX_ACTION_NAME'] | Should -Be '"k8s node agents (c1)"'
+            $c.Env['ZBX_PROXY_NAME'] | Should -Be '"c1-proxy"'
+            $c.Env['ZBX_METADATA'] | Should -Match '^"?k8s-node c1"?$'
+            $np = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-node-agent-setup'
+            $np.spec.egress[0].ports[0].port | Should -Be '443'
+        }
+
+        It 'leaves out the frontend with web.enabled=false (full mode)' {
+            $r = Get-Rendered @('web.enabled=false')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            (Get-Objects $r) -join ',' | Should -Not -Match 't-zabbix-web|t-zabbix-admin'
+            (Get-Objects $r) | Should -Contain 'Deployment t-zabbix-server'
+            # Nor do the notes point at it or its Admin Secret.
+            $out = Join-Output (helm install n $Chart --dry-run=client --namespace default --set web.enabled=false 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $notes = $out.Substring($out.IndexOf('NOTES:'))
+            $notes | Should -Match 'No web frontend here \(web\.enabled=false\)'
+            $notes | Should -Not -Match 'Web frontend:|n-zabbix-web|n-zabbix-admin|Sign in as Admin|web pod'
+            $notes | Should -Match 'Agents and proxies \(trapper\): n-zabbix-server\.default\.svc:10051'
+        }
+
+        It 'says in the notes how to finish remote mode, without printing secrets (<Why>)' -ForEach @(
+            @{ Why = 'by hand'; Set = @('kubernetesMonitoring.enabled=true'); Match = @('Create the proxy in the central Zabbix', 'get secret n-zabbix-proxy-psk', 'get secret n-zabbix-kubernetes-token', 'monitored by proxy "c1-proxy"', 'kube-state-metrics') }
+            @{ Why = 'proxy.register'; Set = @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true') + @('nodeAgent.autoregistration.apiUrl=https://zabbix.example.net/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=central-token'); Match = @('The register Job', 'k8s-c1') }
+            @{ Why = 'no PSK'; Set = @('proxy.psk.enabled=false'); Match = @('WARNING: proxy\.psk\.enabled is false') }
+            @{ Why = 'no NetworkPolicy'; Set = @('networkPolicy.enabled=false'); Match = @('WARNING: networkPolicy\.enabled is false') }
+            @{ Why = 'node agents by hand'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk'); Match = @('Proxy equals c1-proxy', 'Host metadata contains\s+k8s-node c1') }
+            @{ Why = 'node agents unencrypted, by hand'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.enabled=false'); Match = @('CENTRAL server''s autoregistration must accept unencrypted', 'allow\s+"No encryption"', 'can then register hosts there without a key') }
+            @{ Why = 'node agents unencrypted, setup Job'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.enabled=false') + @('nodeAgent.autoregistration.apiUrl=https://zabbix.example.net/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=central-token'); Match = @('the setup\s+Job added "No encryption" there', 'without a key', 'release is marked failed \(--atomic rolls it back, the proxy too\)') }
+            @{ Why = 'register Job: unreachable API'; Set = @('proxy.register.enabled=true') + @('nodeAgent.autoregistration.apiUrl=https://zabbix.example.net/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=central-token'); Match = @('proxy\.register\.timeoutSeconds, the Job \(a post-install/post-upgrade hook\) fails and the release is\s+marked failed \(--atomic rolls it back, the proxy too\)') }
+        ) {
+            $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default')
+            foreach ($s in $RmOn + $Set) { $a += @('--set', $s) }
+            $out = Join-Output (helm @a 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $notes = $out.Substring($out.IndexOf('NOTES:'))
+            foreach ($m in $Match) { $notes | Should -Match $m }
+            $notes | Should -Not -Match '[0-9a-f]{64}'
+        }
+
+        It 'accepts an http:// apiUrl only with allowInsecureHttp, and warns in the notes' {
+            $set = $RmOn + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true', 'nodeAgent.autoregistration.apiUrl=http://zabbix.example.net/api_jsonrpc.php',
+                'nodeAgent.autoregistration.apiTokenSecret.name=central-token', 'nodeAgent.autoregistration.allowInsecureHttp=true')
+            $r = Get-Rendered $set
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env['ZBX_API_URL'] | Should -Be 'http://zabbix.example.net/api_jsonrpc.php'
+            (Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-proxy-register').spec.egress[0].ports[0].port | Should -Be '80'
+            $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default'); foreach ($x in $set) { $a += @('--set', $x) }
+            $out = Join-Output (helm @a 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $notes = $out.Substring($out.IndexOf('NOTES:'))
+            $notes | Should -Match 'WARNING: nodeAgent\.autoregistration\.apiUrl is http:// \(allowInsecureHttp\): the central server''s API\s+token and this cluster''s ServiceAccount token \(\{\$KUBE\.API\.TOKEN\}\) cross the network unencrypted'
+            # https: no warning.
+            $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default'); foreach ($x in ($RmOn + $RmApi + @('proxy.register.enabled=true'))) { $a += @('--set', $x) }
+            $out = Join-Output (helm @a 2>&1)
+            $out | Should -Not -Match 'is http://'
+        }
+
+        It 'replaces the Jobs'' API egress rule with nodeAgent.autoregistration.apiEgress' {
+            $set = $RmOn + $RmApi + @('proxy.register.enabled=true', 'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk',
+                'nodeAgent.autoregistration.apiEgress[0].to[0].ipBlock.cidr=10.9.0.0/16', 'nodeAgent.autoregistration.apiEgress[0].ports[0].port=8080', 'nodeAgent.autoregistration.apiEgress[0].ports[0].protocol=TCP')
+            $r = Get-Rendered $set
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty
+            foreach ($np in 't-zabbix-proxy-register', 't-zabbix-node-agent-setup') {
+                $e = @((Get-Manifest $r.Docs 'NetworkPolicy' $np).spec.egress)
+                $ports = @($e | ForEach-Object { $_.ports } | ForEach-Object { "$($_.port)" })
+                $ports | Should -Contain '8080' -Because $np
+                $ports | Should -Not -Contain '443' -Because $np
+                ($e | Where-Object { "$($_.ports[0].port)" -eq '8080' }).to[0].ipBlock.cidr | Should -Be '10.9.0.0/16' -Because $np
+                $ports | Should -Contain '53' -Because "$np keeps DNS"
+            }
+        }
+
+        It 'takes the API''s port from apiUrl for the Jobs'' egress rule (<Url>)' -ForEach @(
+            @{ Url = 'https://zbx.example.net:8443/api_jsonrpc.php'; Port = '8443' }
+            @{ Url = 'https://[fd00::1]:8443/api_jsonrpc.php'; Port = '8443' }
+            @{ Url = 'https://[fd00::1]/api_jsonrpc.php'; Port = '443' }
+            @{ Url = 'https://10.1.2.3:65535/api_jsonrpc.php'; Port = '65535' }
+        ) {
+            $r = Get-Rendered ($RmOn + @('proxy.register.enabled=true', "nodeAgent.autoregistration.apiUrl=$Url", 'nodeAgent.autoregistration.apiTokenSecret.name=central-token'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            (Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-proxy-register').spec.egress[0].ports[0].port | Should -Be $Port
+        }
+
+        It 'passes the proxy''s record macro, clusterName and takeOver to the register Job, and the record to the central setup Job' {
+            $set = $RmOn + $RmApi + @('proxy.register.enabled=true', 'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk')
+            $r = Get-Rendered $set
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $reg = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env
+            $reg['ZBX_PROXY_RECORD'] | Should -Be '"{$K8S.PROXY.CLUSTER:\"c1-proxy\"}"'
+            $reg['ZBX_CLUSTER_NAME'] | Should -Be 'c1'
+            $reg.Contains('ZBX_TAKEOVER') | Should -BeFalse
+            $setup = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup').Env
+            $setup['ZBX_PROXY_RECORD'] | Should -Be '"{$K8S.PROXY.CLUSTER:\"c1-proxy\"}"'
+            $setup['ZBX_CLUSTER_NAME'] | Should -Be 'c1'
+            $r = Get-Rendered ($set + @('proxy.register.takeOver=true'))
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env['ZBX_TAKEOVER'] | Should -Be 'true'
+            # The in-cluster setup Job has no proxy.
+            $c = (Get-ContainerSpec (Get-Manifest (Get-Rendered @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}')).Docs 'Job' 't-zabbix-node-agent-setup') 'setup').Env
+            $c.Contains('ZBX_PROXY_RECORD') | Should -BeFalse
+        }
+
+        It 'passes takeOverPsk and rotatePsk to the setup Job only when set, in both modes (<Why>)' -ForEach @(
+            @{ Why = 'remote mode'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk'); Remote = $true }
+            @{ Why = 'full mode'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}') }
+        ) {
+            $base = $(if ($Remote) { $RmOn + $RmApi } else { @() }) + $Set
+            $c = Get-ContainerSpec (Get-Manifest (Get-Rendered $base).Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env.Contains('ZBX_PSK_TAKEOVER') | Should -BeFalse
+            $c.Env.Contains('ZBX_PSK_ROTATE') | Should -BeFalse
+            $r = Get-Rendered ($base + @('nodeAgent.autoregistration.takeOverPsk=true', 'nodeAgent.autoregistration.rotatePsk=true'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env['ZBX_PSK_TAKEOVER'] | Should -Be 'true'
+            $c.Env['ZBX_PSK_ROTATE'] | Should -Be 'true'
+            # Without PSK there is nothing to take over or rotate.
+            $r = Get-Rendered ($base + @('nodeAgent.psk.enabled=false', 'nodeAgent.autoregistration.takeOverPsk=true', 'nodeAgent.autoregistration.rotatePsk=true'))
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env.Contains('ZBX_PSK_TAKEOVER') | Should -BeFalse
+            # The notes warn while rotatePsk is on.
+            $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default'); foreach ($x in ($base + @('nodeAgent.autoregistration.rotatePsk=true'))) { $a += @('--set', $x) }
+            $out = Join-Output (helm @a 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -Match 'WARNING: nodeAgent\.autoregistration\.rotatePsk is true'
+        }
+
+        It 'limits the Jobs that use the central API to timeoutSeconds + 120 s, and says how long Helm must wait' {
+            $r = Get-Rendered ($RmOn + $RmApi + @('proxy.register.enabled=true', 'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register').spec.activeDeadlineSeconds | Should -Be '240'   # 120 + 120: within Helm's default 5m
+            (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup').spec.activeDeadlineSeconds | Should -Be '720'   # 600 + 120
+            # The in-cluster setup Job keeps its limit (600 + 300).
+            (Get-Manifest (Get-Rendered @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}')).Docs 'Job' 't-zabbix-node-agent-setup').spec.activeDeadlineSeconds | Should -Be '900'
+            $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default')
+            foreach ($x in ($RmOn + $RmApi + @('proxy.register.enabled=true', 'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk'))) { $a += @('--set', $x) }
+            $out = Join-Output (helm @a 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -Match 'The Job may run up to 240s\s+\(activeDeadlineSeconds\); Helm waits for it at most --timeout \(default 5m\)'
+            $out | Should -Match 'The Job may run up to 720s \(activeDeadlineSeconds\); Helm waits for it at most --timeout'
+        }
+
+        It 'refuses <Why>' -ForEach @(
+            @{ Set = @('proxy.enabled=true', 'proxy.serverAddress=z', 'proxy.hostname=p', 'clusterName=c'); Why = 'proxy\.enabled is remote mode: set server\.enabled=false' }
+            @{ Set = @('server.enabled=false'); Why = 'web\.enabled needs server\.enabled' }
+            @{ Set = @('server.enabled=false', 'web.enabled=false'); Why = 'runs no database: set database\.mode=none' }
+            @{ Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none'); Why = 'server\.enabled=false leaves nothing to install' }
+            @{ Set = @('database.mode=none'); Why = 'database\.mode none is for remote mode' }
+            @{ Set = @('web.enabled=false', 'ingress.enabled=true', 'ingress.host=z'); Why = 'ingress\.enabled needs web\.enabled' }
+            @{ Set = @('web.enabled=false', 'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}'); Why = 'web\.enabled=false leaves out' }
+            @{ Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}'); Why = 'nodeAgent needs somewhere to send to' }
+            @{ Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'proxy.enabled=true', 'proxy.hostname=p', 'clusterName=c'); Why = 'proxy\.serverAddress is required' }
+            @{ Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'proxy.enabled=true', 'proxy.serverAddress=z', 'clusterName=c'); Why = 'proxy\.hostname is required' }
+            @{ Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'proxy.enabled=true', 'proxy.serverAddress=z', 'proxy.hostname=p'); Why = 'clusterName is required' }
+            @{ OnRm = $true; Set = @('clusterName=a b'); Why = 'clusterName must be 1 to 60' }
+            @{ OnRm = $true; Set = @('proxy.serverAddress=z:10051'); Why = 'must not include the port' }
+            @{ OnRm = $true; Set = @('proxy.psk=null'); Why = 'proxy\.psk must be a map' }
+            @{ OnRm = $true; Set = @('proxy.register.enabled=true'); Why = 'proxy\.register needs the central server''s API' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=https://z/api_jsonrpc.php'); Why = 'apiUrl needs nodeAgent\.autoregistration\.apiTokenSecret' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=ftp://z', 'nodeAgent.autoregistration.apiTokenSecret.name=t'); Why = 'must be an http:// or https:// URL' }
+            @{ OnRm = $true; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}'); Why = 'nodeAgent with proxy\.enabled: the node agents autoregister on the central Zabbix server through the proxy' }
+            @{ OnRm = $true; Set = @('nodeAgent.enabled=true', 'nodeAgent.psk.existingSecret=x'); Why = 'nodeAgent\.nodeCidrs is required' }
+            @{ OnRm = $true; Set = @('proxy.register.enabled=true', 'nodeAgent.autoregistration.apiUrl=https://z/a', 'nodeAgent.autoregistration.apiTokenSecret.name=t', 'proxy.register.backoffLimit=7'); Why = 'backoffLimit must be a whole number from 0 to 3' }
+            @{ OnRm = $true; Set = @('workload.kind=StatefulSet', 'proxy.persistence.enabled=true', 'proxy.persistence.existingClaim=x'); Why = 'existingClaim' }
+            @{ OnRm = $true; Set = @('proxy.trapperFrom=x'); Why = 'trapperFrom must be a list' }
+            @{ Set = @('proxy=null'); Why = 'proxy must be a map \(see values\.yaml\)' }
+            @{ Set = @('kubernetesMonitoring=null'); Why = 'kubernetesMonitoring must be a map \(see values\.yaml\)' }
+            @{ Set = @('nodeAgent=null'); Why = 'nodeAgent must be a map \(see values\.yaml\)' }
+            @{ OnRm = $true; Set = @('proxy=null'); Why = 'proxy must be a map \(see values\.yaml\)' }
+            @{ OnRm = $true; Set = @('proxy.service.port=0'); Why = 'proxy\.service\.port must be 1 to 65535, got 0' }
+            @{ OnRm = $true; Set = @('proxy.service.port=70000'); Why = 'proxy\.service\.port must be 1 to 65535, got 70000' }
+            @{ OnRm = $true; Set = @('proxy.persistence.size='); Why = 'proxy\.persistence\.size must be a size such as 2Gi' }
+            @{ OnRm = $true; Set = @('proxy.persistence.enabled=true', 'proxy.persistence.size=lots'); Why = 'proxy\.persistence\.size must be a size' }
+            @{ Set = @('clusterName=a b'); Why = 'clusterName must be 1 to 60' }
+            @{ Set = @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.stateMetricsPeers=x'); Why = 'kubernetesMonitoring\.stateMetricsPeers must be a list of NetworkPolicy peers' }
+            @{ OnRm = $true; Set = @('kubernetesMonitoring.enabled=true', 'proxy.egress[0].ports[0].port=1', 'kubernetesMonitoring.stateMetricsPeers[0].ipBlock.cidr=10.0.0.1/32'); Why = 'which proxy\.egress replaces' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.caSecret.name=ca'); Why = 'caSecret verifies the central server''s API certificate: it needs an https:// nodeAgent\.autoregistration\.apiUrl' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=http://z/api_jsonrpc.php', 'nodeAgent.autoregistration.allowInsecureHttp=true', 'nodeAgent.autoregistration.apiTokenSecret.name=t', 'nodeAgent.autoregistration.caSecret.name=ca'); Why = 'it needs an https://' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=http://z/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=t'); Why = 'apiUrl is http:// \(http://z/api_jsonrpc\.php\): the central server''s API token, and with proxy\.register and kubernetesMonitoring this cluster''s ServiceAccount token, would cross the network unencrypted\. Use https:// .+ or set nodeAgent\.autoregistration\.allowInsecureHttp=true' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=https://user:secret@z/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=t'); Why = 'apiUrl must not contain a user name or password' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=https://token@z/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=t'); Why = 'apiUrl must not contain a user name or password' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.allowInsecureHttp=yes'); Why = 'allowInsecureHttp must be true or false' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.takeOverPsk=1'); Why = 'takeOverPsk must be true or false' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.rotatePsk=on'); Why = 'rotatePsk must be true or false' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiEgress=x'); Why = 'apiEgress must be a list of NetworkPolicy egress rules' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=https://zbx:0/x', 'nodeAgent.autoregistration.apiTokenSecret.name=t'); Why = 'apiUrl''s port must be 1 to 65535, got 0 in "https://zbx:0/x"' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=https://zbx:99999/x', 'nodeAgent.autoregistration.apiTokenSecret.name=t'); Why = 'apiUrl''s port must be 1 to 65535, got 99999' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=https://zbx:abc/x', 'nodeAgent.autoregistration.apiTokenSecret.name=t'); Why = 'apiUrl must have a host name or IP address with an optional port \(host or host:port, an IPv6 address in brackets\), got "zbx:abc"' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=https://fd00::1/x', 'nodeAgent.autoregistration.apiTokenSecret.name=t'); Why = 'apiUrl must have a host name or IP address with an optional port' }
+            # The token Secret's shape, also without the node agents (proxy.register uses it too).
+            @{ OnRm = $true; Set = @('proxy.register.enabled=true', 'nodeAgent.autoregistration.apiUrl=https://z/a', 'nodeAgent.autoregistration.apiTokenSecret=tok'); Why = 'apiTokenSecret must be a map' }
+            @{ OnRm = $true; Set = @('proxy.register.enabled=true', 'nodeAgent.autoregistration.apiUrl=https://z/a', 'nodeAgent.autoregistration.apiTokenSecret.name=t', 'nodeAgent.autoregistration.apiTokenSecret.key='); Why = 'apiTokenSecret\.key must not be empty when name is set' }
+            @{ Set = @('nodeAgent.autoregistration.apiTokenSecret=tok'); Why = 'apiTokenSecret must be a map' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.apiUrl=https://z/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=t', 'nodeAgent.autoregistration.caSecret.name=ca', 'nodeAgent.autoregistration.caSecret.key='); Why = 'caSecret\.key must not be empty' }
+            @{ OnRm = $true; Set = @('nodeAgent.autoregistration.caSecret=x'); Why = 'caSecret must be a map' }
+        ) {
+            # OnRm: on top of a valid remote mode.
+            $r = Get-Rendered ($(if ($OnRm) { $RmOn } else { @() }) + $Set)
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match $Why
+        }
+    }
+
+    Context 'Zabbix templates (kubernetesMonitoring.templates, templates)' {
+        BeforeAll {
+            $script:TOn = @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true')
+            $script:TR = Get-Rendered ($TOn + @('templates.link.k8s-a={Kubernetes Cluster by HTTP (extended)}'))
+            $script:TJob = Get-Manifest $TR.Docs 'Job' 't-zabbix-template-import'
+            $script:TRemote = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1',
+                'proxy.enabled=true', 'proxy.serverAddress=zabbix.example.net', 'proxy.hostname=c1-proxy')
+            $script:TApi = @('nodeAgent.autoregistration.apiUrl=https://zabbix.example.net/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=central-token')
+            $script:TFolder = @('templates.folder.enabled=true', 'templates.folder.volume.configMap.name=my-templates')
+            function Get-Env($C, [string]$Name) { $C.Env[$Name] }
+            function Get-Kinds($R) { @($R.Docs | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.kind } | ForEach-Object { "$($_.kind) $($_.metadata.name)" } | Sort-Object) }
+        }
+
+        It 'renders nothing for templates by default, and list nodes only with kubernetesMonitoring' {
+            $Default.Text | Should -Not -Match 'template-import|template-sync|zabbix-templates'
+            $cr = Get-Manifest (Get-Rendered @('kubernetesMonitoring.enabled=true')).Docs 'ClusterRole' 'default-t-zabbix-kubernetes'
+            $nodes = @($cr.rules | Where-Object { $_.resources -contains 'nodes' })
+            $nodes.Count | Should -Be 1
+            @($nodes[0].verbs) -join ',' | Should -Be 'list'
+        }
+
+        It 'renders the import Job as a hook before the other Jobs, with its ConfigMaps' {
+            $TR.ExitCode | Should -Be 0 -Because $TR.Text
+            $TJob.metadata.annotations['helm.sh/hook'] | Should -Be 'post-install,post-upgrade'
+            $TJob.metadata.annotations['helm.sh/hook-weight'] | Should -Be '-2'
+            $TJob.metadata.annotations['helm.sh/hook-delete-policy'] | Should -Be 'before-hook-creation,hook-succeeded'
+            $TJob.metadata.annotations['checksum/templates'] | Should -Match '^[0-9a-f]{64}$'
+            $TJob.spec.backoffLimit | Should -Be '2'
+            $TJob.spec.activeDeadlineSeconds | Should -Be '900'
+            $c = Get-ContainerSpec $TJob 'import'
+            $c.image | Should -Match 'curlimages/curl:[^@]+@sha256:'
+            Get-Env $c 'ZBX_API_URL' | Should -Be 'http://t-zabbix-web.default.svc:80/api_jsonrpc.php'
+            Get-Env $c 'ZBX_BUILTIN_FILES' | Should -Be "kubernetes_pvc_usage.yaml`nkubernetes_cluster_extended.yaml"
+            Get-Env $c 'ZBX_LINKS' | Should -Be "`"k8s-a`"`t`"Kubernetes Cluster by HTTP (extended)`""
+            # The chart's files, unchanged.
+            $b = (Get-Manifest $TR.Docs 'ConfigMap' 't-zabbix-template-builtin').data
+            $b['kubernetes_pvc_usage.yaml'] | Should -BeExactly ([IO.File]::ReadAllText("$Chart/files/zabbix-templates/kubernetes_pvc_usage.yaml"))
+            $b['kubernetes_cluster_extended.yaml'] | Should -BeExactly ([IO.File]::ReadAllText("$Chart/files/zabbix-templates/kubernetes_cluster_extended.yaml"))
+            $s = (Get-Manifest $TR.Docs 'ConfigMap' 't-zabbix-template-import').data
+            $s['zabbix-api.sh'] | Should -BeExactly ([IO.File]::ReadAllText("$Chart/files/zabbix-api.sh"))
+            # The pods' checksum/scripts doesn't see any of it.
+            (Get-Manifest $TR.Docs 'ConfigMap' 't-zabbix-scripts').data.Keys | Should -Not -Contain 'zabbix-api.sh'
+        }
+
+        It 'runs the Job under the restricted policy' {
+            $spec = $TJob.spec.template.spec
+            $spec.securityContext.runAsNonRoot | Should -Be 'true'
+            $spec.securityContext.seccompProfile.type | Should -Be 'RuntimeDefault'
+            $spec.automountServiceAccountToken | Should -Be 'false'
+            $c = Get-ContainerSpec $TJob 'import'
+            $c.Container.securityContext.allowPrivilegeEscalation | Should -Be 'false'
+            $c.Container.securityContext.readOnlyRootFilesystem | Should -Be 'true'
+            @($c.Container.securityContext.capabilities.drop) | Should -Be 'ALL'
+        }
+
+        It 'changes checksum/templates with what it imports or links' {
+            $other = Get-Manifest (Get-Rendered ($TOn + @('templates.link.k8s-b={Kubernetes Cluster by HTTP (extended)}'))).Docs 'Job' 't-zabbix-template-import'
+            $other.metadata.annotations['checksum/templates'] | Should -Not -Be $TJob.metadata.annotations['checksum/templates']
+            $same = Get-Manifest (Get-Rendered ($TOn + @('templates.link.k8s-a={Kubernetes Cluster by HTTP (extended)}'))).Docs 'Job' 't-zabbix-template-import'
+            $same.metadata.annotations['checksum/templates'] | Should -Be $TJob.metadata.annotations['checksum/templates']
+        }
+
+        It 'puts each user template in its own ConfigMap, under import/' {
+            $f = Join-Path $TestDrive 'x.xml'; [IO.File]::WriteAllText($f, '<zabbix_export/>')
+            $r = Invoke-Helm @('templates.import.a\.yaml=x: 1') 't' @('--set-file', "templates.import.x\.xml=$f")
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            (Get-Manifest $r.Docs 'ConfigMap' 't-zabbix-template-import-0').data['a.yaml'] | Should -Be "x: 1`n"
+            (Get-Manifest $r.Docs 'ConfigMap' 't-zabbix-template-import-1').data['x.xml'] | Should -Be "<zabbix_export/>`n"
+            $j = Get-Manifest $r.Docs 'Job' 't-zabbix-template-import'
+            $paths = @($j.spec.template.spec.volumes | Where-Object name -eq 'templates').projected.sources.configMap.items.path
+            @($paths) -join ',' | Should -Be 'import/a.yaml,import/x.xml'
+            Get-Env (Get-ContainerSpec $j 'import') 'ZBX_USER_FILES' | Should -Be "a.yaml`nx.xml"
+            Get-Env (Get-ContainerSpec $j 'import') 'ZBX_BUILTIN_FILES' | Should -BeNullOrEmpty
+        }
+
+        It 'uses the central API and the API token in remote mode' {
+            $r = Get-Rendered ($TRemote + $TApi + $TOn)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $j = Get-Manifest $r.Docs 'Job' 't-zabbix-template-import'
+            $c = Get-ContainerSpec $j 'import'
+            Get-Env $c 'ZBX_API_URL' | Should -Be 'https://zabbix.example.net/api_jsonrpc.php'
+            Get-Env $c 'ZBX_API_TOKEN_FILE' | Should -Be '/run/secrets/zabbix-api/token'
+            ($j.spec.template.spec.volumes | Where-Object name -eq 'api-token').secret.secretName | Should -Be 'central-token'
+            $j.spec.activeDeadlineSeconds | Should -Be '720'
+            $np = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-template-import'
+            @($np.spec.egress.ports.port) | Should -Contain '443'
+        }
+
+        It 'links the wrapper with proxy.register, replacing the vendor template' {
+            $r = Get-Rendered ($TRemote + $TApi + $TOn + @('proxy.register.enabled=true'))
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register'
+            Get-Env $c 'ZBX_TEMPLATE' | Should -Be '"Kubernetes Cluster by HTTP (extended)"'
+            Get-Env $c 'ZBX_TEMPLATE_REPLACES' | Should -Be '"Kubernetes Cluster by HTTP"'
+            $off = Get-ContainerSpec (Get-Manifest (Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true'))).Docs 'Job' 't-zabbix-proxy-register') 'register'
+            Get-Env $off 'ZBX_TEMPLATE' | Should -Be '"Kubernetes Cluster by HTTP"'
+            Get-Env $off 'ZBX_TEMPLATE_REPLACES' | Should -BeNullOrEmpty
+            $bad = Get-Rendered ($TRemote + $TApi + $TOn + @('proxy.register.enabled=true', 'proxy.register.template=Other'))
+            $bad.ExitCode | Should -Not -Be 0
+            $bad.Text | Should -Match 'proxy\.register\.template is "Other", but with kubernetesMonitoring\.templates\.enabled'
+        }
+
+        It 'refuses the wrapper in templates.link of the cluster host with the built-ins off (the register Job links the vendor template)' {
+            foreach ($w in 'Kubernetes Cluster by HTTP (extended)', 'Kubernetes Cluster by HTTP extended') {
+                $r = Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', "templates.link.k8s-c1={ICMP Ping,$w}"))
+                $r.ExitCode | Should -Not -Be 0
+                $r.Text | Should -Match 'templates\.link\.k8s-c1 links the chart''s "Kubernetes Cluster by HTTP \(extended\)" to the cluster''s host, but kubernetesMonitoring\.templates\.enabled is false: .*"would be linked twice".* Set kubernetesMonitoring\.templates\.enabled: true instead'
+            }
+            # With the built-ins on, or for another host: rendered.
+            (Get-Rendered ($TRemote + $TApi + $TOn + @('proxy.register.enabled=true', 'templates.link.k8s-c1={Kubernetes Cluster by HTTP (extended)}'))).ExitCode | Should -Be 0
+            (Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', 'templates.link.h={Kubernetes Cluster by HTTP (extended)}'))).ExitCode | Should -Be 0
+        }
+
+        It 'keeps templates.job and templates.folder values that merge would take for empty (0, no limits)' {
+            $r = Get-Rendered @('templates.link.h={x}', 'templates.job.backoffLimit=0', 'templates.job.timeoutSeconds=0', 'templates.job.resources.limits=null')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $doc = Get-Doc $r.Text 'Job' 't-zabbix-template-import'
+            $doc | Should -Match '(?m)^  backoffLimit: 0$'
+            # timeoutSeconds 0: no wait for the API (one try), the Job's limit the 300 s for the calls.
+            $doc | Should -Match '(?m)^  activeDeadlineSeconds: 300$'
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-template-import') 'import'
+            Get-Env $c 'ZBX_IMPORT_TIMEOUT' | Should -Be '0'
+            $c.Container.resources.Contains('limits') | Should -BeFalse
+            $c.Container.resources.requests.memory | Should -Be '32Mi'
+            $f = Get-Rendered ($TFolder + @('templates.folder.resources.limits=null', 'templates.folder.resources.requests.cpu=1m'))
+            $f.ExitCode | Should -Be 0 -Because $f.Text
+            $sc = Get-ContainerSpec (Get-Manifest $f.Docs 'Deployment' 't-zabbix-server') 'template-sync'
+            $sc.Container.resources.Contains('limits') | Should -BeFalse
+            $sc.Container.resources.requests.cpu | Should -Be '1m'
+            $sc.Container.resources.requests.memory | Should -Be '16Mi'
+            # Defaults: as values.yaml.
+            $d = Get-Doc (Get-Rendered @('templates.link.h={x}')).Text 'Job' 't-zabbix-template-import'
+            $d | Should -Match '(?m)^  backoffLimit: 2$'
+            $d | Should -Match '(?m)^  activeDeadlineSeconds: 900$'
+        }
+
+        It 'refuses an apiEgress rule without "to" next to the Kubernetes monitoring peers (it would allow any address)' {
+            $base = $TRemote + $TApi + $TFolder + @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.stateMetricsPeers[0].ipBlock.cidr=10.0.0.0/24',
+                'nodeAgent.autoregistration.apiEgress[0].to[0].ipBlock.cidr=192.0.2.10/32', 'nodeAgent.autoregistration.apiEgress[0].ports[0].port=443')
+            (Get-Rendered $base).ExitCode | Should -Be 0
+            $r = Get-Rendered ($base + @('nodeAgent.autoregistration.apiEgress[1].ports[0].port=443'))
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match 'nodeAgent\.autoregistration\.apiEgress\[1\] has no "to": .*allows its ports to any address, which undoes kubernetesMonitoring\.apiServerPeers'
+            # Without the peers, a rule without "to" is the user's choice.
+            (Get-Rendered ($TRemote + $TApi + $TFolder + @('kubernetesMonitoring.enabled=true', 'nodeAgent.autoregistration.apiEgress[0].ports[0].port=443'))).ExitCode | Should -Be 0
+        }
+
+        It 'renders no Job without an API, and the notes say what to import by hand' {
+            $r = Get-Rendered ($TRemote + $TOn)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-Kinds $r | Should -Not -Contain 'Job t-zabbix-template-import'
+            $a = @('install', 't', $Chart, '--dry-run=client', '--namespace', 'default')
+            foreach ($s in $TRemote + $TOn) { $a += @('--set', $s) }
+            $out = Join-Output (helm @a 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $notes = $out.Substring($out.IndexOf('NOTES:'))
+            $notes | Should -Match 'nothing was imported'
+            $notes | Should -Match 'kubernetes_pvc_usage\.yaml first, then kubernetes_cluster_extended\.yaml'
+        }
+
+        It 'refuses broken values: <Why>' -ForEach @(
+            @{ Why = 'built-ins without nodeProxy'; Set = @('kubernetesMonitoring.enabled=true', 'kubernetesMonitoring.templates.enabled=true', 'kubernetesMonitoring.nodeProxy=false'); Err = 'it needs kubernetesMonitoring\.nodeProxy=true' }
+            @{ Why = 'a file name with a space'; Set = @('templates.import.a b=x'); Err = 'templates\.import: "a b" is not a usable file name' }
+            @{ Why = 'an empty file'; Set = @('templates.import.a=  '); Err = 'templates\.import\.a is empty' }
+            @{ Why = 'link to a string'; Set = @('templates.link.h=x'); Err = 'templates\.link\.h must be a list of template names' }
+            @{ Why = 'backoffLimit 4'; Set = @('templates.link.h={x}', 'templates.job.backoffLimit=4'); Err = 'templates\.job\.backoffLimit must be a whole number from 0 to 3' }
+            @{ Why = 'timeoutSeconds -1'; Set = @('templates.link.h={x}', 'templates.job.timeoutSeconds=-1'); Err = 'templates\.job\.timeoutSeconds must be a whole number of seconds' }
+            @{ Why = 'folder without a volume'; Set = @('templates.folder.enabled=true'); Err = 'templates\.folder\.enabled needs templates\.folder\.volume' }
+            @{ Why = 'folder volume with a name'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.name=x', 'templates.folder.volume.configMap.name=x'); Err = 'without a name' }
+            @{ Why = 'folder on a hostPath volume'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.hostPath.path=/srv/tpl'); Err = 'templates\.folder\.volume: hostPath is not allowed: the pod runs under the "restricted" Pod Security Standard' }
+            @{ Why = 'folder on an nfs volume'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.nfs.server=x', 'templates.folder.volume.nfs.path=/x'); Err = 'templates\.folder\.volume: nfs is not allowed' }
+            @{ Why = 'folder subPath with ..'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.configMap.name=x', 'templates.folder.subPath=a/../b'); Err = 'templates\.folder\.subPath must be a relative path' }
+            @{ Why = 'folder without the frontend'; Set = @('templates.folder.enabled=true', 'templates.folder.volume.configMap.name=x', 'web.enabled=false'); Err = 'web\.enabled=false leaves out' }
+            @{ Why = 'folder in remote mode without the central API'; Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1', 'proxy.enabled=true', 'proxy.serverAddress=z', 'proxy.hostname=p', 'templates.folder.enabled=true', 'templates.folder.volume.configMap.name=x'); Err = 'templates\.folder\.enabled needs a Zabbix API' }
+            @{ Why = 'a string for templates.folder.enabled'; Set = @('templates.folder.enabled=yes'); Err = 'templates\.folder\.enabled must be true or false' }
+        ) {
+            $r = Get-Rendered $Set
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match $Err
+        }
+
+        It 'adds the template-sync container to the server pod only, with the volume as given' {
+            $r = Get-Rendered ($TFolder + @('templates.folder.subPath=zbx/tpl', 'templates.folder.rescanInterval=60'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $srv = Get-Manifest $r.Docs 'Deployment' 't-zabbix-server'
+            $c = Get-ContainerSpec $srv 'template-sync'
+            Get-Env $c 'ZBX_TEMPLATE_DIR' | Should -Be '/var/lib/zabbix-templates/zbx/tpl'
+            Get-Env $c 'ZBX_RESCAN_INTERVAL' | Should -Be '60'
+            Get-Env $c 'ZBX_API_URL' | Should -Be 'http://t-zabbix-web.default.svc:80/api_jsonrpc.php'
+            ($c.Container.volumeMounts | Where-Object name -eq 'template-folder').readOnly | Should -Be 'true'
+            ($c.Container.volumeMounts | Where-Object name -eq 'template-folder').subPath | Should -BeNullOrEmpty
+            ($srv.spec.template.spec.volumes | Where-Object name -eq 'template-folder').configMap.name | Should -Be 'my-templates'
+            $srv.spec.template.metadata.annotations['checksum/template-sync'] | Should -Match '^[0-9a-f]{64}$'
+            (Get-PodContainers (Get-Manifest $r.Docs 'Deployment' 't-zabbix-web')).name | Should -Not -Contain 'template-sync'
+            (Get-Manifest $r.Docs 'ConfigMap' 't-zabbix-template-sync').data.Keys | Sort-Object | Should -Be @('template-sync.sh', 'zabbix-api.sh')
+            # The server, the web pod and their other containers are as without it.
+            $plain = Get-Manifest $Default.Docs 'Deployment' 't-zabbix-server'
+            (Get-ContainerSpec $srv 'server') | ConvertTo-Json -Depth 20 | Should -Be ((Get-ContainerSpec $plain 'server') | ConvertTo-Json -Depth 20)
+            (Get-Manifest $r.Docs 'Deployment' 't-zabbix-web') | ConvertTo-Json -Depth 30 | Should -Be ((Get-Manifest $Default.Docs 'Deployment' 't-zabbix-web') | ConvertTo-Json -Depth 30)
+        }
+
+        It 'adds the template-sync container to the proxy pod in remote mode, with the central API' {
+            $r = Get-Rendered ($TRemote + $TApi + @('templates.folder.enabled=true', 'templates.folder.volume.persistentVolumeClaim.claimName=tpl'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $p = Get-Manifest $r.Docs 'Deployment' 't-zabbix-proxy'
+            $c = Get-ContainerSpec $p 'template-sync'
+            Get-Env $c 'ZBX_API_URL' | Should -Be 'https://zabbix.example.net/api_jsonrpc.php'
+            Get-Env $c 'ZBX_API_TOKEN_FILE' | Should -Be '/run/secrets/zabbix-template-sync/token'
+            ($p.spec.template.spec.volumes | Where-Object name -eq 'template-folder').persistentVolumeClaim.claimName | Should -Be 'tpl'
+            ($p.spec.template.spec.volumes | Where-Object name -eq 'template-sync-credentials').secret.secretName | Should -Be 'central-token'
+            $p.spec.template.metadata.annotations['checksum/template-sync'] | Should -Match '^[0-9a-f]{64}$'
+            $np = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-proxy'
+            @($np.spec.egress.ports.port) | Should -Contain '443'
+        }
+
+        It 'lets the Job and the server''s template-sync reach the frontend (NetworkPolicy)' {
+            $r = Get-Rendered ($TOn + $TFolder)
+            $web = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-web'
+            $from = @($web.spec.ingress | Where-Object { $_.from } | ForEach-Object { $_.from[0].podSelector.matchLabels['app.kubernetes.io/component'] })
+            $from | Should -Contain 'template-import'
+            $from | Should -Contain 'server'
+            $srv = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-server'
+            @($srv.spec.egress | Where-Object { $_.to -and $_.to[0].podSelector -and $_.to[0].podSelector.matchLabels['app.kubernetes.io/component'] -eq 'web' }).Count | Should -Be 1
+            $job = Get-Manifest $r.Docs 'NetworkPolicy' 't-zabbix-template-import'
+            @($job.spec.policyTypes) -join ',' | Should -Be 'Ingress,Egress'
+            $job.spec.ingress | Should -BeNullOrEmpty
+            $job.spec.egress[0].to[0].podSelector.matchLabels['app.kubernetes.io/component'] | Should -Be 'web'
+            $job.spec.egress[0].ports[0].port | Should -Be '8080'
+        }
+
+        It 'quotes the templates.import file names, so YAML reads them as strings (true, 1_000)' {
+            $r = Invoke-Helm @() 't' @('--set-string', 'templates.import.true=x: 1', '--set-string', 'templates.import.1_000=y: 2')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            # Parsed by a real YAML parser (Helm's fromYaml, as Kubernetes reads manifests): unquoted,
+            # true would be a boolean and 1_000 the number 1000.
+            $parse = Join-Path $TestDrive 'yaml-parse'
+            New-Item -ItemType Directory -Force "$parse/templates" | Out-Null
+            [IO.File]::WriteAllText("$parse/Chart.yaml", "apiVersion: v2`nname: yaml-parse`nversion: 0.0.1`n")
+            [IO.File]::WriteAllText("$parse/templates/out.yaml", '{{ range $p, $_ := .Files.Glob "in/*.yaml" }}# {{ base $p }} {{ $.Files.Get $p | fromYaml | toJson }}{{ "\n" }}{{ end }}')
+            New-Item -ItemType Directory -Force "$parse/in" | Out-Null
+            [IO.File]::WriteAllText("$parse/in/cm0.yaml", (Get-Doc $r.Text 'ConfigMap' 't-zabbix-template-import-0'))
+            [IO.File]::WriteAllText("$parse/in/cm1.yaml", (Get-Doc $r.Text 'ConfigMap' 't-zabbix-template-import-1'))
+            [IO.File]::WriteAllText("$parse/in/job.yaml", (Get-Doc $r.Text 'Job' 't-zabbix-template-import'))
+            $out = Join-Output (helm template p $parse 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $parsed = @{}
+            foreach ($m in [regex]::Matches($out, '(?m)^# (\S+)\.yaml (\{.*\})$')) { $parsed[$m.Groups[1].Value] = $m.Groups[2].Value | ConvertFrom-Json -AsHashtable }
+            $parsed.Keys.Count | Should -Be 3
+            @($parsed['cm0'].data.Keys) | Should -Be @('1_000')
+            $parsed['cm0'].data['1_000'] | Should -Be "y: 2`n"
+            @($parsed['cm1'].data.Keys) | Should -Be @('true')
+            $items = @(($parsed['job'].spec.template.spec.volumes | Where-Object { $_.name -eq 'templates' }).projected.sources.configMap.items)
+            $items.Count | Should -Be 2
+            foreach ($i in $items) {
+                $i.key | Should -BeOfType [string]
+                $i.path | Should -BeOfType [string]
+            }
+            @($items.key) -join ',' | Should -BeExactly '1_000,true'
+            @($items.path) -join ',' | Should -BeExactly 'import/1_000,import/true'
+        }
+
+        It 'leaves templates.link of the cluster host to the register Job, which creates it (remote mode)' {
+            $set = $TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', 'templates.link.k8s-c1={ICMP Ping,Other}', 'templates.link.h={x}')
+            $r = Get-Rendered $set
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-template-import') 'import'
+            # Other hosts: linked (and checked before any import) by the import Job.
+            Get-Env $c 'ZBX_LINKS' | Should -BeExactly "`"h`"`t`"x`""
+            Get-Env $c 'ZBX_REGISTER_HOST' | Should -BeExactly '"k8s-c1"'
+            Get-Env $c 'ZBX_REGISTER_LINKS' | Should -BeExactly "`"ICMP Ping`"`n`"Other`""
+            $reg = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register'
+            Get-Env $reg 'ZBX_EXTRA_TEMPLATES' | Should -BeExactly "`"ICMP Ping`"`n`"Other`""
+            # Only the cluster's host: no other host and no ZBX_LINKS.
+            $only = Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', 'templates.link.k8s-c1={ICMP Ping}'))
+            $oc = Get-ContainerSpec (Get-Manifest $only.Docs 'Job' 't-zabbix-template-import') 'import'
+            $oc.Env.Contains('ZBX_LINKS') | Should -BeFalse
+            Get-Env $oc 'ZBX_REGISTER_LINKS' | Should -BeExactly '"ICMP Ping"'
+            # Without the register Job (or without kubernetesMonitoring) the host is the user's: the import Job links it.
+            foreach ($off in @('proxy.register.enabled=false'), @('kubernetesMonitoring.enabled=false', 'proxy.register.enabled=true')) {
+                $o = Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'templates.link.k8s-c1={ICMP Ping}') + $off)
+                $o.ExitCode | Should -Be 0 -Because $o.Text
+                $c2 = Get-ContainerSpec (Get-Manifest $o.Docs 'Job' 't-zabbix-template-import') 'import'
+                Get-Env $c2 'ZBX_LINKS' | Should -BeExactly "`"k8s-c1`"`t`"ICMP Ping`""
+                $c2.Env.Contains('ZBX_REGISTER_LINKS') | Should -BeFalse
+            }
+            # No templates.link for that host: the register Job gets none.
+            $none = Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true', 'templates.link.h={x}'))
+            (Get-ContainerSpec (Get-Manifest $none.Docs 'Job' 't-zabbix-proxy-register') 'register').Env.Contains('ZBX_EXTRA_TEMPLATES') | Should -BeFalse
+        }
+
+        It 'refuses the proxy''s template-sync with <Peers> but no apiEgress (its API rule would allow any address)' -ForEach @(
+            @{ Peers = 'apiServerPeers' }
+            @{ Peers = 'stateMetricsPeers' }
+            @{ Peers = 'nodeExporterPeers' }
+        ) {
+            $base = $TRemote + $TApi + $TFolder + @('kubernetesMonitoring.enabled=true', "kubernetesMonitoring.$Peers[0].ipBlock.cidr=10.0.0.0/24")
+            $r = Get-Rendered $base
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match 'templates\.folder\.enabled runs the template-sync container in the proxy pod, .*allows port 443 to any address, which undoes kubernetesMonitoring\.apiServerPeers, stateMetricsPeers and nodeExporterPeers.*Set nodeAgent\.autoregistration\.apiEgress to the central API''s address'
+            # With apiEgress: the proxy's egress has that rule, and no other rule to any address on 443.
+            $ok = Get-Rendered ($base + @('nodeAgent.autoregistration.apiEgress[0].to[0].ipBlock.cidr=192.0.2.10/32', 'nodeAgent.autoregistration.apiEgress[0].ports[0].port=443'))
+            $ok.ExitCode | Should -Be 0 -Because $ok.Text
+            $eg = @((Get-Manifest $ok.Docs 'NetworkPolicy' 't-zabbix-proxy').spec.egress)
+            @($eg | Where-Object { $_.to -and $_.to[0].ipBlock -and $_.to[0].ipBlock.cidr -eq '192.0.2.10/32' }).Count | Should -Be 1
+            @($eg | Where-Object { -not $_.to -and @($_.ports.port) -contains '443' }).Count | Should -Be ($Peers -eq 'apiServerPeers' ? 0 : 1)
+            # Without NetworkPolicies, or without the folder, nothing to refuse.
+            (Get-Rendered ($base + @('networkPolicy.enabled=false'))).ExitCode | Should -Be 0
+            (Get-Rendered ($TRemote + $TApi + @('kubernetesMonitoring.enabled=true', "kubernetesMonitoring.$Peers[0].ipBlock.cidr=10.0.0.0/24"))).ExitCode | Should -Be 0
+        }
+
+        It 'reduces the PVC discovery to its LLD macros and discards an unchanged list (preprocessing)' {
+            $y = [IO.File]::ReadAllText("$Chart/files/zabbix-templates/kubernetes_pvc_usage.yaml")
+            $lld = $y.Substring($y.IndexOf('key: kube.pvc.usage.discovery'))
+            $pre = $lld.Substring($lld.LastIndexOf("          preprocessing:`n"))
+            $pre | Should -Match "(?s)^          preprocessing:\n            - type: JSONPATH\n.*?- type: JAVASCRIPT\n.*?- type: DISCARD_UNCHANGED_HEARTBEAT\n              parameters:\n                - 1h\n      tags:"
+            foreach ($f in 'namespace', 'pvc', 'node', 'usable') { $pre | Should -Match "\b${f}: p\.$f\b|\b${f}: \(typeof p\.$f" }
+        }
+
+        It 'renders values from earlier chart versions (helm upgrade --reuse-values): <Why>' -ForEach @(
+            @{ Why = 'no templates section'; Yaml = "templates: null`n" }
+            @{ Why = 'templates.job and templates.folder null'; Yaml = "templates:`n  job: null`n  folder: null`n" }
+            @{ Why = 'no kubernetesMonitoring.templates'; Yaml = "kubernetesMonitoring:`n  templates: null`n" }
+        ) {
+            $f = Join-Path $TestDrive 'old.yaml'
+            [IO.File]::WriteAllText($f, $Yaml)
+            $r = Invoke-Helm @() 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $r.Text | Should -Not -Match 'template-import|template-sync'
+            # With the Job on (only templates.link given: --set can't add under a null), values.yaml's defaults are filled in.
+            $link = Join-Path $TestDrive 'link.yaml'
+            [IO.File]::WriteAllText($link, "templates:`n  link:`n    h: [x]`n")
+            $on = Invoke-Helm @() 't' @('-f', $f, '-f', $link)
+            $on.ExitCode | Should -Be 0 -Because $on.Text
+            $j = Get-Manifest $on.Docs 'Job' 't-zabbix-template-import'
+            $j.spec.backoffLimit | Should -Be '2'
+            $j.spec.activeDeadlineSeconds | Should -Be '900'
+            (Get-ContainerSpec $j 'import').Container.resources.limits.memory | Should -Be '128Mi'
+        }
+
+        It 'gives each built-in template a revision (template tag chart-template-revision)' {
+            foreach ($f in 'kubernetes_pvc_usage.yaml', 'kubernetes_cluster_extended.yaml') {
+                $y = [IO.File]::ReadAllText("$Chart/files/zabbix-templates/$f")
+                # The template's own tags (indented 8), as template-import.sh reads them.
+                $y | Should -Match "(?m)^        - tag: chart-template-revision\n          value: '[1-9][0-9]*'$"
+                $y | Should -Match "(?m)^      template: '[^']+'$"
+                ([regex]::Matches($y, 'chart-template-revision$', 'Multiline')).Count | Should -Be 1
+            }
+        }
+
+        It 'renders no null keys' {
+            Get-NullKeys (Get-Rendered ($TOn + $TFolder + @('templates.link.h={x}'))).Text | Should -BeNullOrEmpty
+            # Only links: no template files, so no templates volume (an empty projected volume's sources would be null).
+            $links = Get-Rendered @('templates.link.h={x}')
+            Get-NullKeys $links.Text | Should -BeNullOrEmpty
+            @((Get-Manifest $links.Docs 'Job' 't-zabbix-template-import').spec.template.spec.volumes.name) | Should -Not -Contain 'templates'
+            Get-NullKeys (Get-Rendered ($TRemote + $TApi + $TOn + $TFolder + @('proxy.register.enabled=true'))).Text | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'on/off values must be booleans' {
+        BeforeDiscovery {
+            # Every on/off value of the chart, with its default. A string is true for the
+            # templates' "if" unless empty, so "false" would turn things on.
+            $script:BoolFlags = [ordered]@{
+                'server.enabled' = $true; 'server.icmpPing' = $true; 'server.enableGlobalScripts' = $false
+                'web.enabled' = $true; 'agent.enabled' = $true; 'admin.setPassword' = $true; 'dbInit.enabled' = $true
+                'database.bundled.persistence.enabled' = $true; 'javaGateway.enabled' = $false; 'snmptraps.enabled' = $false
+                'ingress.enabled' = $false; 'networkPolicy.enabled' = $true; 'networkPolicy.allowDNS' = $true
+                'networkPolicy.serverAllowAllEgress' = $false; 'proxy.enabled' = $false; 'proxy.psk.enabled' = $true
+                'proxy.register.enabled' = $false; 'proxy.register.takeOver' = $false; 'proxy.persistence.enabled' = $false
+                'kubernetesMonitoring.enabled' = $false; 'kubernetesMonitoring.nodeProxy' = $true
+                'nodeAgent.enabled' = $false; 'nodeAgent.psk.enabled' = $true; 'nodeAgent.setup.enabled' = $true
+                'nodeAgent.autoregistration.takeOverPsk' = $false; 'nodeAgent.autoregistration.rotatePsk' = $false
+                'nodeAgent.autoregistration.allowInsecureHttp' = $false
+            }
+        }
+        BeforeAll {
+            function Get-Kinds($R) { @($R.Docs | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.kind } | ForEach-Object { "$($_.kind) $($_.metadata.name)" } | Sort-Object) }
+        }
+
+        It 'refuses <Path> as the string "false" or "true", or the number 0 or 1' -ForEach @($BoolFlags.Keys | ForEach-Object { @{ Path = $_ } }) {
+            foreach ($v in 'false', 'true') {
+                $r = Invoke-Helm @() 't' @('--set-string', "$Path=$v")
+                $r.ExitCode | Should -Not -Be 0 -Because "--set-string $Path=$v"
+                $r.Text | Should -Match ([regex]::Escape("$Path must be true or false, got string `"$v`""))
+            }
+            foreach ($v in '0', '1') {
+                $r = Invoke-Helm @("$Path=$v")
+                $r.ExitCode | Should -Not -Be 0 -Because "--set $Path=$v"
+                $r.Text | Should -Match ([regex]::Escape("$Path must be true or false, got int64 $v"))
+            }
+        }
+
+        It 'refuses a quoted "false" from a values file' {
+            $f = Join-Path $TestDrive 'quoted.yaml'
+            Set-Content $f "kubernetesMonitoring:`n  nodeProxy: `"false`"`n"
+            $r = Invoke-Helm @() 't' @('-f', $f)
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match 'kubernetesMonitoring\.nodeProxy must be true or false, got string "false"'
+        }
+
+        It 'refuses null for a value without a default of its own, and takes null as false for the autoregistration switches' {
+            $r = Get-Rendered @('server.icmpPing=null')
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match 'server\.icmpPing must be true or false, got null'
+            (Get-Rendered @('nodeAgent.autoregistration.rotatePsk=null', 'nodeAgent.autoregistration.takeOverPsk=null', 'nodeAgent.autoregistration.allowInsecureHttp=null')).ExitCode | Should -Be 0
+        }
+
+        It 'renders with every on/off value set to its default as a real boolean' -ForEach @(@{ Defaults = $BoolFlags }) {
+            $set = @($Defaults.Keys | ForEach-Object { "$_=$("$($Defaults[$_])".ToLower())" })
+            $r = Get-Rendered $set
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-Kinds $r | Should -Be (Get-Kinds $Default)
+        }
+
+        It 'turns things off with real booleans: <Why>' -ForEach @(
+            @{ Why = 'no Kubernetes RBAC'; Set = @('kubernetesMonitoring.enabled=false') }
+            @{ Why = 'no PSK rotation'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.autoregistration.rotatePsk=false', 'nodeAgent.autoregistration.takeOverPsk=false') }
+        ) {
+            $r = Get-Rendered $Set
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            @($r.Docs | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.kind -eq 'ClusterRole' }) | Should -BeNullOrEmpty
+            $job = $r.Docs | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.kind -eq 'Job' -and $_.metadata.name -eq 't-zabbix-node-agent-setup' }
+            if ($job) {
+                $c = (Get-ContainerSpec $job 'setup').Env
+                $c.Contains('ZBX_PSK_ROTATE') | Should -BeFalse
+                $c.Contains('ZBX_PSK_TAKEOVER') | Should -BeFalse
+            }
+        }
+
+        It 'checks them in remote mode too (proxy.psk.enabled)' {
+            $r = Invoke-Helm @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1', 'proxy.enabled=true',
+                'proxy.serverAddress=z', 'proxy.hostname=p') 't' @('--set-string', 'proxy.psk.enabled=false')
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match 'proxy\.psk\.enabled must be true or false, got string "false"'
+        }
+    }
+
     It 'puts SNMP traps on their own Service' {
         $r = Get-Rendered @('snmptraps.enabled=true', 'snmptraps.service.type=LoadBalancer')
         $t = Get-Manifest $r.Docs 'Service' 't-zabbix-snmptraps'
@@ -1957,7 +4971,7 @@ Describe 'Chart' {
 
     It 'refuses <Set>' -ForEach @(
         @{ Set = @('workload.kind=DaemonSet'); Why = 'must be Deployment, StatefulSet or Singleton' }
-        @{ Set = @('database.mode=sqlite'); Why = 'database.mode must be bundled or external' }
+        @{ Set = @('database.mode=sqlite'); Why = 'database.mode must be bundled, external or none' }
         @{ Set = @('database.mode=external'); Why = 'needs database.external.existingSecret' }
         @{ Set = @('database.mode=external', 'database.external.uri=mysql://x'); Why = 'must start with postgresql://' }
         @{ Set = @('database.mode=external', 'database.external.uri=postgresql://x/y', 'database.external.existingSecret=s'); Why = 'not both' }

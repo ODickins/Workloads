@@ -1,0 +1,228 @@
+{{- include "zabbix.validate" . -}}
+{{- define "zabbix.proxyPod" -}}
+{{- $p := .Values.proxy -}}
+{{- $kind := include "zabbix.kind" . -}}
+{{- $sc := .Values.securityContext -}}
+metadata:
+  {{- /* checksum/psk: the proxy reads its PSK only at start, so a changed key restarts it
+         (generated Secret: the cached value the Secret is rendered from; existingSecret: what
+         lookup finds, nothing without cluster access). No scripts checksum: the pod doesn't use
+         the scripts ConfigMap. */}}
+  {{- $psk := "" }}
+  {{- if $p.psk.enabled }}
+  {{- $psk = include "zabbix.proxy.pskChecksum" . }}
+  {{- end }}
+  {{- $sync := eq (include "zabbix.templates.sync" .) "proxy" }}
+  {{- $annotations := ternary (printf "checksum/psk: %s" $psk) "" (ne $psk "") }}
+  {{- if $sync }}{{ $annotations = trim (printf "%s\n%s" $annotations (include "zabbix.templates.syncAnnotation" .)) }}{{ end }}
+  {{- include "zabbix.podMetadata" (dict "root" . "component" "proxy" "defaultContainer" "proxy" "noScriptsChecksum" true "annotations" $annotations) | nindent 2 }}
+spec:
+  {{- include "zabbix.podCommon" (dict "root" . "securityContext" .Values.podSecurityContext) | nindent 2 }}
+  containers:
+    - name: proxy
+      image: {{ include "zabbix.image" (dict "root" . "image" "proxy") | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- with $sc }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $p.psk.enabled }}
+      # The PSK identity from its file, without trailing line breaks (as the register Job reads
+      # it), then the image's own entrypoint and command.
+      command: {{ include "zabbix.proxy.withIdentity" . }}
+      args: ["/usr/sbin/zabbix_proxy", "--foreground", "-c", "/etc/zabbix/zabbix_proxy.conf"]
+      {{- end }}
+      env:
+        # Active proxy: it connects to the central server's trapper (Server = address:port).
+        - name: ZBX_PROXYMODE
+          value: "0"
+        - name: ZBX_SERVER_HOST
+          value: {{ include "zabbix.proxy.serverHost" . | quote }}
+        # Must match the proxy's name in the central Zabbix.
+        - name: ZBX_HOSTNAME
+          value: {{ toString $p.hostname | quote }}
+        - name: ZBX_PROXYCONFIGFREQUENCY
+          value: {{ toString $p.configFrequency | quote }}
+        - name: ZBX_DATASENDERFREQUENCY
+          value: {{ toString $p.dataSenderFrequency | quote }}
+        - name: ZBX_CACHESIZE
+          value: {{ toString $p.cacheSize | quote }}
+        - name: ZBX_STARTPOLLERS
+          value: {{ toString $p.startPollers | quote }}
+        - name: ZBX_STARTHTTPPOLLERS
+          value: {{ toString $p.startHTTPPollers | quote }}
+        - name: ZBX_STARTHTTPAGENTPOLLERS
+          value: {{ toString $p.startHTTPAgentPollers | quote }}
+        {{- if $p.psk.enabled }}
+        - name: ZBX_TLSCONNECT
+          value: psk
+        - name: ZBX_TLSACCEPT
+          value: psk
+        # ZBX_TLSPSKIDENTITY is read from the identity file at start (command above).
+        - name: ZBX_TLSPSKFILE
+          value: /run/secrets/zabbix-proxy/psk
+        {{- end }}
+        {{- with $p.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - name: trapper
+          containerPort: 10051
+          protocol: TCP
+      # The first start creates the SQLite schema (a few seconds).
+      startupProbe:
+        tcpSocket:
+          port: trapper
+        periodSeconds: 5
+        failureThreshold: 60
+      readinessProbe:
+        tcpSocket:
+          port: trapper
+        periodSeconds: 10
+      livenessProbe:
+        tcpSocket:
+          port: trapper
+        periodSeconds: 20
+        failureThreshold: 6
+      {{- with $p.resources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumeMounts:
+        {{- /* Keep /var/lib/zabbix/db_data in step with the "mountPaths" given to zabbix.workload
+               below (a Singleton's storage entry). The image's entrypoint keeps the SQLite file
+               there (<hostname>.sqlite). */}}
+        - name: data
+          mountPath: /var/lib/zabbix/db_data
+        - name: tmp
+          mountPath: /tmp
+        # The entrypoint runs `openssl rehash` here.
+        - name: ssl-ca-internal
+          mountPath: /var/lib/zabbix/ssl/ssl_ca_internal
+        {{- if $p.psk.enabled }}
+        - name: psk
+          mountPath: /run/secrets/zabbix-proxy
+          readOnly: true
+        {{- end }}
+    {{- if $sync }}
+    {{- include "zabbix.templates.syncContainer" (dict "root" . "claims" (ternary (dict "data" "/var/lib/zabbix/db_data") dict $p.persistence.enabled)) | nindent 4 }}
+    {{- end }}
+  volumes:
+    # Sockets and the PID file.
+    - name: tmp
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Mi
+    - name: ssl-ca-internal
+      emptyDir:
+        sizeLimit: 1Mi
+    {{- if $p.psk.enabled }}
+    - name: psk
+      secret:
+        secretName: {{ include "zabbix.proxy.pskSecret" . }}
+        defaultMode: 0440
+        items:
+          - key: identity
+            path: identity
+          - key: psk
+            path: psk
+    {{- end }}
+    {{- if not $p.persistence.enabled }}
+    # The SQLite database: the configuration is fetched again by a new pod.
+    - name: data
+      emptyDir:
+        sizeLimit: {{ $p.persistence.size }}
+    {{- else if eq $kind "Deployment" }}
+    - name: data
+      persistentVolumeClaim:
+        claimName: {{ default (printf "%s-data" (include "zabbix.proxyName" .)) $p.persistence.existingClaim }}
+    {{- end }}
+    {{- if $sync }}
+    {{- include "zabbix.templates.syncVolumes" . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- if .Values.proxy.enabled }}
+{{- $p := .Values.proxy }}
+{{- $name := include "zabbix.proxyName" . }}
+{{- $kind := include "zabbix.kind" . }}
+{{- $claims := dict }}
+{{- if $p.persistence.enabled }}{{ $_ := set $claims "data" $p.persistence }}{{ end }}
+{{- if and $p.psk.enabled (not $p.psk.existingSecret) }}
+{{- /* Rendered from the cached data the proxy pod's checksum/psk hashes (zabbix.proxy.pskData). */}}
+{{- $data := include "zabbix.proxy.pskData" . | fromJson }}
+# PSK between the proxy and the central server, generated once and kept (like the other
+# generated Secrets). Enter it on the proxy in the central Zabbix, or let proxy.register do it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "zabbix.proxy.pskSecret" . }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "proxy") | nindent 4 }}
+  annotations:
+    # The central server has this key for the proxy: a new one would lock the proxy out.
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+  identity: {{ $data.identity }}
+  psk: {{ $data.psk }}
+---
+{{- end }}
+# Proxy: agents in the cluster send their active checks here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "proxy") | nindent 4 }}
+  {{- with $p.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "zabbix.selectorLabels" (dict "root" . "component" "proxy") | nindent 4 }}
+  ports:
+    - name: trapper
+      port: {{ $p.service.port }}
+      targetPort: trapper
+      protocol: TCP
+{{- if eq $kind "StatefulSet" }}
+---
+# Headless Service: the StatefulSet's serviceName (pod DNS identity).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-headless
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "proxy") | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "zabbix.selectorLabels" (dict "root" . "component" "proxy") | nindent 4 }}
+  ports:
+    - name: trapper
+      port: {{ $p.service.port }}
+      targetPort: trapper
+      protocol: TCP
+{{- end }}
+{{- if and $p.persistence.enabled (eq $kind "Deployment") (not $p.persistence.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}-data
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "proxy") | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    {{- with $p.persistence.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- include "zabbix.pvcSpec" (dict "p" $p.persistence) | nindent 2 }}
+{{- end }}
+---
+{{ include "zabbix.workload" (dict "root" . "name" $name "component" "proxy" "why" "a second proxy with the same name would fetch the same configuration and send the same items again (and the claim is ReadWriteOnce)." "template" (include "zabbix.proxyPod" .) "claims" $claims "mountPaths" (dict "data" "/var/lib/zabbix/db_data")) }}
+{{- end }}
