@@ -45,7 +45,13 @@ image:
     repository: docker.io/library/postgres
     tag: 18-alpine
     digest: sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
-  # curl, for the node agents' setup Job (nodeAgent.setup): it configures Zabbix over its API.
+  # Zabbix proxy with its own SQLite database (proxy.enabled, remote mode). The same Zabbix
+  # version as the server: a proxy only talks to a server of its own major version.
+  proxy:
+    repository: docker.io/zabbix/zabbix-proxy-sqlite3
+    tag: alpine-8.0.0
+    digest: sha256:7be029140ccdb35da8cdd64e1f0156d93d85b59e7980232454f12d3199122800
+  # curl, for the hook Jobs (nodeAgent.setup, proxy.register): they configure Zabbix over its API.
   curl:
     repository: docker.io/curlimages/curl
     tag: 8.23.0
@@ -57,7 +63,9 @@ fullnameOverride: ""
 
 database:
   # bundled = one PostgreSQL pod managed by this chart. external = your own PostgreSQL, e.g. a
-  # CloudNativePG cluster. Zabbix 8.0 supports PostgreSQL 15-18.
+  # CloudNativePG cluster. Zabbix 8.0 supports PostgreSQL 15-18. none = no database, for remote
+  # mode (server.enabled=false; the proxy keeps its own SQLite file): required there, refused with
+  # the server.
   mode: bundled
 
   external:
@@ -161,6 +169,13 @@ admin:
   passwordKey: password
 
 server:
+  # The Zabbix server pod (and the "db" init container, the scripts ConfigMap, the database).
+  # false = remote mode: this release runs no server, web frontend or database, only what
+  # monitors this cluster for a central Zabbix server elsewhere: the proxy (proxy.enabled), node
+  # agents (nodeAgent) and the API access for the Kubernetes template (kubernetesMonitoring).
+  # Then also set web.enabled=false and database.mode=none (the render fails otherwise, so a
+  # typo can't silently drop a database). See the README, Remote cluster.
+  enabled: true
   # Trapper port: agents (active checks), proxies and zabbix_sender connect here.
   service:
     # ClusterIP is enough for agents and proxies inside the cluster. LoadBalancer/NodePort to
@@ -222,15 +237,23 @@ agent:
 nodeAgent:
   enabled: false
   # Where the agents send their data (Zabbix's ServerActive: host:port, several comma
-  # separated). Empty = this release's server, <fullname>-server.<namespace>.svc:<server port>.
-  # Set it to use a remote Zabbix server instead; then:
+  # separated). Empty = this release's server, <fullname>-server.<namespace>.svc:<server port>;
+  # with proxy.enabled (remote mode): this release's proxy, <fullname>-proxy.<namespace>.svc:
+  # <proxy.service.port>, which forwards to the central server (README, Remote cluster).
+  # Set it to send straight to another Zabbix server (no proxy) instead; then:
   #  - the authentication must be chosen explicitly (see psk below), or the render fails;
   #  - the setup Job doesn't run (it only configures the in-cluster Zabbix): set up the remote
   #    server yourself (README, Node agents: remote server);
   #  - nodeCidrs isn't needed (the agents' egress is not limited by this chart).
   serverActive: ""
   # Sent by every agent at registration (HostMetadata). The autoregistration action matches
-  # hosts whose metadata contains it.
+  # hosts whose metadata contains it. With proxy.enabled the agents send "<hostMetadata>
+  # <clusterName>" (e.g. "k8s-node prod-eu"), so one central server can tell the clusters apart.
+  # With the in-cluster server and clusterName set they send "<hostMetadata> <clusterName>" too,
+  # and the in-cluster action matches exactly that (regular expression), so it doesn't also take
+  # the agents of remote clusters that register on this server through their proxies: set
+  # clusterName on a central install that remote clusters register their node agents on
+  # (README, Node agents in a remote cluster).
   hostMetadata: k8s-node
   # Host group the nodes are added to (created when missing).
   hostGroup: Kubernetes nodes
@@ -242,11 +265,27 @@ nodeAgent:
   psk:
     # In-cluster server: true = a PSK identity and a 32-byte key are generated once into the
     # Secret <fullname>-node-agent-psk (kept across upgrades and on uninstall), and the setup Job
-    # sets them as Zabbix's autoregistration PSK (a global Zabbix setting: README).
-    # Remote server (serverActive set): must be chosen explicitly, either
+    # sets them as Zabbix's autoregistration PSK (a global Zabbix setting: README). The Job
+    # records the identity and the key's SHA-256 in the global macro
+    # {$K8S.NODE.AUTOREG.PSK.IDENTITY} and refuses to replace a PSK recorded there with another
+    # identity or key (e.g. a remote cluster's), or one that no macro records
+    # (autoregistration.takeOverPsk, rotatePsk below): every
+    # release that registers node agents on one server must use the same identity and key, so
+    # with remote clusters give this server's release the shared existingSecret too.
+    # Remote server (serverActive set) or the proxy (proxy.enabled): must be chosen explicitly,
+    # either
     #   true with existingSecret: the PSK the remote server expects, or
     #   false: unencrypted, a deliberate choice (the render fails with true and no existingSecret,
     #   as a generated key could never match the remote server's).
+    # Through the proxy the agents still autoregister on the central server, and the proxy
+    # checks their PSK against the central server's autoregistration PSK: one global Zabbix
+    # setting, shared by every cluster and agent that registers there. So existingSecret must
+    # hold that identity and key (the same Secret in every cluster). With
+    # autoregistration.apiUrl the setup Job sets it on the central server from this Secret (and
+    # refuses, as above, when the central server has another one).
+    # false with the setup Job: it adds "No encryption" to the server's accepted autoregistration
+    # connections (a global setting; with apiUrl the CENTRAL server's): anyone who reaches that
+    # server's trapper (or this proxy) can then register hosts without a key.
     enabled: true
     # Existing Secret with the keys "identity" (the PSK identity) and "psk" (the key: 32 to 512
     # hex digits; trailing line breaks are ignored). Empty = generated (in-cluster only). With
@@ -259,23 +298,83 @@ nodeAgent:
   # NetworkPolicy (networkPolicy.enabled) for the in-cluster server: the agents use the host's
   # network, so their connections come from the nodes' addresses, which no podSelector matches.
   # The node address ranges (CIDRs) to let in to the trapper port. Required when the network
-  # policy is on and the agents use the in-cluster server. (With trapperFrom: [] the trapper is
+  # policy is on and the agents use the in-cluster server or proxy (the proxy's port 10051:
+  # proxy.trapperFrom only lets in pods by default). (With trapperFrom: [] the trapper is
   # open to all anyway; this keeps the nodes in once you restrict it. The server's own node is
   # always let in by Kubernetes.) Some CNI plugins send node-to-pod
   # traffic from another address (e.g. Calico's tunnel address) or don't apply ipBlock to
   # nodes (Cilium by default): see the README. Environment specific: set it in your own values.
   # e.g. [10.0.0.0/24]
   nodeCidrs: []
-  # How the setup Job (below) authenticates to the in-cluster Zabbix API.
+  # How the setup Job (below) authenticates to the in-cluster Zabbix API, or to a central one.
   autoregistration:
+    # Remote mode (proxy.enabled): the central Zabbix server's API, e.g.
+    # https://zabbix.example.com/api_jsonrpc.php. Set (with apiTokenSecret, a token of that
+    # server) to let the setup Job configure the central server instead of an in-cluster one:
+    # host group, templates, PSK as above, and the action "k8s node agents (<clusterName>)",
+    # which also needs "Proxy = proxy.hostname" (the agents connect through the proxy, so Zabbix
+    # creates their hosts monitored by it): one action per cluster on one central server. The
+    # proxy must exist there first (proxy.register does that, and runs before this Job). Empty =
+    # no Job in remote mode: create the action yourself (README, Remote cluster). proxy.register
+    # uses the same URL and token. Refused without proxy.enabled.
+    # https:// only, unless allowInsecureHttp (below); no user:password@ in it (the Jobs log
+    # the URL).
+    # If the API can't be reached, the Jobs that use it (setup, proxy.register) fail after their
+    # timeoutSeconds (plus up to 120 s for the calls: activeDeadlineSeconds); the
+    # post-install/post-upgrade hook fails and the release is marked failed (with --atomic, or
+    # --rollback-on-failure, Helm rolls the whole release back, the proxy included). Helm waits
+    # for each hook Job at most --timeout (default 5m) and marks the release failed when that
+    # runs out first, while the Job goes on in the cluster: give helm a --timeout above the
+    # longest Job's limit (setup: nodeAgent.setup.timeoutSeconds + 120 s, 12m with the default
+    # 600; proxy.register: proxy.register.timeoutSeconds + 120 s, 4m), e.g. --timeout 15m, or
+    # lower nodeAgent.setup.timeoutSeconds in remote mode (the central API is up already: 120
+    # fits in the default 5m). Make sure the API answers from this cluster before you install.
+    apiUrl: ""
+    # true = accept an http:// apiUrl. The central server's API token, and with proxy.register
+    # and kubernetesMonitoring this cluster's ServiceAccount token (in {$KUBE.API.TOKEN}), then
+    # cross the network unencrypted, readable and replayable by anyone on the path. Only for a
+    # path you trust (e.g. a test setup); the notes warn. false = the render fails on http://.
+    allowInsecureHttp: false
+    # NetworkPolicy (networkPolicy.enabled) egress rules for the Jobs that use apiUrl (setup,
+    # proxy.register), replacing the default: the URL's port (443/80 without one), any address.
+    # Set it when the policy must see another port, e.g. an apiUrl that is a Service in this
+    # cluster whose targetPort differs from its port (the policy applies after the Service's
+    # DNAT, to the pod's port), or to narrow the peers. A list of NetworkPolicy egress rules
+    # (DNS stays allowed by networkPolicy.allowDNS), e.g.
+    #   - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: zabbix } } }]
+    #     ports: [{ port: 8080, protocol: TCP }]
+    apiEgress: []
+    # With an https:// apiUrl: an existing Secret with the CA certificate(s) (PEM) to verify the
+    # central server's certificate with, e.g. { name: zabbix-central-ca, key: ca.crt }. Empty
+    # name = the curl image's CA bundle (public CAs). Used by the setup Job and proxy.register.
+    caSecret:
+      name: ""
+      key: ca.crt
     # Existing Secret with an API token (Users > API tokens) of a Super admin user, e.g. Admin:
     # { name: zabbix-api-token, key: token }. Recommended: the Job then sends the token, never
     # signs in, and doesn't need the admin Secret, so changing Admin's password in the UI
     # doesn't break it. Empty name = sign in as Admin with the admin Secret, which must then
-    # always hold Admin's current password.
+    # always hold Admin's current password. With apiUrl: a token of the central server, in a
+    # Secret in this release's namespace (required: the Jobs never sign in to a central server).
     apiTokenSecret:
       name: ""
       key: token
+    # With psk.enabled, the setup Job records the autoregistration PSK it sets (a global Zabbix
+    # setting) in the global macro {$K8S.NODE.AUTOREG.PSK.IDENTITY}: the identity, and the key's
+    # SHA-256 in its description (never the key). It refuses to replace a PSK the server has
+    # unless that macro records the same identity and key (README, PSK).
+    # true = replace an autoregistration PSK that the server has but no macro records (set by
+    # hand, or by something else) with this release's, and record it. Use it when that PSK is
+    # this release's anyway, or nothing uses it any more: agents that use another one can no
+    # longer register new nodes. Instead you can create the macro by hand with this release's
+    # identity and key hash (README, PSK). Once the macro exists it has no effect.
+    takeOverPsk: false
+    # true = replace the recorded autoregistration PSK (another identity, or the same identity
+    # with another key) with this release's: to change the shared key on purpose. Set it for one
+    # upgrade of one release, then remove it, and give every other release that registers node
+    # agents on that server the new Secret (README, PSK: rotating the key). Left on, every
+    # upgrade overwrites whatever another release set (the notes warn).
+    rotatePsk: false
   # Post-install/post-upgrade Job that configures the in-cluster Zabbix over its API (with the
   # API token above, else as Admin with the admin Secret): host group, templates, the
   # autoregistration action "k8s node agents (<release>)" and, with psk.enabled, the
@@ -288,7 +387,11 @@ nodeAgent:
   setup:
     enabled: true
     # Seconds to wait for the frontend's API (on a new install: the schema creation and the
-    # Admin password change come first). Give helm enough time too: --timeout 15m.
+    # Admin password change come first), or the central server's. The Job's limit
+    # (activeDeadlineSeconds) is this plus 300 s for the calls (120 s with the central
+    # server's API), and Helm waits for a hook Job at most --timeout (default 5m): give helm
+    # more time than the Job, --timeout 15m, or Helm marks the release failed first while the Job
+    # goes on (and with --atomic rolls back a release whose Job would have succeeded).
     timeoutSeconds: 600
     # Retries of a failed Job, 0 to 3 (the render fails otherwise). Each attempt signs in as
     # Admin once, so a wrong admin Secret fails 1 + backoffLimit logins per run (at most 4, below
@@ -399,6 +502,187 @@ nodeAgent:
     seccompProfile:
       type: RuntimeDefault
 
+# Name of this cluster in a central Zabbix server (remote mode, proxy.enabled): the cluster's
+# host is "k8s-<clusterName>" (proxy.register), the node agents send "<nodeAgent.hostMetadata>
+# <clusterName>" and their action is "k8s node agents (<clusterName>)". Required with
+# proxy.enabled; letters, digits, ".", "_" and "-", unique among the clusters of that server.
+# On the central install itself (full mode with nodeAgent): set it when remote clusters register
+# their node agents there, so its own agents send "<hostMetadata> <clusterName>" and its action
+# matches only them (nodeAgent.hostMetadata). Empty = "<hostMetadata>" alone, as before.
+clusterName: ""
+
+# Zabbix proxy (remote mode): with server.enabled=false, a cluster is monitored by a central
+# Zabbix server elsewhere through this proxy. Active mode: the proxy connects out to the central
+# server's trapper (fetches its configuration, sends the data), so nothing needs to reach into
+# this cluster. It runs the checks of the hosts "monitored by" it in Zabbix from inside the
+# cluster (the Kubernetes template's API, kube-state-metrics and node-exporter calls, which a
+# server outside can't reach), and the node agents send to it. Only with server.enabled=false.
+# Runs as workload.kind (Deployment, StatefulSet or Singleton), 1 replica, from
+# image.proxy; restricted Pod Security like the other pods (podSecurityContext). See the README,
+# Remote cluster.
+proxy:
+  enabled: false
+  # The central server's trapper (address or DNS name) and port. Required.
+  serverAddress: ""
+  serverPort: 10051
+  # The proxy's name. Required. It must match the proxy's name in the central Zabbix
+  # (Administration > Proxies) exactly: the server only answers a proxy it knows by this name.
+  # proxy.register creates it under this name.
+  hostname: ""
+  # How often the proxy fetches its configuration from the server, and sends its data, in
+  # seconds (Zabbix's ProxyConfigFrequency, DataSenderFrequency).
+  configFrequency: 10
+  dataSenderFrequency: 1
+  # Configuration cache (CacheSize; Zabbix's default is 8M, too small for the Kubernetes
+  # template's discovered objects in a cluster of some size).
+  cacheSize: 32M
+  # Pollers (StartPollers: also the script items, e.g. the Kubernetes template's "Get state
+  # metrics"), HTTP pollers (StartHTTPPollers: web scenarios) and asynchronous HTTP agent pollers
+  # (StartHTTPAgentPollers: HTTP agent items, e.g. node-exporter and the API's livez/readyz).
+  startPollers: 5
+  startHTTPPollers: 1
+  startHTTPAgentPollers: 1
+  # Extra proxy settings as env vars (ZBX_<OPTION>, see the zabbix-proxy-sqlite3 image), e.g.
+  # - { name: ZBX_DEBUGLEVEL, value: "4" }
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  # ClusterIP Service <fullname>-proxy: the node agents (and other agents in the cluster) send
+  # their active checks here.
+  service:
+    port: 10051
+    annotations: {}
+  # The proxy's SQLite database: its copy of the configuration and the data not sent yet. On an
+  # emptyDir by default (sizeLimit = size): a new pod fetches the configuration again, and only
+  # data collected while the server was unreachable is lost with the pod. enabled = a claim, as
+  # for the bundled database (workload.kind decides how; Singleton: spec.storage).
+  persistence:
+    enabled: false
+    storageClassName: ""
+    accessModes: [ReadWriteOnce]
+    annotations: {}
+    size: 2Gi
+    # Deployment + Singleton only.
+    existingClaim: ""
+  # Encryption between the proxy and the central server (TLS with a pre-shared key).
+  psk:
+    # true = TLSConnect/TLSAccept psk with the identity and key of a Secret: generated once into
+    # <fullname>-proxy-psk (identity = hostname, a 32-byte key in hex; kept across upgrades and
+    # on uninstall), or existingSecret. Enter the same identity and key on the proxy in the
+    # central Zabbix (Administration > Proxies > Encryption: "Connections from proxy" PSK), or
+    # let proxy.register do it. false = unencrypted (the notes warn).
+    enabled: true
+    # Existing Secret with the keys "identity" and "psk" (32 to 512 hex digits). With GitOps
+    # tools that render without cluster access, set this (otherwise every render makes a new key).
+    existingSecret: ""
+  # Optional: a post-install/post-upgrade Job that configures the central server over its API,
+  # with nodeAgent.autoregistration.apiUrl and apiTokenSecret (a Super admin's token; refused
+  # without them):
+  #  - the proxy (proxy.create, or proxy.update in place): name = hostname, active mode, with
+  #    psk.enabled its PSK (Connections from proxy: PSK only), else unencrypted;
+  #  - with kubernetesMonitoring.enabled, the host "k8s-<clusterName>" monitored by that proxy,
+  #    in hostGroup, with the template below linked and the host macros {$KUBE.API.URL},
+  #    {$KUBE.API.TOKEN} (secret text: the token of kubernetesMonitoring's ServiceAccount) and
+  #    {$HTTP.TLS.VERIFY:"Kubernetes Cluster"} = none (kube-state-metrics is plain HTTP).
+  # Idempotent: runs after every install and upgrade and updates what is there (a rotated token
+  # flows through). It only touches what it owns: other macros, templates, groups and settings
+  # of the host and proxy are kept. Never logs the API token, the PSK or the ServiceAccount token.
+  # Ownership: the Job records which cluster registered the proxy in the global macro
+  # {$K8S.PROXY.CLUSTER:"<hostname>"} (value: clusterName), created before the proxy, and refuses
+  # to touch a proxy that another cluster's record names (proxy names must be unique per central
+  # server). README, Registering on the central server.
+  register:
+    enabled: false
+    # true: adopt central objects this chart didn't create: a proxy named hostname with no
+    # {$K8S.PROXY.CLUSTER:"<hostname>"} record (made by hand: the Job records this cluster and
+    # sets its mode and PSK), and a host "k8s-<clusterName>" monitored by the server or a proxy
+    # group (it is then monitored by this proxy). Refused while false. Set it for one upgrade,
+    # once you know they are this cluster's. Never takes over another cluster's record, or a host
+    # monitored by another proxy.
+    takeOver: false
+    # Host group of the cluster's host (created when missing).
+    hostGroup: Kubernetes clusters
+    # Linked to the cluster's host, by name. The Job fails, naming it, if it's missing.
+    template: Kubernetes Cluster by HTTP
+    # Seconds to wait for the central API and for the ServiceAccount token (the central API
+    # should answer at once, the token comes within seconds). An unreachable API fails the Job
+    # after this (its activeDeadlineSeconds is this plus 120 s for the calls: 4m by default, within
+    # Helm's default --timeout of 5m; raise --timeout if you raise this): the hook fails, the
+    # release is marked failed, and --atomic rolls it back, the proxy included
+    # (nodeAgent.autoregistration.apiUrl).
+    timeoutSeconds: 120
+    # Retries of a failed Job, 0 to 3 (as nodeAgent.setup).
+    backoffLimit: 2
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 200m
+        memory: 64Mi
+  # NetworkPolicy (networkPolicy.enabled) of the proxy pod. Who may send to the proxy's port
+  # 10051. Default: pods in the release namespace. [] = anyone. The node agents (host network)
+  # are let in through nodeAgent.nodeCidrs (ipBlock), required then.
+  trapperFrom:
+    - podSelector: {}
+  # Where the central server is, as NetworkPolicy peers (to:), for serverPort. [] = any
+  # address. e.g. [{ ipBlock: { cidr: 203.0.113.10/32 } }]
+  serverEgress: []
+  # What else the proxy may connect to (the hosts it monitors), as NetworkPolicy egress rules.
+  # [] = the defaults: 10050/TCP (Zabbix agents) and 161/UDP (SNMP) anywhere, and with
+  # kubernetesMonitoring.enabled 443/TCP and 6443/TCP (the API server: kubernetes.default.svc,
+  # 6443 after the Service's DNAT on most clusters), 8080/TCP (kube-state-metrics' pod) and
+  # 9100/TCP (node-exporter on the nodes) anywhere (narrowed by kubernetesMonitoring's
+  # apiServerPeers, stateMetricsPeers and nodeExporterPeers). A list replaces all of them (the
+  # render then refuses those peers: put them in your rules); [{}] = anywhere.
+  egress: []
+
+# Kubernetes API access for Zabbix's "Kubernetes Cluster by HTTP" template, in full and remote
+# mode. The template reads the API with the token in the host macro {$KUBE.API.TOKEN}, not with
+# a pod's own token, so no pod mounts it. This adds the ServiceAccount <fullname>-kubernetes
+# (automountServiceAccountToken: false), its token Secret <fullname>-kubernetes-token
+# (kubernetes.io/service-account-token) and a ClusterRole/ClusterRoleBinding
+# (<namespace>-<fullname>-kubernetes) with exactly what the template calls: list endpoints (to
+# find kube-state-metrics), get nodes/proxy (nodeProxy below) and get /livez and /readyz. With
+# networkPolicy.enabled, the server (full mode) or the proxy may connect to 443, 6443, 8080 and
+# 9100. Not installed by this chart: kube-state-metrics and node-exporter, which the template
+# reads (README, Kubernetes monitoring).
+kubernetesMonitoring:
+  enabled: false
+  # get nodes/proxy: the kubelet's /metrics/resource through the API server ("Get resource
+  # metrics"). This is close to node-level access: nodes/proxy reaches every kubelet API path the
+  # verb allows (on some versions also exec into pods through the kubelet); give the token to
+  # Zabbix only. false = no kubelet resource metrics. Set false on clusters shared with users
+  # you don't trust with the cluster (see the token warning below).
+  nodeProxy: true
+  # TOKEN WARNING: the template sends the token ("Authorization: Bearer {$KUBE.API.TOKEN}") to
+  # the kube-state-metrics endpoint it finds by name: the last Endpoints object in ANY namespace
+  # whose name matches "(.+)kube-state-metrics$", on that object's address and port, over plain
+  # HTTP (or HTTPS without verification). Anyone who may create a Service or Endpoints named
+  # e.g. "x-kube-state-metrics" in their namespace can make Zabbix send them the token. Zabbix
+  # 8.0's "Kubernetes Cluster by HTTP" has no macro to pin that endpoint's name or namespace.
+  # The NetworkPolicy peers below limit where the server (full mode) or the proxy may connect
+  # for these ports, so the token can only go to the real endpoints; [] = any address (works
+  # out of the box, but leaves that path open). The endpoint's port is the attacker's choice
+  # too, so to close it the other open ports of that pod need peers as well: proxy.serverEgress
+  # and proxy.egress (or networkPolicy.serverEgress in full mode, whose default lets 10050/TCP
+  # out anywhere). Only with networkPolicy.enabled; README, Kubernetes monitoring.
+  # The API server (443 and, after the Service's DNAT, 6443), e.g. the control plane nodes:
+  # [{ ipBlock: { cidr: 10.0.0.10/32 } }].
+  apiServerPeers: []
+  # kube-state-metrics' pods (8080), e.g.
+  # - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }
+  #   podSelector: { matchLabels: { app.kubernetes.io/name: kube-state-metrics } }
+  stateMetricsPeers: []
+  # node-exporter (9100) on the nodes' addresses: with hostNetwork no podSelector matches it,
+  # so the node CIDRs, e.g. [{ ipBlock: { cidr: 10.0.0.0/24 } }].
+  nodeExporterPeers: []
+
 # Java gateway for JMX monitoring, next to the server, on the pod's loopback (127.0.0.1:10052).
 javaGateway:
   enabled: false
@@ -439,6 +723,10 @@ snmptraps:
       memory: 128Mi
 
 web:
+  # The web frontend (and its Service, Ingress and Admin password Secret). Needs server.enabled.
+  # false with the server on: a server without a frontend here (e.g. one elsewhere that uses the
+  # same database); the node agents' in-cluster setup Job then can't run (it uses this API).
+  enabled: true
   replicas: 1
   timezone: UTC
   # Name shown in the frontend's title and top left. Empty = none.
@@ -497,7 +785,9 @@ networkPolicy:
   # are. The default allows Zabbix agents (10050/tcp) and SNMP (161/udp) anywhere. Add what your
   # checks and alerts use, e.g. 443/tcp for HTTP agent items and webhooks, 587/tcp for e-mail,
   # 10052/tcp... for JMX targets, 623/udp for IPMI. ICMP can't be expressed in a NetworkPolicy:
-  # whether pings pass depends on the CNI plugin.
+  # whether pings pass depends on the CNI plugin. kubernetesMonitoring.enabled adds 443, 6443,
+  # 8080 and 9100/tcp (the API server, kube-state-metrics, node-exporter) next to these, to the
+  # peers of kubernetesMonitoring.apiServerPeers, stateMetricsPeers and nodeExporterPeers.
   serverEgress:
     - ports:
         - port: 10050

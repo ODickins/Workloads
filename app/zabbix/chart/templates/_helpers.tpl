@@ -77,9 +77,11 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 
 {{/* Fails on values that would render a broken release. Renders nothing. */}}
 {{- define "zabbix.validate" -}}
+{{- include "zabbix.checkSections" . }}
 {{- $kind := include "zabbix.kind" . }}
 {{- $db := .Values.database }}
-{{- if not (has $db.mode (list "bundled" "external")) }}{{ fail (printf "database.mode must be bundled or external, got %q" $db.mode) }}{{ end }}
+{{- if not (has $db.mode (list "bundled" "external" "none")) }}{{ fail (printf "database.mode must be bundled, external or none, got %q" $db.mode) }}{{ end }}
+{{- include "zabbix.validateMode" . }}
 {{- if eq $db.mode "external" }}
 {{- if and $db.external.existingSecret $db.external.uri }}{{ fail "database.external: set existingSecret or uri, not both" }}{{ end }}
 {{- if not (or $db.external.existingSecret $db.external.uri) }}{{ fail "database.mode external needs database.external.existingSecret (e.g. a CloudNativePG <cluster>-app Secret) or database.external.uri" }}{{ end }}
@@ -88,7 +90,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- $modes := list "" "disable" "allow" "prefer" "require" "verify-ca" "verify-full" }}
 {{- if not (has $db.external.tls.sslmode $modes) }}{{ fail (printf "database.external.tls.sslmode must be one of disable, allow, prefer, require, verify-ca, verify-full, got %q" $db.external.tls.sslmode) }}{{ end }}
 {{- if and (has $db.external.tls.sslmode (list "verify-ca" "verify-full")) (not $db.external.tls.caSecret) }}{{ fail (printf "database.external.tls.sslmode %s needs database.external.tls.caSecret (the server's CA certificate)" $db.external.tls.sslmode) }}{{ end }}
-{{- else }}
+{{- else if eq $db.mode "bundled" }}
 {{- if not (regexMatch "^[a-z_][a-z0-9_]{0,62}$" $db.bundled.database) }}{{ fail "database.bundled.database must be a lowercase identifier (a-z, 0-9, _)" }}{{ end }}
 {{- if not (regexMatch "^[a-z_][a-z0-9_]{0,62}$" $db.bundled.username) }}{{ fail "database.bundled.username must be a lowercase identifier (a-z, 0-9, _)" }}{{ end }}
 {{- if eq $db.bundled.username "postgres" }}{{ fail "database.bundled.username must not be postgres (the bootstrap superuser; Zabbix gets its own role)" }}{{ end }}
@@ -106,6 +108,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- include "zabbix.validateKindSwitch" . }}
 {{- if not .Values.agent.hostname }}{{ fail "agent.hostname must not be empty" }}{{ end }}
 {{- include "zabbix.validateNodeAgent" . }}
+{{- include "zabbix.validateProxy" . }}
 {{- range $k := list "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
 {{- if hasKey $.Values.podLabels $k }}{{ fail (printf "podLabels must not set %s (used by the selectors)" $k) }}{{ end }}
 {{- end }}
@@ -118,11 +121,70 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- if and .Values.nodeAgent.enabled .Values.nodeAgent.serverActive }}true{{ end }}
 {{- end }}
 
-{{/* "true" when the setup Job (and what it needs) is rendered: node agents on, with the
-     in-cluster server, and nodeAgent.setup.enabled. */}}
-{{- define "zabbix.nodeAgent.setup" -}}
+{{/* Where the node agents send: "server" (this release's server), "proxy" (this release's
+     proxy, remote mode: nodeAgent.serverActive empty and proxy.enabled) or "remote"
+     (nodeAgent.serverActive). Empty with the node agents off. */}}
+{{- define "zabbix.nodeAgent.target" -}}
+{{- if .Values.nodeAgent.enabled }}
+{{- if include "zabbix.nodeAgent.remote" . }}remote
+{{- else if .Values.proxy.enabled }}proxy
+{{- else }}server
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* Where the setup Job works: "local" (the in-cluster frontend's API), "central" (the central
+     server's API, nodeAgent.autoregistration.apiUrl, through the proxy's cluster) or empty (no
+     Job: node agents off, nodeAgent.setup.enabled false, a remote serverActive, or the proxy
+     without apiUrl). */}}
+{{- define "zabbix.nodeAgent.setupMode" -}}
 {{- include "zabbix.nodeAgent.checkShape" . }}
-{{- if and .Values.nodeAgent.enabled .Values.nodeAgent.setup.enabled (not (include "zabbix.nodeAgent.remote" .)) }}true{{ end }}
+{{- if and .Values.nodeAgent.enabled .Values.nodeAgent.setup.enabled }}
+{{- $target := include "zabbix.nodeAgent.target" . }}
+{{- if eq $target "server" }}local
+{{- else if and (eq $target "proxy") (include "zabbix.centralApiUrl" .) }}central
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* "true" when the setup Job (and what it needs) is rendered: node agents on, with the
+     in-cluster server (or the proxy and a central API URL), and nodeAgent.setup.enabled. */}}
+{{- define "zabbix.nodeAgent.setup" -}}
+{{- if include "zabbix.nodeAgent.setupMode" . }}true{{ end }}
+{{- end }}
+
+{{/* The central server's API URL (nodeAgent.autoregistration.apiUrl), or empty. */}}
+{{- define "zabbix.centralApiUrl" -}}
+{{- with .Values.nodeAgent.autoregistration }}{{ .apiUrl | default "" }}{{ end }}
+{{- end }}
+
+{{/* The host metadata the node agents send (and the action matches): with the proxy, or with
+     the in-cluster server and clusterName set, "<hostMetadata> <clusterName>". */}}
+{{- define "zabbix.nodeAgent.metadata" -}}
+{{- $target := include "zabbix.nodeAgent.target" . }}
+{{- if or (eq $target "proxy") (and (eq $target "server") .Values.clusterName) }}
+{{- printf "%s %s" (toString .Values.nodeAgent.hostMetadata) (toString .Values.clusterName) }}
+{{- else }}
+{{- .Values.nodeAgent.hostMetadata }}
+{{- end }}
+{{- end }}
+
+{{/* With the in-cluster server and clusterName set: a regular expression that matches exactly
+     the metadata of this release's node agents, for the in-cluster action (condition "matches"
+     instead of "contains"). The agents of remote clusters that register on this server send
+     "<hostMetadata> <their clusterName>", which contains this release's metadata when one
+     cluster name starts with the other (prod, prod-eu): "contains" would match them too, and
+     they would get this action's group and templates as well as their own. Else empty. */}}
+{{- define "zabbix.nodeAgent.metadataMatch" -}}
+{{- if and (eq (include "zabbix.nodeAgent.target" .) "server") .Values.clusterName }}
+{{- printf "^%s$" (include "zabbix.nodeAgent.metadata" . | regexQuoteMeta) }}
+{{- end }}
+{{- end }}
+
+{{/* The central API's CA Secret (nodeAgent.autoregistration.caSecret.name), or empty: then curl
+     verifies the API's certificate against the curl image's CA bundle. */}}
+{{- define "zabbix.centralApiCaSecret" -}}
+{{- with .Values.nodeAgent.autoregistration }}{{ with .caSecret }}{{ .name }}{{ end }}{{ end }}
 {{- end }}
 
 {{- define "zabbix.nodeAgent.pskSecret" -}}
@@ -168,24 +230,94 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- end }}
 
 {{/* The setup Job's API token Secret (nodeAgent.autoregistration.apiTokenSecret.name), or empty:
-     then it signs in as Admin with the admin Secret. */}}
+     then it signs in as Admin with the admin Secret. Fails on a value of the wrong shape (also
+     called by zabbix.validateMode, so the check holds whichever Job uses the token). */}}
 {{- define "zabbix.nodeAgent.apiTokenSecret" -}}
-{{- with .Values.nodeAgent.autoregistration }}{{ with .apiTokenSecret }}{{ .name }}{{ end }}{{ end }}
+{{- with .Values.nodeAgent.autoregistration }}{{ with .apiTokenSecret }}
+{{- if not (kindIs "map" .) }}{{ fail "nodeAgent.autoregistration.apiTokenSecret must be a map: { name: <Secret>, key: <key> }" }}{{ end }}
+{{- if and .name (not .key) }}{{ fail "nodeAgent.autoregistration.apiTokenSecret.key must not be empty when name is set" }}{{ end }}
+{{- .name }}
+{{- end }}{{ end }}
 {{- end }}
 
 {{/* Where the node agents send their data (ZBX_SERVER_HOST of the agent image, its ServerActive). */}}
 {{- define "zabbix.nodeAgent.serverActive" -}}
+{{- if and (not .Values.nodeAgent.serverActive) .Values.proxy.enabled }}
+{{- printf "%s.%s.svc:%v" (include "zabbix.proxyName" .) .Release.Namespace .Values.proxy.service.port }}
+{{- else }}
 {{- default (printf "%s-server.%s.svc:%v" (include "zabbix.fullname" .) .Release.Namespace .Values.server.service.port) .Values.nodeAgent.serverActive }}
+{{- end }}
 {{- end }}
 
 {{/* Fails with a clear message when a nodeAgent section the templates read fields of is not a
      map (e.g. --set nodeAgent.setup=null), instead of a nil pointer error from wherever it is
      read first. Called by the node agent templates and helpers. Renders nothing. */}}
 {{- define "zabbix.nodeAgent.checkShape" -}}
+{{- include "zabbix.checkSections" . }}
 {{- if .Values.nodeAgent.enabled }}
 {{- range $k := list "psk" "setup" }}
 {{- if not (kindIs "map" (get $.Values.nodeAgent $k)) }}
 {{- fail (printf "nodeAgent.%s must be a map (see values.yaml), not null or a single value; to turn it off set nodeAgent.%s.enabled=false" $k $k) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* Fails with a clear message when a top-level section the templates read fields of is not a
+     map (e.g. --set proxy=null), instead of a nil pointer error from wherever it is read first.
+     Called by zabbix.validate, zabbix.nodeAgent.checkShape and the templates that read these
+     sections. Renders nothing. */}}
+{{- define "zabbix.checkSections" -}}
+{{- range $k := list "nodeAgent" "proxy" "kubernetesMonitoring" }}
+{{- if not (kindIs "map" (get $.Values $k)) }}
+{{- fail (printf "%s must be a map (see values.yaml), not null or a single value; to turn it off set %s.enabled=false" $k $k) }}
+{{- end }}
+{{- end }}
+{{- include "zabbix.checkBools" . }}
+{{- end }}
+
+{{/* Every on/off value of the chart must be a real boolean: the templates test them with "if",
+     and a string is true when it isn't empty, so "false" (--set-string, a quoted YAML value, a
+     GitOps tool's string) would turn things on, e.g. RBAC or a PSK rotation. Called by
+     zabbix.checkSections, so it runs before anything reads them. Renders nothing. */}}
+{{- define "zabbix.checkBools" -}}
+{{- range $path := list
+      "server.enabled" "server.icmpPing" "server.enableGlobalScripts" "web.enabled" "agent.enabled"
+      "admin.setPassword" "dbInit.enabled" "database.bundled.persistence.enabled"
+      "javaGateway.enabled" "snmptraps.enabled" "ingress.enabled"
+      "networkPolicy.enabled" "networkPolicy.allowDNS" "networkPolicy.serverAllowAllEgress"
+      "proxy.enabled" "proxy.psk.enabled" "proxy.register.enabled" "proxy.register.takeOver"
+      "proxy.persistence.enabled"
+      "kubernetesMonitoring.enabled" "kubernetesMonitoring.nodeProxy"
+      "nodeAgent.enabled" "nodeAgent.psk.enabled" "nodeAgent.setup.enabled" }}
+{{- include "zabbix.checkBool" (dict "root" $ "path" $path) }}
+{{- end }}
+{{- /* Unset (null) means false for these, as before. */}}
+{{- range $k := list "takeOverPsk" "rotatePsk" "allowInsecureHttp" }}
+{{- include "zabbix.checkBool" (dict "root" $ "path" (printf "nodeAgent.autoregistration.%s" $k) "nilOk" true) }}
+{{- end }}
+{{- end }}
+
+{{/* Fails with "<path> must be true or false, got <type> <value>" unless the value at the
+     dotted path under .Values is a boolean (or, with "nilOk", unset). Skipped when a section on
+     the way isn't a map: that section's own check says so. Call with
+     (dict "root" $ "path" "proxy.psk.enabled" ["nilOk" true]). Renders nothing. */}}
+{{- define "zabbix.checkBool" -}}
+{{- $parts := splitList "." .path }}
+{{- $v := .root.Values }}
+{{- range $k := initial $parts }}
+{{- if kindIs "map" $v }}{{ $v = get $v $k }}{{ end }}
+{{- end }}
+{{- if kindIs "map" $v }}
+{{- $leaf := last $parts }}
+{{- if not (hasKey $v $leaf) }}
+{{- if not .nilOk }}{{ fail (printf "%s must be true or false, got null" .path) }}{{ end }}
+{{- else }}
+{{- $x := get $v $leaf }}
+{{- if kindIs "invalid" $x }}
+{{- if not .nilOk }}{{ fail (printf "%s must be true or false, got null" .path) }}{{ end }}
+{{- else if not (kindIs "bool" $x) }}
+{{- fail (printf "%s must be true or false, got %s %s" .path (kindOf $x) (toJson $x)) }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -250,20 +382,28 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- fail (printf "nodeAgent.nodeCidrs: %q is not a CIDR (e.g. 10.0.0.0/24 or fd00::/64)" (toString .)) }}
 {{- end }}
 {{- end }}
-{{- with $na.autoregistration }}{{ with .apiTokenSecret }}
-{{- if not (kindIs "map" .) }}{{ fail "nodeAgent.autoregistration.apiTokenSecret must be a map: { name: <Secret>, key: <key> }" }}{{ end }}
-{{- if and .name (not .key) }}{{ fail "nodeAgent.autoregistration.apiTokenSecret.key must not be empty when name is set" }}{{ end }}
-{{- end }}{{ end }}
-{{- if include "zabbix.nodeAgent.remote" . }}
+{{- $target := include "zabbix.nodeAgent.target" . }}
+{{- if eq $target "remote" }}
 {{- if and $na.psk.enabled (not $na.psk.existingSecret) }}
 {{- fail (printf "nodeAgent.serverActive (%s) sends the node agents to a remote Zabbix server: choose how they authenticate. Either nodeAgent.psk.enabled=true with nodeAgent.psk.existingSecret (a Secret with the keys identity and psk: the autoregistration PSK the remote server has; a generated key could never match it), or nodeAgent.psk.enabled=false (unencrypted)." $na.serverActive) }}
 {{- end }}
 {{- else }}
+{{- if and (eq $target "proxy") $na.psk.enabled (not $na.psk.existingSecret) }}
+{{- fail "nodeAgent with proxy.enabled: the node agents autoregister on the central Zabbix server through the proxy, which checks their PSK against the central server's autoregistration PSK (one global setting, shared by every cluster and agent registering there; a key generated per cluster would overwrite it or never match it). Choose how they authenticate: nodeAgent.psk.enabled=true with nodeAgent.psk.existingSecret (a Secret with the keys identity and psk: the central server's autoregistration PSK, the same Secret in every cluster), or nodeAgent.psk.enabled=false (unencrypted between the agents and the proxy). See the README, Remote cluster." }}
+{{- end }}
+{{- if and (eq $target "server") (not .Values.server.enabled) }}
+{{- fail "nodeAgent needs somewhere to send to: with server.enabled=false set proxy.enabled (remote mode, the agents send to the proxy) or nodeAgent.serverActive (a remote Zabbix server)" }}
+{{- end }}
 {{- if and .Values.networkPolicy.enabled (not $na.nodeCidrs) }}
 {{- fail "nodeAgent.nodeCidrs is required with networkPolicy.enabled: the node agents use the host network, so the trapper's NetworkPolicy must let in the nodes' addresses (e.g. --set nodeAgent.nodeCidrs={10.0.0.0/24}). See the README, Node agents." }}
 {{- end }}
-{{- if and $na.setup.enabled (not (include "zabbix.nodeAgent.apiTokenSecret" .)) (not (or .Values.admin.setPassword .Values.admin.existingSecret)) }}
+{{- if eq (include "zabbix.nodeAgent.setupMode" .) "local" }}
+{{- if not .Values.web.enabled }}
+{{- fail "nodeAgent.setup configures Zabbix through this release's web frontend (its API), which web.enabled=false leaves out: set nodeAgent.setup.enabled=false and configure Zabbix yourself (README, Node agents: remote server)" }}
+{{- end }}
+{{- if and (not (include "zabbix.nodeAgent.apiTokenSecret" .)) (not (or .Values.admin.setPassword .Values.admin.existingSecret)) }}
 {{- fail "nodeAgent.setup needs credentials for the Zabbix API: set nodeAgent.autoregistration.apiTokenSecret (an API token of a Super admin, recommended), or let it sign in as Admin with the admin Secret (admin.setPassword or admin.existingSecret), or set nodeAgent.setup.enabled=false and configure Zabbix yourself" }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -708,5 +848,201 @@ spec:
   {{- end }}
   template:
     {{- .template | trim | nindent 4 }}
+{{- end }}
+{{- end }}
+
+{{/* Full vs remote mode: fails on combinations of server.enabled, web.enabled, database.mode,
+     the proxy and the ingress that make no sense. Renders nothing. */}}
+{{- define "zabbix.validateMode" -}}
+{{- $db := .Values.database.mode }}
+{{- if .Values.server.enabled }}
+{{- if eq $db "none" }}{{ fail "database.mode none is for remote mode (server.enabled=false): the Zabbix server needs a database (bundled or external)" }}{{ end }}
+{{- if .Values.proxy.enabled }}{{ fail "proxy.enabled is remote mode: set server.enabled=false, web.enabled=false and database.mode=none (a proxy next to this release's own server isn't needed: the server monitors its own cluster directly)" }}{{ end }}
+{{- else }}
+{{- if .Values.web.enabled }}{{ fail "web.enabled needs server.enabled: the frontend shows a server's data. For remote mode set web.enabled=false too" }}{{ end }}
+{{- if ne $db "none" }}{{ fail (printf "server.enabled=false (remote mode) runs no database: set database.mode=none (got %q)" $db) }}{{ end }}
+{{- if not (or .Values.proxy.enabled .Values.nodeAgent.enabled .Values.kubernetesMonitoring.enabled) }}{{ fail "server.enabled=false leaves nothing to install: enable proxy.enabled (remote mode), nodeAgent.enabled (with nodeAgent.serverActive) or kubernetesMonitoring.enabled" }}{{ end }}
+{{- end }}
+{{- if and .Values.ingress.enabled (not .Values.web.enabled) }}{{ fail "ingress.enabled needs web.enabled (the Ingress points at the web frontend)" }}{{ end }}
+{{- $ar := .Values.nodeAgent.autoregistration | default dict }}
+{{- if not (kindIs "map" $ar) }}{{ fail "nodeAgent.autoregistration must be a map (see values.yaml)" }}{{ end }}
+{{- $_ := include "zabbix.nodeAgent.apiTokenSecret" . }}
+{{- /* takeOverPsk, rotatePsk, allowInsecureHttp: booleans (zabbix.checkBools). */}}
+{{- if not (or (kindIs "slice" $ar.apiEgress) (kindIs "invalid" $ar.apiEgress)) }}{{ fail "nodeAgent.autoregistration.apiEgress must be a list of NetworkPolicy egress rules ([] = the API URL's port, any address)" }}{{ end }}
+{{- with (include "zabbix.centralApiUrl" .) }}
+{{- if not $.Values.proxy.enabled }}{{ fail "nodeAgent.autoregistration.apiUrl is the central server's API in remote mode: it needs proxy.enabled (with the in-cluster server the setup Job uses this release's frontend)" }}{{ end }}
+{{- if not (regexMatch "^https?://[^/\\s]+" .) }}{{ fail (printf "nodeAgent.autoregistration.apiUrl must be an http:// or https:// URL, e.g. https://zabbix.example.com/api_jsonrpc.php, got %q" .) }}{{ end }}
+{{- /* The Jobs would log the URL (and curl send it): no user name or password in it. */}}
+{{- if regexMatch "^[A-Za-z]+://[^/?#]*@" . }}{{ fail "nodeAgent.autoregistration.apiUrl must not contain a user name or password (user:password@host): the Jobs log the URL. They authenticate with the API token (nodeAgent.autoregistration.apiTokenSecret)" }}{{ end }}
+{{- $_ := include "zabbix.centralApiPort" $ }}
+{{- if and (hasPrefix "http://" .) (not $ar.allowInsecureHttp) }}{{ fail (printf "nodeAgent.autoregistration.apiUrl is http:// (%s): the central server's API token, and with proxy.register and kubernetesMonitoring this cluster's ServiceAccount token, would cross the network unencrypted. Use https:// (nodeAgent.autoregistration.caSecret for your own CA), or set nodeAgent.autoregistration.allowInsecureHttp=true if the path is trusted (e.g. a test setup)" .) }}{{ end }}
+{{- if not (include "zabbix.nodeAgent.apiTokenSecret" $) }}{{ fail "nodeAgent.autoregistration.apiUrl needs nodeAgent.autoregistration.apiTokenSecret: an API token of a Super admin of the central server (the Jobs never sign in there with a password)" }}{{ end }}
+{{- end }}
+{{- with .Values.nodeAgent.autoregistration }}{{ with .caSecret }}
+{{- if not (kindIs "map" .) }}{{ fail "nodeAgent.autoregistration.caSecret must be a map: { name: <Secret>, key: <key> }" }}{{ end }}
+{{- if .name }}
+{{- if not .key }}{{ fail "nodeAgent.autoregistration.caSecret.key must not be empty when name is set" }}{{ end }}
+{{- if not (hasPrefix "https://" (include "zabbix.centralApiUrl" $)) }}{{ fail "nodeAgent.autoregistration.caSecret verifies the central server's API certificate: it needs an https:// nodeAgent.autoregistration.apiUrl" }}{{ end }}
+{{- end }}
+{{- end }}{{ end }}
+{{- with .Values.clusterName }}
+{{- if not (regexMatch "^[0-9A-Za-z_.-]{1,60}$" (toString .)) }}{{ fail (printf "clusterName must be 1 to 60 letters, digits, \".\", \"_\" or \"-\" (got %q)" (toString .)) }}{{ end }}
+{{- end }}
+{{- end }}
+
+{{/* Fails on proxy and kubernetesMonitoring values that would render a broken proxy. Renders
+     nothing. */}}
+{{- define "zabbix.validateProxy" -}}
+{{- $p := .Values.proxy }}
+{{- if $p.enabled }}
+{{- range $k := list "psk" "register" "persistence" "service" }}
+{{- if not (kindIs "map" (get $p $k)) }}{{ fail (printf "proxy.%s must be a map (see values.yaml), not null or a single value" $k) }}{{ end }}
+{{- end }}
+{{- if not $p.serverAddress }}{{ fail "proxy.serverAddress is required with proxy.enabled: the central Zabbix server's trapper address (DNS name or IP; its port is proxy.serverPort, 10051)" }}{{ end }}
+{{- if not (regexMatch "^[^\\s,;\\[\\]/]+$" (toString $p.serverAddress)) }}{{ fail (printf "proxy.serverAddress must be one DNS name or IP address without a port (that's proxy.serverPort), got %q" (toString $p.serverAddress)) }}{{ end }}
+{{- if regexMatch "^[^:]+:[0-9]+$" (toString $p.serverAddress) }}{{ fail (printf "proxy.serverAddress must not include the port (set proxy.serverPort), got %q" (toString $p.serverAddress)) }}{{ end }}
+{{- if not $p.hostname }}{{ fail "proxy.hostname is required with proxy.enabled: the proxy's name, which must match the proxy's name in the central Zabbix (Administration > Proxies)" }}{{ end }}
+{{- if not (regexMatch "^[0-9A-Za-z_.-]([0-9A-Za-z_. -]{0,126}[0-9A-Za-z_.-])?$" (toString $p.hostname)) }}{{ fail (printf "proxy.hostname must be a Zabbix proxy name: letters, digits, spaces, \".\", \"_\" and \"-\", at most 128 characters, no space at the ends (got %q)" (toString $p.hostname)) }}{{ end }}
+{{- if not .Values.clusterName }}{{ fail "clusterName is required with proxy.enabled: this cluster's name in the central Zabbix (host k8s-<clusterName>, node agents' host metadata, action names), unique per central server" }}{{ end }}
+{{- range $k := list "serverPort" "configFrequency" "dataSenderFrequency" "startPollers" "startHTTPPollers" "startHTTPAgentPollers" }}
+{{- if not (regexMatch "^[0-9]{1,6}$" (toString (get $p $k))) }}{{ fail (printf "proxy.%s must be a whole number, got %v" $k (get $p $k)) }}{{ end }}
+{{- end }}
+{{- if or (lt (int $p.serverPort) 1) (gt (int $p.serverPort) 65535) }}{{ fail (printf "proxy.serverPort must be 1 to 65535, got %v" $p.serverPort) }}{{ end }}
+{{- if or (not (regexMatch "^[0-9]{1,5}$" (toString $p.service.port))) (lt (int $p.service.port) 1) (gt (int $p.service.port) 65535) }}{{ fail (printf "proxy.service.port must be 1 to 65535, got %v" $p.service.port) }}{{ end }}
+{{- /* The claim's size, or the emptyDir's sizeLimit: an empty one would render sizeLimit: null. */}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?([KMGTPE]i|[kMGTPE])?$" (toString $p.persistence.size)) }}{{ fail (printf "proxy.persistence.size must be a size such as 2Gi (the claim's size, or the emptyDir's sizeLimit), got %q" (toString $p.persistence.size)) }}{{ end }}
+{{- if not (regexMatch "^[0-9]+[KMG]?$" (toString $p.cacheSize)) }}{{ fail (printf "proxy.cacheSize must be a size such as 32M, got %v" $p.cacheSize) }}{{ end }}
+{{- range $k := list "trapperFrom" "serverEgress" "egress" "extraEnv" }}
+{{- if not (or (kindIs "slice" (get $p $k)) (kindIs "invalid" (get $p $k))) }}{{ fail (printf "proxy.%s must be a list" $k) }}{{ end }}
+{{- end }}
+{{- if and (eq (include "zabbix.kind" .) "StatefulSet") $p.persistence.enabled $p.persistence.existingClaim }}{{ fail "proxy.persistence.existingClaim is not supported with StatefulSet (it always creates claims)" }}{{ end }}
+{{- if and (eq (include "zabbix.kind" .) "Singleton") (eq .Values.workload.pvcRetentionWhenDeleted "Delete") $p.persistence.enabled $p.persistence.existingClaim }}{{ fail "pvcRetentionWhenDeleted: Delete with proxy.persistence.existingClaim would delete that claim with the Singleton" }}{{ end }}
+{{- with $p.register }}{{ if .enabled }}
+{{- if not (include "zabbix.centralApiUrl" $) }}{{ fail "proxy.register needs the central server's API: set nodeAgent.autoregistration.apiUrl and nodeAgent.autoregistration.apiTokenSecret (an API token of a Super admin of the central server)" }}{{ end }}
+{{- if not .template }}{{ fail "proxy.register.template must not be empty" }}{{ end }}
+{{- if not .hostGroup }}{{ fail "proxy.register.hostGroup must not be empty" }}{{ end }}
+{{- if not (regexMatch "^[0-9]{1,5}$" (toString .timeoutSeconds)) }}{{ fail "proxy.register.timeoutSeconds must be a whole number of seconds" }}{{ end }}
+{{- if not (regexMatch "^[0-3]$" (toString .backoffLimit)) }}{{ fail (printf "proxy.register.backoffLimit must be a whole number from 0 to 3 (got %v)" .backoffLimit) }}{{ end }}
+{{- end }}{{ end }}
+{{- end }}
+{{- $km := .Values.kubernetesMonitoring }}
+{{- if $km.enabled }}
+{{- range $k := list "apiServerPeers" "stateMetricsPeers" "nodeExporterPeers" }}
+{{- if not (or (kindIs "slice" (get $km $k)) (kindIs "invalid" (get $km $k))) }}{{ fail (printf "kubernetesMonitoring.%s must be a list of NetworkPolicy peers ([] = any address)" $k) }}{{ end }}
+{{- end }}
+{{- if and $p.enabled $p.egress (or $km.apiServerPeers $km.stateMetricsPeers $km.nodeExporterPeers) }}
+{{- fail "kubernetesMonitoring.apiServerPeers, stateMetricsPeers and nodeExporterPeers narrow the proxy's default egress rules, which proxy.egress replaces: with proxy.egress set, put those peers into your proxy.egress rules instead" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "zabbix.proxyName" -}}
+{{- printf "%s-proxy" (include "zabbix.fullname" .) }}
+{{- end }}
+
+{{/* The global macro on the central server that records which cluster registered the proxy
+     (value: clusterName), as a JSON string for the Jobs: {$K8S.PROXY.CLUSTER:"<proxy.hostname>"}.
+     The context is quoted; proxy.hostname has no quotes or backslashes (validated). */}}
+{{- define "zabbix.proxy.recordMacro" -}}
+{{- printf "{$K8S.PROXY.CLUSTER:\"%s\"}" (toString .Values.proxy.hostname) | toJson }}
+{{- end }}
+
+{{- define "zabbix.proxy.pskSecret" -}}
+{{- default (printf "%s-psk" (include "zabbix.proxyName" .)) .Values.proxy.psk.existingSecret }}
+{{- end }}
+
+{{/* The central server's trapper for the proxy's Server setting: address:port (an IPv6
+     address in brackets). */}}
+{{- define "zabbix.proxy.serverHost" -}}
+{{- $a := toString .Values.proxy.serverAddress }}
+{{- if contains ":" $a }}{{ printf "[%s]:%v" $a .Values.proxy.serverPort }}{{ else }}{{ printf "%s:%v" $a .Values.proxy.serverPort }}{{ end }}
+{{- end }}
+
+{{/* Data (base64) of the proxy's generated PSK Secret, as JSON: the stored values (lookup), else
+     identity = proxy.hostname and a new 32-byte key. Computed once and cached on the root
+     context (like zabbix.nodeAgent.pskData), so the Secret and the proxy pod's checksum/psk
+     always agree. Call with $. */}}
+{{- define "zabbix.proxy.pskData" -}}
+{{- if not (hasKey $ "zabbixProxyPskData") }}
+{{- $existing := include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "Secret" "ns" .Release.Namespace "name" (include "zabbix.proxy.pskSecret" .)) | fromJson }}
+{{- $data := $existing.data | default dict }}
+{{- $_ := set $ "zabbixProxyPskData" (dict
+      "identity" (ternary (get $data "identity") (toString .Values.proxy.hostname | trunc 128 | b64enc) (hasKey $data "identity"))
+      "psk" (ternary (get $data "psk") (printf "%x" (randBytes 32 | b64dec) | b64enc) (hasKey $data "psk"))) }}
+{{- end }}
+{{- toJson (get $ "zabbixProxyPskData") }}
+{{- end }}
+
+{{/* Checksum of the proxy's PSK (for its pod template), or empty when it can't be known (an
+     existingSecret without cluster access). Call with $. */}}
+{{- define "zabbix.proxy.pskChecksum" -}}
+{{- if .Values.proxy.psk.existingSecret }}
+{{- $s := include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "Secret" "ns" .Release.Namespace "name" .Values.proxy.psk.existingSecret) | fromJson }}
+{{- with $s.data }}
+{{- dict "identity" (get . "identity" | default "") "psk" (get . "psk" | default "") | toJson | sha256sum }}
+{{- end }}
+{{- else }}
+{{- include "zabbix.proxy.pskData" . | sha256sum }}
+{{- end }}
+{{- end }}
+
+{{/* Command (JSON list) that runs the proxy image's entrypoint with ZBX_TLSPSKIDENTITY set from
+     the PSK identity file, without trailing line breaks (as the register Job reads it). The
+     container's args are passed on as "$@". */}}
+{{- define "zabbix.proxy.withIdentity" -}}
+{{- list "/bin/sh" "-c" "set -e; ZBX_TLSPSKIDENTITY=$(cat /run/secrets/zabbix-proxy/identity); export ZBX_TLSPSKIDENTITY; exec /usr/bin/docker-entrypoint \"$@\"" "zabbix-proxy" | toJson }}
+{{- end }}
+
+{{/* kubernetesMonitoring: the ServiceAccount (and its token Secret) and the cluster-wide RBAC
+     names (with the namespace: cluster-scoped names are shared by every release). */}}
+{{- define "zabbix.kubernetesName" -}}
+{{- printf "%s-kubernetes" (include "zabbix.fullname" .) }}
+{{- end }}
+
+{{- define "zabbix.kubernetesTokenSecret" -}}
+{{- printf "%s-kubernetes-token" (include "zabbix.fullname" .) }}
+{{- end }}
+
+{{- define "zabbix.kubernetesRbacName" -}}
+{{- printf "%s-%s-kubernetes" .Release.Namespace (include "zabbix.fullname" .) | trunc 253 }}
+{{- end }}
+
+{{/* Egress rule (YAML list) to the central server's API (nodeAgent.autoregistration.apiUrl): its
+     port (from the URL, else 443/80), any address; or nodeAgent.autoregistration.apiEgress, which
+     replaces it (e.g. an in-cluster Service whose targetPort differs from its port: the policy
+     sees the pod's port after DNAT). */}}
+{{- define "zabbix.np.centralApi" -}}
+{{- with .Values.nodeAgent.autoregistration.apiEgress -}}
+# The central server's API: nodeAgent.autoregistration.apiEgress
+{{- toYaml . | nindent 0 }}
+{{- else }}
+{{- $port := include "zabbix.centralApiPort" . }}
+{{- $u := urlParse (include "zabbix.centralApiUrl" .) -}}
+# The central server's API ({{ $u.scheme }}://{{ $u.host }})
+- ports:
+    - port: {{ $port }}
+      protocol: TCP
+{{- end }}
+{{- end }}
+
+{{/* The port of the central server's API (nodeAgent.autoregistration.apiUrl): the URL's, else
+     443 for https:// and 80 for http://. Fails unless the URL's host part is a DNS name, an IPv4
+     address or an IPv6 address in brackets, with an optional port 1 to 65535 (it becomes the
+     NetworkPolicy's egress port). Call with $. */}}
+{{- define "zabbix.centralApiPort" -}}
+{{- $url := include "zabbix.centralApiUrl" . }}
+{{- $m := regexFind "^[A-Za-z]+://[^/?#]*" $url }}
+{{- $hostPort := regexReplaceAll "^[A-Za-z]+://" $m "" }}
+{{- if not (regexMatch "^([0-9A-Za-z_]([0-9A-Za-z_-]*[0-9A-Za-z_])?(\\.[0-9A-Za-z_]([0-9A-Za-z_-]*[0-9A-Za-z_])?)*\\.?|\\[[0-9A-Fa-f:.]+\\])(:[0-9]+)?$" $hostPort) }}
+{{- fail (printf "nodeAgent.autoregistration.apiUrl must have a host name or IP address with an optional port (host or host:port, an IPv6 address in brackets), got %q in %q" $hostPort $url) }}
+{{- end }}
+{{- $port := regexFind ":[0-9]+$" $hostPort | trimPrefix ":" }}
+{{- if $port }}
+{{- if or (gt (len $port) 5) (lt (atoi $port) 1) (gt (atoi $port) 65535) }}
+{{- fail (printf "nodeAgent.autoregistration.apiUrl's port must be 1 to 65535, got %s in %q" $port $url) }}
+{{- end }}
+{{- atoi $port }}
+{{- else }}
+{{- ternary "443" "80" (hasPrefix "https://" $url) }}
 {{- end }}
 {{- end }}

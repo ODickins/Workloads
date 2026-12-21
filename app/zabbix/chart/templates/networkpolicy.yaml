@@ -26,9 +26,44 @@
   {{- end }}
 {{- end }}
 {{- end }}
+{{- define "zabbix.np.kubernetes" -}}
+{{- $km := .Values.kubernetesMonitoring -}}
+# Kubernetes monitoring (kubernetesMonitoring): the API server (kubernetes.default.svc:443; 6443
+# on the control plane after the Service's DNAT; kubernetesMonitoring.apiServerPeers),
+# kube-state-metrics' pod (8080, stateMetricsPeers) and node-exporter on the nodes (9100,
+# nodeExporterPeers). The template sends the {$KUBE.API.TOKEN} token to the kube-state-metrics
+# endpoint it finds by name in any namespace, on the address, port and scheme of that endpoint:
+# the peers keep it from reaching anything else (README, Kubernetes monitoring).
+- ports:
+    - port: 443
+      protocol: TCP
+    - port: 6443
+      protocol: TCP
+  {{- with $km.apiServerPeers }}
+  to:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+- ports:
+    - port: 8080
+      protocol: TCP
+  {{- with $km.stateMetricsPeers }}
+  to:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+- ports:
+    - port: 9100
+      protocol: TCP
+  {{- with $km.nodeExporterPeers }}
+  to:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- include "zabbix.checkSections" . }}
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy }}
 {{- $bundled := eq .Values.database.mode "bundled" }}
+{{- $setupMode := include "zabbix.nodeAgent.setupMode" . }}
+{{- if .Values.server.enabled }}
 # Server pod: trapper (and SNMP traps) in; database, DNS and the monitored hosts out. The
 # containers in the pod (agent, Java gateway) talk over loopback, which no policy applies to.
 apiVersion: networking.k8s.io/v1
@@ -58,7 +93,7 @@ spec:
             matchLabels:
               {{- include "zabbix.selectorLabels" (dict "root" $ "component" "web") | nindent 14 }}
       {{- end }}
-    {{- if and .Values.nodeAgent.enabled (not (include "zabbix.nodeAgent.remote" .)) }}
+    {{- if eq (include "zabbix.nodeAgent.target" .) "server" }}
     # Node agents (nodeAgent): they use the host network, so they connect from the nodes'
     # addresses, which no podSelector matches.
     - ports:
@@ -91,7 +126,12 @@ spec:
     {{- with $np.serverEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+    {{- if .Values.kubernetesMonitoring.enabled }}
+    {{- include "zabbix.np.kubernetes" . | nindent 4 }}
     {{- end }}
+    {{- end }}
+{{- end }}
+{{- if .Values.web.enabled }}
 ---
 # Web pods: HTTP in; database, server and DNS out.
 apiVersion: networking.k8s.io/v1
@@ -113,7 +153,7 @@ spec:
       from:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-    {{- if include "zabbix.nodeAgent.setup" . }}
+    {{- if eq $setupMode "local" }}
     # The node agents' setup Job (Zabbix API).
     - ports:
         - port: 8080
@@ -136,10 +176,16 @@ spec:
     {{- if $np.allowDNS }}
     {{- include "zabbix.np.dns" . | nindent 4 }}
     {{- end }}
-{{- if include "zabbix.nodeAgent.setup" . }}
+{{- end }}
+{{- if $setupMode }}
 ---
+{{- if eq $setupMode "local" }}
 # Node agents' setup Job: nothing in; the frontend's API and DNS out. (The node agents
 # themselves use the host network: NetworkPolicies don't apply to them.)
+{{- else }}
+# Node agents' setup Job: nothing in; the central server's API and DNS out. (The node agents
+# themselves use the host network: NetworkPolicies don't apply to them.)
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -152,6 +198,7 @@ spec:
       {{- include "zabbix.selectorLabels" (dict "root" . "component" "node-agent-setup") | nindent 6 }}
   policyTypes: [Ingress, Egress]
   egress:
+    {{- if eq $setupMode "local" }}
     - to:
         - podSelector:
             matchLabels:
@@ -159,6 +206,9 @@ spec:
       ports:
         - port: 8080
           protocol: TCP
+    {{- else }}
+    {{- include "zabbix.np.centralApi" . | nindent 4 }}
+    {{- end }}
     {{- if $np.allowDNS }}
     {{- include "zabbix.np.dns" . | nindent 4 }}
     {{- end }}
@@ -188,5 +238,89 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "zabbix.selectorLabels" (dict "root" . "component" "web") | nindent 14 }}
+{{- end }}
+{{- if .Values.proxy.enabled }}
+{{- $p := .Values.proxy }}
+---
+# Proxy pod (remote mode): its port 10051 in from the cluster's agents; out to the central
+# server's trapper, DNS and the hosts it monitors.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "zabbix.proxyName" . }}
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "proxy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "zabbix.selectorLabels" (dict "root" . "component" "proxy") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Agents in the cluster (proxy.trapperFrom)
+    - ports:
+        - port: 10051
+          protocol: TCP
+      {{- with $p.trapperFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if eq (include "zabbix.nodeAgent.target" .) "proxy" }}
+    # Node agents (nodeAgent): they use the host network, so they connect from the nodes'
+    # addresses, which no podSelector matches.
+    - ports:
+        - port: 10051
+          protocol: TCP
+      from:
+        {{- range .Values.nodeAgent.nodeCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+    {{- end }}
+  egress:
+    # The central server's trapper (proxy.serverAddress, proxy.serverEgress)
+    - ports:
+        - port: {{ $p.serverPort }}
+          protocol: TCP
+      {{- with $p.serverEgress }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if $np.allowDNS }}
+    {{- include "zabbix.np.dns" . | nindent 4 }}
+    {{- end }}
+    {{- if $p.egress }}
+    # Monitored hosts (proxy.egress)
+    {{- toYaml $p.egress | nindent 4 }}
+    {{- else }}
+    # Monitored hosts: Zabbix agents (passive checks) and SNMP
+    - ports:
+        - port: 10050
+          protocol: TCP
+        - port: 161
+          protocol: UDP
+    {{- if .Values.kubernetesMonitoring.enabled }}
+    {{- include "zabbix.np.kubernetes" . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+{{- if $p.register.enabled }}
+---
+# The proxy's register Job: nothing in; the central server's API and DNS out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "zabbix.proxyName" . }}-register
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "proxy-register") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "zabbix.selectorLabels" (dict "root" . "component" "proxy-register") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    {{- include "zabbix.np.centralApi" . | nindent 4 }}
+    {{- if $np.allowDNS }}
+    {{- include "zabbix.np.dns" . | nindent 4 }}
+    {{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

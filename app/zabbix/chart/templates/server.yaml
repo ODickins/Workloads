@@ -249,4 +249,6 @@ spec:
         sizeLimit: 1Mi
     {{- end }}
 {{- end }}
+{{- if .Values.server.enabled }}
 {{- include "zabbix.workload" (dict "root" . "name" (printf "%s-server" $fullname) "component" "server" "why" "only one Zabbix server may run against the database (no HA mode)." "template" (include "zabbix.serverPod" .) "claims" dict) }}
+{{- end }}

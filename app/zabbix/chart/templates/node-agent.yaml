@@ -121,7 +121,7 @@ spec:
             - name: ZBX_SERVER_HOST
               value: {{ include "zabbix.nodeAgent.serverActive" . | quote }}
             - name: ZBX_METADATA
-              value: {{ $na.hostMetadata | quote }}
+              value: {{ include "zabbix.nodeAgent.metadata" . | quote }}
             # The address Zabbix records for the host's agent interface: the node's (otherwise
             # the connection's source address, which for the node running the server can be
             # its pod network gateway).
