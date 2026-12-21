@@ -58,6 +58,18 @@ spec:
             matchLabels:
               {{- include "zabbix.selectorLabels" (dict "root" $ "component" "web") | nindent 14 }}
       {{- end }}
+    {{- if and .Values.nodeAgent.enabled (not (include "zabbix.nodeAgent.remote" .)) }}
+    # Node agents (nodeAgent): they use the host network, so they connect from the nodes'
+    # addresses, which no podSelector matches.
+    - ports:
+        - port: 10051
+          protocol: TCP
+      from:
+        {{- range .Values.nodeAgent.nodeCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+    {{- end }}
     {{- if .Values.snmptraps.enabled }}
     - ports:
         - port: 1162
@@ -101,6 +113,16 @@ spec:
       from:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+    {{- if include "zabbix.nodeAgent.setup" . }}
+    # The node agents' setup Job (Zabbix API).
+    - ports:
+        - port: 8080
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" $ "component" "node-agent-setup") | nindent 14 }}
+    {{- end }}
   egress:
     {{- include "zabbix.np.database" . | nindent 4 }}
     # Zabbix server
@@ -114,6 +136,33 @@ spec:
     {{- if $np.allowDNS }}
     {{- include "zabbix.np.dns" . | nindent 4 }}
     {{- end }}
+{{- if include "zabbix.nodeAgent.setup" . }}
+---
+# Node agents' setup Job: nothing in; the frontend's API and DNS out. (The node agents
+# themselves use the host network: NetworkPolicies don't apply to them.)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "zabbix.fullname" . }}-node-agent-setup
+  labels:
+    {{- include "zabbix.labels" (dict "root" . "component" "node-agent-setup") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "zabbix.selectorLabels" (dict "root" . "component" "node-agent-setup") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "zabbix.selectorLabels" (dict "root" . "component" "web") | nindent 14 }}
+      ports:
+        - port: 8080
+          protocol: TCP
+    {{- if $np.allowDNS }}
+    {{- include "zabbix.np.dns" . | nindent 4 }}
+    {{- end }}
+{{- end }}
 {{- if $bundled }}
 ---
 # Bundled PostgreSQL: only the server and web pods may connect; nothing out.

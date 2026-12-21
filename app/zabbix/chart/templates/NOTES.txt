@@ -15,8 +15,14 @@ The first start creates the database schema (about a minute); the web pod become
 Sign in as Admin. The default password (zabbix) is replaced on first start with the one in the
 Secret {{ include "zabbix.adminSecret" . }}:
   kubectl -n {{ .Release.Namespace }} get secret {{ include "zabbix.adminSecret" . }} -o jsonpath='{.data.{{ .Values.admin.passwordKey }}}' | base64 -d
+{{- if and (include "zabbix.nodeAgent.setup" .) (not (include "zabbix.nodeAgent.apiTokenSecret" .)) }}
+The node agents' setup Job signs in as Admin with this Secret after every install and upgrade: if
+you change the password in the UI, put the new one in the Secret too (or the upgrade fails), or
+give the Job an API token instead (nodeAgent.autoregistration.apiTokenSecret, README).
+{{- else }}
 Change it in the UI (User settings > Profile) when you like: the Secret is only used while Admin
 still has the default password.
+{{- end }}
 {{- else }}
 
 WARNING: admin.setPassword is false. Zabbix's default login Admin / zabbix is active: anyone who
@@ -69,6 +75,53 @@ server container, whose environment holds the database password.
 NOTE: the database uses the existing claim {{ .Values.database.bundled.persistence.existingClaim }}. If this release changed
 workload.kind, don't roll it back with helm rollback (or --atomic): the rollback would start the
 old database workload next to the new one (see the README, Changing workload.kind).
+{{- end }}
+{{- if .Values.nodeAgent.enabled }}
+{{- $na := .Values.nodeAgent }}
+
+Node agents: the DaemonSet {{ $fullname }}-node-agent runs zabbix-agent2 on every node it may schedule on
+(active checks only, host name = node name, host metadata "{{ $na.hostMetadata }}"), sending to {{ include "zabbix.nodeAgent.serverActive" . }}
+{{- if $na.psk.enabled }} with PSK (Secret {{ include "zabbix.nodeAgent.pskSecret" . }}){{ else }} UNENCRYPTED (nodeAgent.psk.enabled=false){{ end }}.
+  kubectl -n {{ .Release.Namespace }} get daemonset {{ $fullname }}-node-agent
+
+POD SECURITY: the node agents use the host's network and PID namespaces and mount the host's root
+filesystem read-only, which the "restricted" and "baseline" Pod Security levels forbid. The
+namespace {{ .Release.Namespace }} must allow privileged pods, or the DaemonSet creates no pods:
+  kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=privileged --overwrite
+This is a deliberate exception for the node agents; the chart's other pods stay restricted.
+
+The agents run item keys with the node's view for anyone who may edit items of these hosts in
+Zabbix: limit that access (README, Who can read the nodes). They run as user/group
+{{ $na.podSecurityContext.runAsUser }}/{{ $na.podSecurityContext.runAsGroup }} (nodeAgent.podSecurityContext) and can read the environment and files of
+every process with those ids on the node: no other workload in the cluster may use them.
+{{- if include "zabbix.nodeAgent.remote" . }}
+
+The agents send to a remote Zabbix server: this release does not configure it. The remote server
+needs an autoregistration action (condition: host metadata contains "{{ $na.hostMetadata }}"; operations:
+add host, add to host group, link templates){{ if $na.psk.enabled }} and the autoregistration PSK from the Secret {{ $na.psk.existingSecret }}{{ end }}
+(README, Node agents: remote server).
+{{- else if include "zabbix.nodeAgent.setup" . }}
+
+The setup Job ({{ $fullname }}-node-agent-setup, after every install and upgrade{{ if include "zabbix.nodeAgent.apiTokenSecret" . }}, with the API token
+from the Secret {{ include "zabbix.nodeAgent.apiTokenSecret" . }}{{ else }}, signed in as Admin{{ end }}) created or updated the host
+group "{{ $na.hostGroup }}" and the autoregistration action "k8s node agents ({{ .Release.Name }})"{{ if $na.psk.enabled }}, and set
+the global autoregistration PSK{{ end }}. Each node appears as a host within a minute or two. Check in the UI
+(Data collection > Hosts, group "{{ $na.hostGroup }}") or with the API (host.get with groupids, then item.get
+with lastclock). If a node is missing, see the agents' log; a failed Job is kept for its log for
+a day (a successful one is deleted):
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=node-agent -c agent --prefix --tail=50
+  kubectl -n {{ .Release.Namespace }} logs job/{{ $fullname }}-node-agent-setup
+{{- else }}
+
+nodeAgent.setup.enabled is false: create the autoregistration action (condition: host metadata contains
+"{{ $na.hostMetadata }}"){{ if $na.psk.enabled }} and set the autoregistration PSK from the Secret {{ include "zabbix.nodeAgent.pskSecret" . }}{{ end }} yourself.
+{{- end }}
+{{- if and (include "zabbix.nodeAgent.remote" .) (not $na.psk.enabled) }}
+
+WARNING: the node agents talk to the remote server unencrypted (nodeAgent.psk.enabled=false).
+{{- end }}
+
+Removed nodes stay in Zabbix as unavailable hosts: autoregistration never deletes hosts (README).
 {{- end }}
 {{- if .Values.zzTestOnlyLookups }}
 

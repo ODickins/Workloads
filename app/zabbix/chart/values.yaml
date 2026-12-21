@@ -45,6 +45,11 @@ image:
     repository: docker.io/library/postgres
     tag: 18-alpine
     digest: sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+  # curl, for the node agents' setup Job (nodeAgent.setup): it configures Zabbix over its API.
+  curl:
+    repository: docker.io/curlimages/curl
+    tag: 8.23.0
+    digest: sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
 imagePullSecrets: []
 
 nameOverride: ""
@@ -147,7 +152,10 @@ admin:
   setPassword: true
   # Existing Secret with the password under passwordKey (printable ASCII, 8+ characters, and
   # it must pass Zabbix's password policy). Empty = generated once and kept (helm lookup).
-  # Used only while Admin still has the default password: change it in the UI afterwards.
+  # The web pods use it only while Admin still has the default password. The node agents'
+  # setup Job (nodeAgent) signs in with it after every install and upgrade, unless it has an
+  # API token (nodeAgent.autoregistration.apiTokenSecret): then if you change Admin's password
+  # in the UI, put the new one in this Secret too, or the Job (and the upgrade) fails.
   # With GitOps tools that render without cluster access, set this.
   existingSecret: ""
   passwordKey: password
@@ -196,6 +204,200 @@ agent:
     limits:
       cpu: 500m
       memory: 256Mi
+
+# zabbix-agent2 on every node (DaemonSet <fullname>-node-agent), so each node shows up in Zabbix
+# as a monitored host without manual steps: the agents register themselves (active
+# autoregistration with hostMetadata), and a post-install/post-upgrade Job (setup) creates the
+# host group and the autoregistration action in the in-cluster Zabbix. Active checks only: the
+# agents open no port.
+#
+# POD SECURITY EXCEPTION: to see the node rather than their container, the agents use the host's
+# network and PID namespaces and mount the host's root filesystem read-only. Pod Security
+# "restricted" and "baseline" both forbid that, so enabling nodeAgent needs the release
+# namespace to allow privileged pods (pod-security.kubernetes.io/enforce=privileged). This is a
+# deliberate exception to the restricted convention of this repo, for this DaemonSet only: it
+# still runs as non-root (its own user and group, see podSecurityContext below), with a
+# read-only root filesystem, no capabilities and no privilege escalation, and every other pod of
+# the chart stays restricted-compliant. See the README (Node agents).
+nodeAgent:
+  enabled: false
+  # Where the agents send their data (Zabbix's ServerActive: host:port, several comma
+  # separated). Empty = this release's server, <fullname>-server.<namespace>.svc:<server port>.
+  # Set it to use a remote Zabbix server instead; then:
+  #  - the authentication must be chosen explicitly (see psk below), or the render fails;
+  #  - the setup Job doesn't run (it only configures the in-cluster Zabbix): set up the remote
+  #    server yourself (README, Node agents: remote server);
+  #  - nodeCidrs isn't needed (the agents' egress is not limited by this chart).
+  serverActive: ""
+  # Sent by every agent at registration (HostMetadata). The autoregistration action matches
+  # hosts whose metadata contains it.
+  hostMetadata: k8s-node
+  # Host group the nodes are added to (created when missing).
+  hostGroup: Kubernetes nodes
+  # Templates linked to every node, by name (visible or technical). They must exist: the setup
+  # Job fails with their names otherwise. [] = link none.
+  templates:
+    - Linux by Zabbix agent active
+  # Encryption between the agents and the server (TLS with a pre-shared key).
+  psk:
+    # In-cluster server: true = a PSK identity and a 32-byte key are generated once into the
+    # Secret <fullname>-node-agent-psk (kept across upgrades and on uninstall), and the setup Job
+    # sets them as Zabbix's autoregistration PSK (a global Zabbix setting: README).
+    # Remote server (serverActive set): must be chosen explicitly, either
+    #   true with existingSecret: the PSK the remote server expects, or
+    #   false: unencrypted, a deliberate choice (the render fails with true and no existingSecret,
+    #   as a generated key could never match the remote server's).
+    enabled: true
+    # Existing Secret with the keys "identity" (the PSK identity) and "psk" (the key: 32 to 512
+    # hex digits; trailing line breaks are ignored). Empty = generated (in-cluster only). With
+    # GitOps tools that render without cluster access (Argo CD, helm template), set this:
+    # otherwise every render makes a new key. The agents read the PSK at start: a changed
+    # generated key restarts them (checksum/psk); after changing an existingSecret run
+    # helm upgrade (the checksum then comes from the Secret, read with lookup) or restart them
+    # (kubectl rollout restart daemonset/<fullname>-node-agent).
+    existingSecret: ""
+  # NetworkPolicy (networkPolicy.enabled) for the in-cluster server: the agents use the host's
+  # network, so their connections come from the nodes' addresses, which no podSelector matches.
+  # The node address ranges (CIDRs) to let in to the trapper port. Required when the network
+  # policy is on and the agents use the in-cluster server. (With trapperFrom: [] the trapper is
+  # open to all anyway; this keeps the nodes in once you restrict it. The server's own node is
+  # always let in by Kubernetes.) Some CNI plugins send node-to-pod
+  # traffic from another address (e.g. Calico's tunnel address) or don't apply ipBlock to
+  # nodes (Cilium by default): see the README. Environment specific: set it in your own values.
+  # e.g. [10.0.0.0/24]
+  nodeCidrs: []
+  # How the setup Job (below) authenticates to the in-cluster Zabbix API.
+  autoregistration:
+    # Existing Secret with an API token (Users > API tokens) of a Super admin user, e.g. Admin:
+    # { name: zabbix-api-token, key: token }. Recommended: the Job then sends the token, never
+    # signs in, and doesn't need the admin Secret, so changing Admin's password in the UI
+    # doesn't break it. Empty name = sign in as Admin with the admin Secret, which must then
+    # always hold Admin's current password.
+    apiTokenSecret:
+      name: ""
+      key: token
+  # Post-install/post-upgrade Job that configures the in-cluster Zabbix over its API (with the
+  # API token above, else as Admin with the admin Secret): host group, templates, the
+  # autoregistration action "k8s node agents (<release>)" and, with psk.enabled, the
+  # autoregistration PSK. Safe to run again: it updates what is there instead of adding
+  # duplicates. The action belongs to the chart: every run sets its condition and operations
+  # back to these values, so changes made to it in the UI are lost at the next upgrade (only
+  # enabled/disabled is kept). Put extra operations in an autoregistration action of your own.
+  # Not rendered with a remote serverActive. A failed Job is kept for its log for a day
+  # (ttlSecondsAfterFinished 86400), also after helm uninstall.
+  setup:
+    enabled: true
+    # Seconds to wait for the frontend's API (on a new install: the schema creation and the
+    # Admin password change come first). Give helm enough time too: --timeout 15m.
+    timeoutSeconds: 600
+    # Retries of a failed Job, 0 to 3 (the render fails otherwise). Each attempt signs in as
+    # Admin once, so a wrong admin Secret fails 1 + backoffLimit logins per run (at most 4, below
+    # the 5 failed logins in a row after which Zabbix blocks Admin's logins for a while:
+    # login_block, 30 seconds by default). Zabbix's count carries over from run to run until a
+    # login succeeds, though: with the default 2, the second run with a wrong Secret (3 + 3)
+    # gets Admin blocked. Fix the Secret (or use an API token) after the first failed run.
+    backoffLimit: 2
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 200m
+        memory: 64Mi
+  # Default: run on every node, control plane included (tolerate every taint).
+  tolerations:
+    - operator: Exists
+  nodeSelector: {}
+  affinity: {}
+  # e.g. system-node-critical, so the agents are not the first pods evicted.
+  priorityClassName: ""
+  # Item keys the agents refuse (the agent's DenyKey, rendered as ZBX_DENYKEY_0, _1, ... in this
+  # order; system.run stays refused as the agent does by default). The agents run in the node's
+  # network namespace, so keys that connect to an address given in the key would let anyone who
+  # may edit items of these hosts in Zabbix reach what the node reaches: the cloud's instance
+  # metadata service (169.254.169.254; an IMDSv2 hop limit doesn't stop host-network pods),
+  # node-local services, pods that let nodes in. The default refuses those; none of them is used
+  # by "Linux by Zabbix agent active". A pattern with [*] matches the key with any parameters,
+  # not the key without any: the keys that also run without parameters (zabbix.stats, ember.get
+  # and the redis, memcached, mysql, pgsql, mongodb, mssql, oracle and ceph plugin keys, which
+  # then connect to localhost or their default URI) have a second pattern without brackets. The
+  # others (web.*, net.tcp.*, net.udp.*, net.dns*, mqtt.get, modbus.get) refuse to run without
+  # parameters. Add your own here (not as ZBX_DENYKEY_<n> in extraEnv: the render fails, the
+  # numbers would collide). [] = refuse nothing but system.run.
+  # File reads (vfs.file.contents, used by the template for /sys/block/<dev>/stat) can't be
+  # refused by path in a reliable way (/sys/../proc/... and extra parameters slip past a pattern):
+  # what the agent may read is limited by its own user (podSecurityContext below) and the
+  # read-only host mount instead.
+  denyKeys:
+    # HTTP(S) requests (the page is returned) and TLS certificates of any host
+    - web.page.*[*]
+    - web.certificate.get[*]
+    # TCP/UDP connections and service checks to any address
+    - net.tcp.port[*]
+    - net.tcp.service*[*]
+    - net.udp.service*[*]
+    # DNS queries to any server (net.dns, net.dns.record, net.dns.perf, net.dns.get)
+    - net.dns*[*]
+    # Zabbix server/proxy internal statistics (127.0.0.1:10051 without parameters)
+    - zabbix.stats
+    - zabbix.stats[*]
+    # Agent 2 plugins that connect to the URI in the key (localhost without one)
+    - redis.*
+    - redis.*[*]
+    - memcached.*
+    - memcached.*[*]
+    - mysql.*
+    - mysql.*[*]
+    - pgsql.*
+    - pgsql.*[*]
+    - mongodb.*
+    - mongodb.*[*]
+    - mssql.*
+    - mssql.*[*]
+    - oracle.*
+    - oracle.*[*]
+    - ceph.*
+    - ceph.*[*]
+    - mqtt.get[*]
+    - modbus.get[*]
+    - ember.get
+    - ember.get[*]
+  # Extra agent settings as env vars (ZBX_<OPTION>, see the zabbix-agent2 image), e.g.
+  # - { name: ZBX_REFRESHACTIVECHECKS, value: "60" }
+  # Item keys to refuse go in denyKeys above: ZBX_DENYKEY and ZBX_DENYKEY_<n> are refused here
+  # (the image wants them numbered from 0 without gaps, and denyKeys uses those numbers).
+  # ZBX_ALLOWKEY_<n> and ZBX_DENYKEY_REGEXP_<n> may be set here.
+  extraEnv: []
+  # The agent container, and its init container that copies the image's /etc/zabbix (it runs
+  # first, so it adds nothing to what the pod reserves).
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  # The agents' user and group: their own, not the Zabbix pods' (podSecurityContext, 1997/1995)
+  # nor PostgreSQL's (70). With hostPID the agent may read /proc/<pid>/environ and, through
+  # /proc/<pid>/root, the files of every process of the node that runs with the same user AND
+  # group as the agent (the kernel lets a process inspect another without any capability when
+  # the real, effective and saved uid and gid all match; supplementary groups don't count):
+  # with the Zabbix user it could read the server's and web pods' database and Admin passwords.
+  # So this user/group pair must not be used by any other workload in the cluster, or that
+  # workload's environment and files are exposed to anyone who may edit items of the node hosts
+  # in Zabbix. 10050 (the agent's port number) is not used by the Zabbix or common base images
+  # (1997/1995, 70, 65532 distroless nonroot, 65534 nobody, 1000/1001/10001); pick another if
+  # something in your cluster runs as 10050. The render fails if runAsUser or runAsGroup is
+  # missing, 0, or equal to the other pods' (podSecurityContext, postgresqlPodSecurityContext).
+  # fsGroup (a supplementary group) makes the PSK files readable to the agent (mode 0440); being
+  # a supplementary group, it gives no access to other processes.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10050
+    runAsGroup: 10050
+    fsGroup: 10050
+    seccompProfile:
+      type: RuntimeDefault
 
 # Java gateway for JMX monitoring, next to the server, on the pod's loopback (127.0.0.1:10052).
 javaGateway:
@@ -325,7 +527,8 @@ postgresqlPodSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
-# Every container.
+# Every container. No runAsUser/runAsGroup here with nodeAgent.enabled (the render fails): they
+# would override nodeAgent.podSecurityContext's ids; set them per pod (podSecurityContext, ...).
 securityContext:
   readOnlyRootFilesystem: true
   allowPrivilegeEscalation: false

@@ -383,7 +383,7 @@ BeforeAll {
             [string[]]$Only
         )
         $w = $null
-        foreach ($k in 'Deployment', 'StatefulSet', 'Singleton') {
+        foreach ($k in 'Deployment', 'StatefulSet', 'Singleton', 'Job') {
             $w = $Rendered.Docs | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.kind -eq $k -and $_.metadata.name -eq $Workload } | Select-Object -First 1
             if ($w) { break }
         }
@@ -496,7 +496,7 @@ BeforeAll {
 
     # Zabbix API call from the client container. Returns the parsed reply.
     function Invoke-ZabbixApi {
-        param([string]$Base, [string]$Method, [hashtable]$Params = @{}, [string]$Token)
+        param([string]$Base, [string]$Method, $Params = @{}, [string]$Token)
         $body = @{ jsonrpc = '2.0'; method = $Method; params = $Params; id = 1 } | ConvertTo-Json -Depth 10 -Compress
         $auth = if ($Token) { "Authorization: Bearer $Token" } else { 'X-No-Auth: 1' }
         $out = docker exec -e "BODY=$body" -e "AUTH=$auth" $Client sh -c `
@@ -1244,6 +1244,265 @@ Describe 'Web frontend and API (bundled)' {
     }
 }
 
+Describe 'Node agent setup Job (bundled)' {
+    # The post-install/post-upgrade Job of nodeAgent, run like its manifest against the bundled
+    # stack's API (the frontend's Service is the web pod's alias here, port 8080).
+    BeforeAll {
+        $script:NaSet = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}')
+        # Runs the rendered Job's pod to completion. Returns exit code and log.
+        function Invoke-SetupJob([string[]]$Set = @(), [string]$Name = 'setup', [hashtable]$Sources = @{}, [string]$ApiUrl = "$BBase/api_jsonrpc.php", [string]$Timeout = '60') {
+            $r = Invoke-Helm ($NaSet + $Set)
+            if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+            $src = @{ 't-zabbix-admin' = @{ password = $BAdminPassword } }
+            foreach ($k in $Sources.Keys) { $src[$k] = $Sources[$k] }
+            $pod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-node-agent-setup' -Name "$Name-$([guid]::NewGuid().ToString('N').Substring(0, 6))" `
+                -Sources $src -SetEnv @{ setup = @{ ZBX_API_URL = $ApiUrl; ZBX_SETUP_TIMEOUT = $Timeout } }
+            $c = $pod.Names['setup']
+            $code = docker wait $c
+            [pscustomobject]@{ ExitCode = [int](Join-Output $code); Log = (Join-Output (docker logs $c 2>&1)); Rendered = $r }
+        }
+        $activeSessions = "SELECT count(*) FROM sessions s JOIN users u ON u.userid = s.userid WHERE u.username = 'Admin' AND s.status = 0"
+        $script:SessionsBefore = Invoke-BundledSql $activeSessions
+        $script:Setup1 = Invoke-SetupJob
+        $script:Setup2 = Invoke-SetupJob
+        $script:SessionsAfter = Invoke-BundledSql $activeSessions
+        $script:NaToken = Get-ApiToken $BBase 'Admin' $BAdminPassword
+    }
+
+    It 'configures Zabbix and exits 0' {
+        $Setup1.ExitCode | Should -Be 0 -Because $Setup1.Log
+        $Setup1.Log | Should -Match 'created host group "Kubernetes nodes"'
+        $Setup1.Log | Should -Match 'created autoregistration action "k8s node agents \(t\)"'
+        $Setup1.Log | Should -Match 'autoregistration accepts PSK'
+    }
+
+    It 'creates the host group and the action once (second run updates in place)' {
+        $Setup2.ExitCode | Should -Be 0 -Because $Setup2.Log
+        $Setup2.Log | Should -Match 'host group "Kubernetes nodes" exists'
+        $Setup2.Log | Should -Match 'updated autoregistration action'
+        @((Invoke-ZabbixApi -Base $BBase -Method 'hostgroup.get' -Token $NaToken -Params @{ filter = @{ name = @('Kubernetes nodes') } }).result).Count | Should -Be 1
+        @((Invoke-ZabbixApi -Base $BBase -Method 'action.get' -Token $NaToken -Params @{ filter = @{ name = @('k8s node agents (t)') } }).result).Count | Should -Be 1
+    }
+
+    It 'matches the host metadata and adds the host, its group and the template' {
+        $a = (Invoke-ZabbixApi -Base $BBase -Method 'action.get' -Token $NaToken -Params @{
+            filter = @{ name = @('k8s node agents (t)') }; selectFilter = 'extend'; selectOperations = 'extend' }).result[0]
+        $a.eventsource | Should -Be '2'
+        $a.status | Should -Be '0'
+        $cond = @($a.filter.conditions)
+        $cond.Count | Should -Be 1
+        $cond[0].conditiontype | Should -Be '24'
+        $cond[0].operator | Should -Be '2'
+        $cond[0].value | Should -Be 'k8s-node'
+        @($a.operations | ForEach-Object { $_.operationtype } | Sort-Object) -join ',' | Should -Be '2,4,6'
+        $gid = (Invoke-ZabbixApi -Base $BBase -Method 'hostgroup.get' -Token $NaToken -Params @{ filter = @{ name = @('Kubernetes nodes') } }).result[0].groupid
+        ($a.operations | Where-Object { $_.operationtype -eq '4' }).opgroup[0].groupid | Should -Be $gid
+        $tid = (Invoke-ZabbixApi -Base $BBase -Method 'template.get' -Token $NaToken -Params @{ filter = @{ host = @('Linux by Zabbix agent active') } }).result[0].templateid
+        ($a.operations | Where-Object { $_.operationtype -eq '6' }).optemplate[0].templateid | Should -Be $tid
+    }
+
+    It 'sets the autoregistration PSK and keeps unencrypted autoregistration as it was' {
+        $ar = (Invoke-ZabbixApi -Base $BBase -Method 'autoregistration.get' -Token $NaToken -Params @{ output = 'extend' }).result
+        $ar.tls_accept | Should -Be '3'   # 1 (unencrypted, the default) + 2 (PSK)
+        # The second run rendered (and set) a new generated key: helm template has no lookup.
+        $psk = Get-SecretData $Setup2.Rendered.Docs 't-zabbix-node-agent-psk'
+        $psk['psk'] | Should -Match '^[0-9a-f]{64}$'
+        Invoke-BundledSql 'SELECT tls_psk_identity FROM config_autoreg_tls' | Should -Be $psk['identity']
+        Invoke-BundledSql 'SELECT tls_psk FROM config_autoreg_tls' | Should -Be $psk['psk']
+    }
+
+    It 'never logs the password, the token or the PSK' {
+        foreach ($s in $Setup1, $Setup2) {
+            $psk = Get-SecretData $s.Rendered.Docs 't-zabbix-node-agent-psk'
+            $s.Log | Should -Not -Match ([regex]::Escape($BAdminPassword))
+            $s.Log | Should -Not -Match ([regex]::Escape($psk['psk']))
+            $s.Log | Should -Not -Match '[0-9a-f]{32}'   # API session tokens
+        }
+    }
+
+    It 'logs out its API session' {
+        $SessionsAfter | Should -Be $SessionsBefore
+    }
+
+    It 'fails clearly on a missing template, and leaves the action as it was' {
+        $r = Invoke-SetupJob @('nodeAgent.templates={Linux by Zabbix agent active,No such template}') 'setup-bad'
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'template\(s\) not found: "No such template"'
+        $a = (Invoke-ZabbixApi -Base $BBase -Method 'action.get' -Token $NaToken -Params @{ filter = @{ name = @('k8s node agents (t)') }; selectOperations = 'extend' }).result[0]
+        @(($a.operations | Where-Object { $_.operationtype -eq '6' }).optemplate).Count | Should -Be 1
+    }
+
+    It 'fails clearly when the Admin password is wrong (one login attempt)' {
+        $r = Invoke-Helm $NaSet
+        $pod = Start-RenderedPod -Rendered $r -Workload 't-zabbix-node-agent-setup' -Name 'setup-pw' `
+            -Sources @{ 't-zabbix-admin' = @{ password = 'Wrong-Password-1' } } `
+            -SetEnv @{ setup = @{ ZBX_API_URL = "$BBase/api_jsonrpc.php"; ZBX_SETUP_TIMEOUT = '60' } }
+        $code = Join-Output (docker wait $pod.Names['setup'])
+        $log = Join-Output (docker logs $pod.Names['setup'] 2>&1)
+        [int]$code | Should -Not -Be 0
+        $log | Should -Match 'refused the Admin login'
+        $log | Should -Not -Match 'Wrong-Password-1'
+        # One failed login only; reset the counter so later tests start clean.
+        Invoke-BundledSql "SELECT attempt_failed FROM users WHERE username = 'Admin'" | Should -Be '1'
+        Invoke-BundledSql "UPDATE users SET attempt_failed = 0 WHERE username = 'Admin'" | Out-Null
+    }
+
+    Context 'API token (nodeAgent.autoregistration.apiTokenSecret)' {
+        BeforeAll {
+            # A real API token of Admin, made over the bundled stack's API.
+            $admin = (Invoke-ZabbixApi -Base $BBase -Method 'user.get' -Token $NaToken -Params @{ filter = @{ username = @('Admin') }; output = @('userid') }).result[0].userid
+            $created = Invoke-ZabbixApi -Base $BBase -Method 'token.create' -Token $NaToken -Params @{ name = 'node-agent-setup test'; userid = $admin }
+            $script:ApiTokenId = $created.result.tokenids[0]
+            if (-not $ApiTokenId) { throw "token.create failed: $($created | ConvertTo-Json -Compress -Depth 5)" }
+            $script:ApiToken = (Invoke-ZabbixApi -Base $BBase -Method 'token.generate' -Token $NaToken -Params @($ApiTokenId)).result[0].token
+            $script:TokenSet = @('nodeAgent.autoregistration.apiTokenSecret.name=t-api-token')
+            $script:SessionsBeforeToken = Invoke-BundledSql $activeSessions
+            # With a trailing newline, as a Secret made from a file often has.
+            $script:TokenRun = Invoke-SetupJob $TokenSet 'setup-token' @{ 't-api-token' = @{ token = "$ApiToken`n" } }
+            $script:SessionsAfterToken = Invoke-BundledSql $activeSessions
+        }
+
+        It 'configures Zabbix with the token, without signing in or the admin Secret' {
+            $TokenRun.ExitCode | Should -Be 0 -Because $TokenRun.Log
+            $TokenRun.Log | Should -Match 'using the API token from the Secret'
+            $TokenRun.Log | Should -Not -Match 'signed in as Admin'
+            $TokenRun.Log | Should -Match 'updated autoregistration action "k8s node agents \(t\)"'
+            @((Get-Manifest $TokenRun.Rendered.Docs 'Job' 't-zabbix-node-agent-setup').spec.template.spec.volumes | Where-Object { $_.name -eq 'admin' }).Count | Should -Be 0
+            @((Invoke-ZabbixApi -Base $BBase -Method 'action.get' -Token $NaToken -Params @{ filter = @{ name = @('k8s node agents (t)') } }).result).Count | Should -Be 1
+            $SessionsAfterToken | Should -Be $SessionsBeforeToken   # no login, nothing to log out
+            $TokenRun.Log | Should -Not -Match ([regex]::Escape($ApiToken))
+        }
+
+        It 'doesn''t need the Admin password (a wrong admin Secret doesn''t matter)' {
+            $r = Invoke-SetupJob $TokenSet 'setup-token-pw' @{ 't-api-token' = @{ token = $ApiToken }; 't-zabbix-admin' = @{ password = 'Not-The-Password-9' } }
+            $r.ExitCode | Should -Be 0 -Because $r.Log
+            Invoke-BundledSql "SELECT attempt_failed FROM users WHERE username = 'Admin'" | Should -Be '0'
+        }
+
+        It 'fails clearly on a refused token, without an Admin login' {
+            $r = Invoke-SetupJob $TokenSet 'setup-token-bad' @{ 't-api-token' = @{ token = ('0' * 64) } }
+            $r.ExitCode | Should -Not -Be 0
+            $r.Log | Should -Match 'the API refused the API token \(.+\)\. nodeAgent\.autoregistration\.apiTokenSecret must hold'
+            $r.Log | Should -Not -Match '0{64}'
+            Invoke-BundledSql "SELECT attempt_failed FROM users WHERE username = 'Admin'" | Should -Be '0'
+        }
+
+        AfterAll {
+            if ($ApiTokenId) { Invoke-ZabbixApi -Base $BBase -Method 'token.delete' -Token $NaToken -Params @($ApiTokenId) | Out-Null }
+        }
+    }
+
+    It 'registers a node agent with PSK although the identity file ends with a newline' {
+        # The setup Job and the DaemonSet's agent container (its rendered command, args, env and
+        # probe) read the same identity file with a trailing newline: both must drop it, or the
+        # TLS handshake fails and the node never registers.
+        $psk = @{ identity = "na-psk-identity`n"; psk = ('ab' * 32) }
+        $set = @('nodeAgent.psk.existingSecret=t-known-psk')
+        $r = Invoke-SetupJob $set 'setup-known-psk' @{ 't-known-psk' = $psk }
+        $r.ExitCode | Should -Be 0 -Because $r.Log
+        Invoke-BundledSql 'SELECT tls_psk_identity FROM config_autoreg_tls' | Should -Be 'na-psk-identity'
+        $ds = Get-Manifest $r.Rendered.Docs 'DaemonSet' 't-zabbix-node-agent'
+        $c = (Get-ContainerSpec $ds 'agent').Container
+        $vol = New-SourceVolume 'na-psk' $psk ($ds.spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret $ds.spec.template.spec.securityContext.fsGroup
+        $user = "$($ds.spec.template.spec.securityContext.runAsUser):$($ds.spec.template.spec.securityContext.runAsGroup)"
+        # /etc/zabbix as in the pod: an emptyDir (mode 0777) the init container fills with the
+        # image's files, run as the agent's own user (the entrypoint writes its settings there).
+        $etc = New-DockerVolume 'na-etc'
+        docker run --rm -v "${etc}:/v" $AlpineImage chmod 0777 /v | Out-Null
+        Assert-Native "prepare volume $etc"
+        $init = (Get-ContainerSpec $ds 'agent-config').Container
+        docker run --rm --user $user -v "${etc}:/work/etc-zabbix" --entrypoint $init.command[0] $init.image @($init.command | Select-Object -Skip 1) | Out-Null
+        Assert-Native 'node agent config copy (init container)'
+        $a = @('-d', '--name', "$Id-node-agent", '--network', $Id, '--user', $user,
+            '--group-add', $ds.spec.template.spec.securityContext.fsGroup, '-v', "${vol}:/run/secrets/zabbix-node-agent:ro", '-v', "${etc}:/etc/zabbix")
+        foreach ($e in $c.env) { if (-not $e.Contains('valueFrom')) { $a += @('-e', "$($e.name)=$($e.value)") } }
+        $a += @('-e', 'ZBX_HOSTNAME=na-test-node', '-e', 'ZBX_SERVER_HOST=t-zabbix-server:10051', '--entrypoint', $c.command[0], $c.image)
+        $a += @($c.command | Select-Object -Skip 1) + @($c.args)
+        $Containers.Add("$Id-node-agent")
+        docker run @a | Out-Null
+        Assert-Native 'node agent'
+        $script:NaHostId = $null
+        Wait-Until {
+            $h = (Invoke-ZabbixApi -Base $BBase -Method 'host.get' -Token $NaToken -Params @{ filter = @{ host = @('na-test-node') }; output = @('hostid', 'active_available', 'tls_connect') }).result
+            if ($h) { $script:NaHostId = $h[0].hostid }
+            $h -and $h[0].active_available -eq '1'
+        } 120 'the node agent to register with PSK and be available' "$Id-node-agent"
+        $h = (Invoke-ZabbixApi -Base $BBase -Method 'host.get' -Token $NaToken -Params @{ hostids = @($NaHostId); output = @('tls_connect', 'tls_accept'); selectHostGroups = @('name') }).result[0]
+        $h.tls_accept | Should -Be '2'   # registered over PSK
+        $h.hostgroups.name | Should -Contain 'Kubernetes nodes'
+        # The probe sets the identity the same way.
+        docker exec "$Id-node-agent" @($c.livenessProbe.exec.command) | Out-Null
+        $LASTEXITCODE | Should -Be 0
+    }
+
+    It 'reports curl''s error when the API can''t be reached' {
+        $r = Invoke-SetupJob @() 'setup-net' -ApiUrl 'http://no-such-host.invalid:8080/api_jsonrpc.php' -Timeout '1'
+        $r.ExitCode | Should -Not -Be 0
+        $r.Log | Should -Match 'did not answer within 1s \(curl: \(6\) Could not resolve host: no-such-host\.invalid'
+    }
+
+    AfterAll {
+        if ($NaHostId) { Invoke-ZabbixApi -Base $BBase -Method 'host.delete' -Token $NaToken -Params @($NaHostId) | Out-Null }
+        if ($NaToken) { Invoke-ZabbixApi -Base $BBase -Method 'user.logout' -Token $NaToken | Out-Null }
+    }
+}
+
+Describe 'Node agent item keys (denyKeys)' {
+    # The rendered agent container, run like its manifest (its env, own user, the config copy of
+    # the init container) without a network, asked for item keys with zabbix_agent2 -t. The
+    # image's entrypoint writes DenyKey=${ZBX_DENYKEY_<n>} into the configuration when it starts
+    # the agent, and the agent expands the variables when it reads it: so the keys are tested
+    # with docker exec in the running container, which has the same environment.
+    BeforeAll {
+        # Remote mode without PSK: the container runs the image's own entrypoint and command.
+        $r = Invoke-Helm @('nodeAgent.enabled=true', 'nodeAgent.serverActive=127.0.0.1:10051', 'nodeAgent.psk.enabled=false')
+        if ($r.ExitCode -ne 0) { throw "helm template failed: $($r.Text)" }
+        $ds = Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent'
+        $c = (Get-ContainerSpec $ds 'agent').Container
+        $psc = $ds.spec.template.spec.securityContext
+        $user = "$($psc.runAsUser):$($psc.runAsGroup)"
+        $etc = New-DockerVolume 'na-keys-etc'
+        docker run --rm -v "${etc}:/v" $AlpineImage chmod 0777 /v | Out-Null
+        Assert-Native "prepare volume $etc"
+        $init = (Get-ContainerSpec $ds 'agent-config').Container
+        docker run --rm --user $user -v "${etc}:/work/etc-zabbix" --entrypoint $init.command[0] $init.image @($init.command | Select-Object -Skip 1) | Out-Null
+        Assert-Native 'node agent config copy (init container)'
+        $script:KeysAgent = "$Id-node-agent-keys"
+        $a = @('-d', '--name', $KeysAgent, '--network', 'none', '--user', $user, '--read-only', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges', '--tmpfs', '/tmp', '-v', "${etc}:/etc/zabbix")
+        foreach ($e in $c.env) { if (-not $e.Contains('valueFrom')) { $a += @('-e', "$($e.name)=$($e.value)") } }
+        $a += @('-e', 'ZBX_HOSTNAME=na-keys-node', $c.image)
+        $Containers.Add($KeysAgent)
+        docker run @a | Out-Null
+        Assert-Native 'node agent'
+        Wait-Until { (docker exec $KeysAgent sh -c 'grep -c "^DenyKey=" /etc/zabbix/zabbix_agent2_item_keys.conf' 2>$null) -gt 0 } 30 'the agent configuration' $KeysAgent
+        function Test-Key([string]$Key) {
+            Join-Output (docker exec $KeysAgent zabbix_agent2 -c /etc/zabbix/zabbix_agent2.conf -t $Key 2>&1)
+        }
+    }
+
+    It 'refuses <Key>' -ForEach @(
+        @{ Key = 'web.page.get[169.254.169.254]' }
+        @{ Key = 'zabbix.stats' }
+        @{ Key = 'zabbix.stats[127.0.0.1,10051]' }
+        @{ Key = 'ember.get' }
+        @{ Key = 'net.dns.record[127.0.0.1,x,A]' }
+        @{ Key = 'net.dns.perf[169.254.169.254,x]' }
+        @{ Key = 'net.tcp.port[127.0.0.1,1]' }
+        @{ Key = 'redis.ping' }
+    ) {
+        Test-Key $Key | Should -Match '\[m\|ZBX_NOTSUPPORTED\] \[Unsupported item key\.\]'
+    }
+
+    It 'answers <Key>' -ForEach @(
+        @{ Key = 'agent.ping'; Value = '\[s\|1\]' }
+        @{ Key = 'proc.num'; Value = '\[[su]\|[1-9][0-9]*\]' }
+        @{ Key = 'vfs.file.cksum[/etc/passwd,sha256]'; Value = '\[s\|[0-9a-f]{64}\]' }
+    ) {
+        Test-Key $Key | Should -Match $Value
+    }
+}
+
 Describe 'External PostgreSQL over TLS (connection URI)' {
     It 'created the schema in the external database' {
         docker logs $EServer 2>&1 | Select-String "Database schema successfully created" | Should -Not -BeNullOrEmpty
@@ -1868,6 +2127,474 @@ Describe 'Chart' {
         ) {
             $r = Get-WithCluster $Objects $Set
             $r.ExitCode | Should -Be 0 -Because $r.Text
+        }
+    }
+
+    Context 'node agents (nodeAgent)' {
+        BeforeAll {
+            $script:NaOn = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24,10.0.1.0/24}')
+            $script:Na = Get-Rendered $NaOn
+            $script:NaDs = Get-Manifest $Na.Docs 'DaemonSet' 't-zabbix-node-agent'
+            $script:NaAgent = Get-ContainerSpec $NaDs 'agent'
+            $script:NaJob = Get-Manifest $Na.Docs 'Job' 't-zabbix-node-agent-setup'
+            function Get-NaWithCluster([hashtable]$Objects, [string[]]$Set = @()) {
+                $f = Join-Path $TestDrive "na-lookups-$([guid]::NewGuid().ToString('N')).json"
+                @{ zzTestOnlyLookups = $Objects } | ConvertTo-Json -Depth 20 | Set-Content $f
+                Invoke-Helm ($NaOn + $Set) 't' @('-f', $f)
+            }
+            # The rendered text without ConfigMaps (the scripts ConfigMap mentions node agents in
+            # the scripts' comments).
+            function Get-NonScripts([string]$Text) {
+                (($Text -split '(?m)^---\s*$') | Where-Object { $_ -notmatch '(?m)^kind: ConfigMap\s*$' }) -join "---`n"
+            }
+        }
+
+        It 'renders no node agent, Secret, Job or hook by default' {
+            $Default.Text | Should -Not -Match 'node-agent'
+            $Default.Text | Should -Not -Match '(?m)^kind: (DaemonSet|Job)\s*$'
+            $Default.Text | Should -Not -Match 'helm\.sh/hook'
+            $Default.Text | Should -Not -Match 'ipBlock'
+        }
+
+        It 'renders the DaemonSet with the agent pinned like the server''s agent' {
+            $Na.ExitCode | Should -Be 0 -Because $Na.Text
+            $NaAgent.Image | Should -Be (Get-ContainerSpec (Get-Manifest $Default.Docs 'Deployment' 't-zabbix-server') 'agent').Image
+            $NaAgent.Image | Should -Match '@sha256:[0-9a-f]{64}$'
+            (Get-ContainerSpec $NaDs 'agent-config').Image | Should -Be $NaAgent.Image
+        }
+
+        It 'runs active checks only, as the node, towards the in-cluster trapper' {
+            $e = $NaAgent.Env
+            $e['ZBX_PASSIVE_ALLOW'] | Should -Be 'false'
+            $e['ZBX_ACTIVE_ALLOW'] | Should -Be 'true'
+            $e['ZBX_SERVER_HOST'] | Should -Be 't-zabbix-server.default.svc:10051'
+            $e['ZBX_METADATA'] | Should -Be 'k8s-node'
+            $h = $NaAgent.Container.env | Where-Object { $_.name -eq 'ZBX_HOSTNAME' }
+            $h.valueFrom.fieldRef.fieldPath | Should -Be 'spec.nodeName'
+            ($NaAgent.Container.env | Where-Object { $_.name -eq 'ZBX_HOSTINTERFACE' }).valueFrom.fieldRef.fieldPath | Should -Be 'status.hostIP'
+            @($NaAgent.Container.Keys) | Should -Not -Contain 'ports'
+            $NaAgent.Container.livenessProbe.exec.command -join ' ' | Should -Match '-R metrics'
+            (Get-Rendered ($NaOn + 'server.service.port=10061')).Text | Should -Match 'value: "t-zabbix-server\.default\.svc:10061"'
+        }
+
+        It 'sees the node: host network, PID namespace and read-only host root' {
+            $s = $NaDs.spec.template.spec
+            $s.hostNetwork | Should -Be 'true'
+            $s.hostPID | Should -Be 'true'
+            $s.dnsPolicy | Should -Be 'ClusterFirstWithHostNet'
+            $s.Contains('hostIPC') | Should -BeFalse
+            $root = $s.volumes | Where-Object { $_.name -eq 'host-root' }
+            $root.hostPath.path | Should -Be '/'
+            $m = $NaAgent.Container.volumeMounts | Where-Object { $_.name -eq 'host-root' }
+            $m.mountPath | Should -Be '/host'
+            $m.readOnly | Should -Be 'true'
+            # Node mounts made or removed later propagate in: the agent pins no private copies.
+            $m.mountPropagation | Should -Be 'HostToContainer'
+            # (Kubernetes allows recursiveReadOnly only with propagation None.)
+            $m.Contains('recursiveReadOnly') | Should -BeFalse
+            @($s.volumes | Where-Object { $_.Contains('hostPath') }).Count | Should -Be 1
+            foreach ($v in $s.volumes | Where-Object { $_.Contains('emptyDir') }) { $v.emptyDir.medium | Should -Be 'Memory' -Because $v.name }
+        }
+
+        It 'keeps privileges minimal: non-root, read-only, no capabilities, no token' {
+            $s = $NaDs.spec.template.spec
+            $s.automountServiceAccountToken | Should -Be 'false'
+            $s.securityContext.runAsNonRoot | Should -Be 'true'
+            $s.securityContext.runAsUser | Should -Not -Be '0'
+            $s.securityContext.seccompProfile.type | Should -Be 'RuntimeDefault'
+            foreach ($c in Get-PodContainers $NaDs) {
+                $c.securityContext.privileged | Should -Be 'false' -Because $c.name
+                $c.securityContext.allowPrivilegeEscalation | Should -Be 'false' -Because $c.name
+                $c.securityContext.readOnlyRootFilesystem | Should -Be 'true' -Because $c.name
+                $c.securityContext.capabilities.drop | Should -Contain 'ALL' -Because $c.name
+                $c.securityContext.capabilities.Contains('add') | Should -BeFalse -Because $c.name
+            }
+        }
+
+        It 'runs as a user and group of its own, not those of the other pods (hostPID exposes same-id processes)' {
+            # With hostPID a process may read /proc/<pid>/environ and /proc/<pid>/root/... of every
+            # process with its own uid and gid: the agent must not share them with the Zabbix or
+            # PostgreSQL pods (their database and Admin passwords).
+            $sc = $NaDs.spec.template.spec.securityContext
+            $sc.runAsUser | Should -Be '10050'
+            $sc.runAsGroup | Should -Be '10050'
+            $sc.fsGroup | Should -Be '10050'
+            $others = @((Get-Manifest $Na.Docs 'Deployment' 't-zabbix-server'), (Get-Manifest $Na.Docs 'Deployment' 't-zabbix-web'),
+                (Get-Manifest $Na.Docs 'Deployment' 't-zabbix-postgresql'), $NaJob)
+            foreach ($w in $others) {
+                $o = $w.spec.template.spec.securityContext
+                $o.runAsUser | Should -Not -BeNullOrEmpty -Because $w.metadata.name
+                $o.runAsUser | Should -Not -Be $sc.runAsUser -Because $w.metadata.name
+                $o.runAsGroup | Should -Not -Be $sc.runAsGroup -Because $w.metadata.name
+            }
+            # The values the other pods use, as configured.
+            $r = Get-Rendered ($NaOn + @('podSecurityContext.runAsUser=2001', 'podSecurityContext.runAsGroup=2002', 'nodeAgent.podSecurityContext.runAsUser=3001',
+                'nodeAgent.podSecurityContext.runAsGroup=3002'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $s = (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.spec.securityContext
+            "$($s.runAsUser):$($s.runAsGroup)" | Should -Be '3001:3002'
+            $s = (Get-Manifest $r.Docs 'Deployment' 't-zabbix-web').spec.template.spec.securityContext
+            "$($s.runAsUser):$($s.runAsGroup)" | Should -Be '2001:2002'
+        }
+
+        It 'refuses item keys that connect elsewhere from the node''s network (denyKeys)' {
+            $deny = @($NaAgent.Container.env | Where-Object { $_.name -like 'ZBX_DENYKEY*' })
+            $deny.Count | Should -BeGreaterThan 5
+            # Numbered from 0 without gaps: the image refuses anything else.
+            for ($i = 0; $i -lt $deny.Count; $i++) { $deny[$i].name | Should -Be "ZBX_DENYKEY_$i" }
+            $vals = @($deny | ForEach-Object { $_.value })
+            foreach ($k in 'web.page.*[*]', 'web.certificate.get[*]', 'net.tcp.port[*]', 'net.tcp.service*[*]', 'net.udp.service*[*]', 'net.dns*[*]',
+                'zabbix.stats', 'zabbix.stats[*]', 'ember.get', 'ember.get[*]', 'redis.*', 'redis.*[*]', 'pgsql.*[*]') {
+                $vals | Should -Contain $k
+            }
+            # Nothing that "Linux by Zabbix agent active" uses (its keys start like these).
+            foreach ($k in $vals) { $k | Should -Not -Match '^(vfs|system|proc|net\.if|vm|kernel|agent)\.' }
+            # [] = no DenyKey at all (system.run stays refused by the agent itself).
+            $f = Join-Path $TestDrive 'deny-none.yaml'
+            "nodeAgent:`n  denyKeys: []" | Set-Content $f
+            $r = Invoke-Helm $NaOn 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $r.Text | Should -Not -Match 'ZBX_DENYKEY'
+            # An own list, with extraEnv next to it: the extra variables come after the numbered keys.
+            $r = Get-Rendered ($NaOn + @('nodeAgent.denyKeys[0]=vfs.dir.get[*]', 'nodeAgent.denyKeys[1]=web.page.get[*]',
+                'nodeAgent.extraEnv[0].name=ZBX_ALLOWKEY_0', 'nodeAgent.extraEnv[0].value=vfs.dir.get[/host/var/log]',
+                'nodeAgent.extraEnv[1].name=ZBX_DENYKEY_REGEXP_0', 'nodeAgent.extraEnv[1].value=^x'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $e = (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent').Env
+            $e['ZBX_DENYKEY_0'] | Should -Be 'vfs.dir.get[*]'
+            $e['ZBX_DENYKEY_1'] | Should -Be 'web.page.get[*]'
+            $e.Contains('ZBX_DENYKEY_2') | Should -BeFalse
+            $e['ZBX_ALLOWKEY_0'] | Should -Be 'vfs.dir.get[/host/var/log]'
+            $e['ZBX_DENYKEY_REGEXP_0'] | Should -Be '^x'
+            $keys = @($e.Keys)
+            $keys.IndexOf('ZBX_ALLOWKEY_0') | Should -BeGreaterThan $keys.IndexOf('ZBX_DENYKEY_1')
+            # The remote mode refuses the same keys.
+            $r = Get-Rendered @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false')
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent').Env['ZBX_DENYKEY_0'] | Should -Be $vals[0]
+        }
+
+        It 'gives the config copy (init container) the agent''s resources, not dbInit''s' {
+            $init = (Get-ContainerSpec $NaDs 'agent-config').Container.resources
+            ($init | ConvertTo-Json -Depth 5) | Should -Be ($NaAgent.Container.resources | ConvertTo-Json -Depth 5)
+            $r = Get-Rendered ($NaOn + @('dbInit.resources.limits.memory=999Mi', 'nodeAgent.resources.limits.memory=77Mi'))
+            $ds = Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent'
+            (Get-ContainerSpec $ds 'agent-config').Container.resources.limits.memory | Should -Be '77Mi'
+            (Get-ContainerSpec $ds 'agent').Container.resources.limits.memory | Should -Be '77Mi'
+        }
+
+        It 'runs on every node by default, with its own scheduling settings' {
+            $s = $NaDs.spec.template.spec
+            @($s.tolerations).Count | Should -Be 1
+            $s.tolerations[0].operator | Should -Be 'Exists'
+            $s.Contains('nodeSelector') | Should -BeFalse
+            $r = Get-Rendered ($NaOn + @('nodeAgent.nodeSelector.kubernetes\.io/os=linux', 'nodeAgent.priorityClassName=system-node-critical',
+                'nodeAgent.tolerations=null', 'nodeSelector.pool=infra', 'nodeAgent.extraEnv[0].name=ZBX_DEBUGLEVEL', 'nodeAgent.extraEnv[0].value=4'))
+            $s = (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.spec
+            $s.nodeSelector['kubernetes.io/os'] | Should -Be 'linux'
+            $s.nodeSelector.Contains('pool') | Should -BeFalse   # the server pods' nodeSelector is not used
+            $s.priorityClassName | Should -Be 'system-node-critical'
+            $s.Contains('tolerations') | Should -BeFalse
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent').Env['ZBX_DEBUGLEVEL'] | Should -Be '4'
+        }
+
+        It 'encrypts with a generated PSK: identity and key from files of the Secret' {
+            $e = $NaAgent.Env
+            $e['ZBX_TLSCONNECT'] | Should -Be 'psk'
+            $e['ZBX_TLSACCEPT'] | Should -Be 'psk'
+            $e['ZBX_TLSPSKFILE'] | Should -Be '/run/secrets/zabbix-node-agent/psk'
+            # The identity comes from its file (trailing line breaks dropped, as the setup Job
+            # reads it), for the agent and its probe alike; then the image's entrypoint.
+            $e.Contains('ZBX_TLSPSKIDENTITY') | Should -BeFalse
+            $cmd = @($NaAgent.Container.command)
+            $cmd[0..1] -join ' ' | Should -Be '/bin/sh -c'
+            $cmd[2] | Should -Match 'ZBX_TLSPSKIDENTITY=\$\(cat /run/secrets/zabbix-node-agent/identity\); export ZBX_TLSPSKIDENTITY; exec /usr/bin/docker-entrypoint "\$@"'
+            @($NaAgent.Container.args) -join ' ' | Should -Be '/usr/sbin/zabbix_agent2 --foreground -c /etc/zabbix/zabbix_agent2.conf'
+            $NaAgent.Container.livenessProbe.exec.command[2] | Should -Match 'export ZBX_TLSPSKIDENTITY; exec zabbix_agent2 .* -R metrics'
+            $v = $NaDs.spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }
+            $v.secret.secretName | Should -Be 't-zabbix-node-agent-psk'
+            @($v.secret.items | ForEach-Object { "$($_.key)=$($_.path)" }) -join ',' | Should -Be 'identity=identity,psk=psk'
+            $d = Get-SecretData $Na.Docs 't-zabbix-node-agent-psk'
+            $d['identity'] | Should -Be 't-zabbix-node-agent'
+            $d['psk'] | Should -Match '^[0-9a-f]{64}$'
+            $sec = Get-Manifest $Na.Docs 'Secret' 't-zabbix-node-agent-psk'
+            $sec.metadata.annotations['helm.sh/resource-policy'] | Should -Be 'keep'
+            $sec.metadata.labels['app.kubernetes.io/component'] | Should -Be 'node-agent'
+            $sec.metadata.labels['app.kubernetes.io/managed-by'] | Should -Be 'Helm'
+            $Na.Text | Should -Not -Match ([regex]::Escape($d['psk']))   # only base64, only in the Secret
+        }
+
+        It 'keeps the PSK of an installed release (lookup)' {
+            $kept = @{ identity = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('kept-identity'))
+                       psk = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('00112233445566778899aabbccddeeff')) }
+            $r = Get-NaWithCluster @{ 'v1/Secret/default/t-zabbix-node-agent-psk' = @{ data = $kept } }
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $d = Get-SecretData $r.Docs 't-zabbix-node-agent-psk'
+            $d['identity'] | Should -Be 'kept-identity'
+            $d['psk'] | Should -Be '00112233445566778899aabbccddeeff'
+            # A different key on each render without the Secret (nothing is cached across renders).
+            (Get-SecretData (Get-Rendered $NaOn).Docs 't-zabbix-node-agent-psk')['psk'] | Should -Not -Be (Get-SecretData $Na.Docs 't-zabbix-node-agent-psk')['psk']
+        }
+
+        It 'restarts the agents when the generated PSK changes (checksum/psk of the saved key)' {
+            $sum = { param($r) (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.metadata.annotations['checksum/psk'] }
+            $b64 = { param($t) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t)) }
+            $stored = @{ 'v1/Secret/default/t-zabbix-node-agent-psk' = @{ data = @{ identity = (& $b64 'kept-identity'); psk = (& $b64 ('ab' * 32)) } } }
+            $a = Get-NaWithCluster $stored
+            $b = Get-NaWithCluster $stored
+            & $sum $a | Should -Match '^[0-9a-f]{64}$'
+            & $sum $b | Should -Be (& $sum $a)   # stable across renders
+            $stored['v1/Secret/default/t-zabbix-node-agent-psk'].data.psk = & $b64 ('cd' * 32)
+            & $sum (Get-NaWithCluster $stored) | Should -Not -Be (& $sum $a)
+            # First install: the checksum is of the key the Secret saves (one draw, cached), not
+            # of a second random key that would change on the next upgrade.
+            foreach ($r in $Na, (Get-NaWithCluster @{})) {
+                $sec = Get-Manifest $r.Docs 'Secret' 't-zabbix-node-agent-psk'
+                $json = '{"identity":"' + $sec.data['identity'] + '","psk":"' + $sec.data['psk'] + '"}'
+                $hash = ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json)) | ForEach-Object { $_.ToString('x2') }) -join ''
+                & $sum $r | Should -Be $hash
+            }
+        }
+
+        It 'checksums psk.existingSecret as lookup finds it (nothing without cluster access)' {
+            $sum = { param($r) (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.metadata.annotations['checksum/psk'] }
+            $set = @('nodeAgent.psk.existingSecret=my-psk')
+            $r = Get-Rendered ($NaOn + $set)
+            (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.metadata.annotations.Contains('checksum/psk') | Should -BeFalse
+            $one = Get-NaWithCluster @{ 'v1/Secret/default/my-psk' = @{ data = @{ identity = 'aWQ='; psk = 'MDA=' } } } $set
+            $two = Get-NaWithCluster @{ 'v1/Secret/default/my-psk' = @{ data = @{ identity = 'aWQ='; psk = 'MTE=' } } } $set
+            & $sum $one | Should -Match '^[0-9a-f]{64}$'
+            & $sum $two | Should -Not -Be (& $sum $one)
+            (Get-Rendered ($NaOn + 'nodeAgent.psk.enabled=false')).Text | Should -Not -Match 'checksum/psk'
+        }
+
+        It 'ships the setup script in its own ConfigMap: the server and web pods don''t restart for it' {
+            $cm = Get-Manifest $Na.Docs 'ConfigMap' 't-zabbix-node-agent-setup'
+            $cm.data['node-agent-setup.sh'] | Should -Match 'node-agent-setup: configures'
+            ($NaJob.spec.template.spec.volumes | Where-Object { $_.name -eq 'scripts' }).configMap.name | Should -Be 't-zabbix-node-agent-setup'
+            (Get-Manifest $Na.Docs 'ConfigMap' 't-zabbix-scripts').data.Contains('node-agent-setup.sh') | Should -BeFalse
+            $Default.Text | Should -Not -Match 'node-agent-setup'
+            # checksum/scripts of server and web: the same with and without node agents, and
+            # after a chart version bump (it hashes the scripts, not the labels).
+            $sums = { param($r) foreach ($n in 't-zabbix-server', 't-zabbix-web') { (Get-Manifest $r.Docs 'Deployment' $n).spec.template.metadata.annotations['checksum/scripts'] } }
+            $want = (& $sums $Default) -join ','
+            $want | Should -Match '^[0-9a-f]{64},[0-9a-f]{64}$'
+            (& $sums $Na) -join ',' | Should -Be $want
+            $copy = Join-Path $TestDrive 'chart-bumped'
+            Copy-Item -Recurse $Chart $copy
+            (Get-Content "$copy/Chart.yaml") -replace '^version: .*', 'version: 99.0.0' | Set-Content "$copy/Chart.yaml"
+            Add-Content "$copy/files/node-agent-setup.sh" '# changed'
+            $out = helm template t $copy 2>&1
+            $LASTEXITCODE | Should -Be 0 -Because (Join-Output $out)
+            (& $sums ([pscustomobject]@{ Docs = (ConvertFrom-HelmYaml (Join-Output $out)) })) -join ',' | Should -Be $want
+            Add-Content "$copy/files/web-config.sh" '# changed'
+            $out = helm template t $copy 2>&1
+            (& $sums ([pscustomobject]@{ Docs = (ConvertFrom-HelmYaml (Join-Output $out)) })) -join ',' | Should -Not -Be $want
+        }
+
+        It 'uses psk.existingSecret instead of generating one' {
+            $r = Get-Rendered ($NaOn + 'nodeAgent.psk.existingSecret=my-psk')
+            $r.Text | Should -Not -Match 't-zabbix-node-agent-psk'
+            $ds = Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent'
+            ($ds.spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret.secretName | Should -Be 'my-psk'
+            ((Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup').spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret.secretName | Should -Be 'my-psk'
+        }
+
+        It 'runs unencrypted with psk.enabled=false' {
+            $r = Get-Rendered ($NaOn + 'nodeAgent.psk.enabled=false')
+            $r.Text | Should -Not -Match 'node-agent-psk|ZBX_TLS'
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup').Env['ZBX_PSK'] | Should -Be 'false'
+        }
+
+        It 'configures Zabbix in a post-install/post-upgrade hook Job' {
+            $NaJob.metadata.annotations['helm.sh/hook'] | Should -Be 'post-install,post-upgrade'
+            $NaJob.metadata.annotations['helm.sh/hook-delete-policy'] | Should -Be 'before-hook-creation,hook-succeeded'
+            $NaJob.spec.backoffLimit | Should -Be '2'
+            # Hooks survive helm uninstall: a failed Job goes after a day.
+            $NaJob.spec.ttlSecondsAfterFinished | Should -Be '86400'
+            $s = $NaJob.spec.template.spec
+            $s.restartPolicy | Should -Be 'Never'
+            $s.automountServiceAccountToken | Should -Be 'false'
+            $c = Get-ContainerSpec $NaJob 'setup'
+            $c.Image | Should -Match '^docker\.io/curlimages/curl:[0-9.]+@sha256:[0-9a-f]{64}$'
+            $c.Env['ZBX_API_URL'] | Should -Be 'http://t-zabbix-web.default.svc:80/api_jsonrpc.php'
+            $c.Env['ZBX_GROUP'] | Should -Be '"Kubernetes nodes"'
+            $c.Env['ZBX_METADATA'] | Should -Be '"k8s-node"'
+            $c.Env['ZBX_ACTION_NAME'] | Should -Be '"k8s node agents (t)"'
+            $c.Env['ZBX_TEMPLATES'] | Should -Be '"Linux by Zabbix agent active"'
+            ($s.volumes | Where-Object { $_.name -eq 'admin' }).secret.secretName | Should -Be 't-zabbix-admin'
+            $r = Get-Rendered ($NaOn + @('nodeAgent.templates={A "quoted" one,B\\back}', 'nodeAgent.hostGroup=Nodes/k8s'))
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env['ZBX_TEMPLATES'] | Should -Be "`"A \`"quoted\`" one`"`n`"B\\back`""
+            $c.Env['ZBX_GROUP'] | Should -Be '"Nodes/k8s"'
+            # Non-string values stay JSON strings (--set turns true, 123, 1.5 into other types).
+            $r = Get-Rendered ($NaOn + @('nodeAgent.hostGroup=true', 'nodeAgent.hostMetadata=123', 'nodeAgent.templates={1.5}'))
+            $c = Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            $c.Env['ZBX_GROUP'] | Should -Be '"true"'
+            $c.Env['ZBX_METADATA'] | Should -Be '"123"'
+            $c.Env['ZBX_TEMPLATES'] | Should -Be '"1.5"'
+            $c = Get-ContainerSpec (Get-Manifest (Get-Rendered ($NaOn + 'admin.setPassword=false', 'admin.existingSecret=adm', 'admin.passwordKey=pw')).Docs 'Job' 't-zabbix-node-agent-setup') 'setup'
+            ($c.Container.volumeMounts | Where-Object { $_.name -eq 'admin' }).mountPath | Should -Be '/run/secrets/zabbix-admin'
+        }
+
+        It 'uses an API token instead of the Admin login with autoregistration.apiTokenSecret' {
+            $c = Get-ContainerSpec $NaJob 'setup'
+            $c.Env.Contains('ZBX_API_TOKEN_FILE') | Should -BeFalse
+            $r = Get-Rendered ($NaOn + @('nodeAgent.autoregistration.apiTokenSecret.name=zbx-token', 'nodeAgent.autoregistration.apiTokenSecret.key=tok',
+                'admin.setPassword=false'))   # no admin Secret needed
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $job = Get-Manifest $r.Docs 'Job' 't-zabbix-node-agent-setup'
+            $c = Get-ContainerSpec $job 'setup'
+            $c.Env['ZBX_API_TOKEN_FILE'] | Should -Be '/run/secrets/zabbix-api/token'
+            $v = $job.spec.template.spec.volumes | Where-Object { $_.name -eq 'api-token' }
+            $v.secret.secretName | Should -Be 'zbx-token'
+            "$($v.secret.items[0].key)=$($v.secret.items[0].path)" | Should -Be 'tok=token'
+            ($c.Container.volumeMounts | Where-Object { $_.name -eq 'api-token' }).mountPath | Should -Be '/run/secrets/zabbix-api'
+            @($job.spec.template.spec.volumes | Where-Object { $_.name -eq 'admin' }).Count | Should -Be 0
+            # The NetworkPolicies are the same as with the Admin login.
+            (Get-Doc $r.Text 'NetworkPolicy' 't-zabbix-node-agent-setup') | Should -Be (Get-Doc $Na.Text 'NetworkPolicy' 't-zabbix-node-agent-setup')
+        }
+
+        It 'keeps every pod but the node agents restricted' {
+            $r = Get-Rendered ($NaOn + @('javaGateway.enabled=true', 'snmptraps.enabled=true'))
+            $pods = $r.Docs | Where-Object { $_.kind -in 'Deployment', 'Job' }
+            @($pods).Count | Should -Be 4
+            foreach ($w in $pods) {
+                $s = $w.spec.template.spec
+                $s.Contains('hostNetwork') -or $s.Contains('hostPID') | Should -BeFalse -Because $w.metadata.name
+                @($s.volumes | Where-Object { $_.Contains('hostPath') }).Count | Should -Be 0
+                $s.securityContext.runAsNonRoot | Should -Be 'true'
+                $s.securityContext.seccompProfile.type | Should -Be 'RuntimeDefault'
+                foreach ($c in Get-PodContainers $w) {
+                    $c.securityContext.capabilities.drop | Should -Contain 'ALL' -Because $c.name
+                    $c.securityContext.allowPrivilegeEscalation | Should -Be 'false' -Because $c.name
+                }
+            }
+        }
+
+        It 'lets the nodes in to the trapper (ipBlock) and the setup Job to the API only' {
+            $srv = Get-Doc $Na.Text 'NetworkPolicy' 't-zabbix-server'
+            $srv | Should -Match '(?s)port: 10051.*ipBlock:\s+cidr: "10\.0\.0\.0/24"\s+- ipBlock:\s+cidr: "10\.0\.1\.0/24"'
+            $web = Get-Doc $Na.Text 'NetworkPolicy' 't-zabbix-web'
+            $web | Should -Match '(?s)port: 8080.*component: "node-agent-setup"'
+            $job = Get-Manifest $Na.Docs 'NetworkPolicy' 't-zabbix-node-agent-setup'
+            @($job.spec.policyTypes) -join ',' | Should -Be 'Ingress,Egress'
+            $job.spec.Contains('ingress') | Should -BeFalse
+            $job.spec.egress[0].to[0].podSelector.matchLabels['app.kubernetes.io/component'] | Should -Be 'web'
+            $job.spec.egress[0].ports[0].port | Should -Be '8080'
+            (Get-Doc (Get-Rendered @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={fd00::/64}')).Text 'NetworkPolicy' 't-zabbix-server') | Should -Match 'cidr: "fd00::/64"'
+            $r = Get-Rendered @('nodeAgent.enabled=true', 'networkPolicy.enabled=false')
+            $r.ExitCode | Should -Be 0 -Because $r.Text   # nodeCidrs only needed with the policy
+            $r.Text | Should -Not -Match 'kind: NetworkPolicy'
+        }
+
+        It 'sends to a remote server without the hook, the PSK Secret or nodeCidrs (<Why>)' -ForEach @(
+            @{ Why = 'PSK from existingSecret'; Set = @('nodeAgent.psk.existingSecret=remote-psk'); Tls = $true }
+            @{ Why = 'unencrypted, chosen'; Set = @('nodeAgent.psk.enabled=false'); Tls = $false }
+        ) {
+            $r = Get-Rendered (@('nodeAgent.enabled=true', 'nodeAgent.serverActive=zabbix.example.net:10051') + $Set)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NonScripts $r.Text | Should -Not -Match 'helm\.sh/hook|node-agent-setup|node-agent-psk|ipBlock'
+            $a = Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') 'agent'
+            $a.Env['ZBX_SERVER_HOST'] | Should -Be 'zabbix.example.net:10051'
+            if ($Tls) {
+                $a.Env['ZBX_TLSCONNECT'] | Should -Be 'psk'
+                ((Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent').spec.template.spec.volumes | Where-Object { $_.name -eq 'psk' }).secret.secretName | Should -Be 'remote-psk'
+            } else {
+                $a.Env.Contains('ZBX_TLSCONNECT') | Should -BeFalse
+            }
+        }
+
+        It 'renders no Job with nodeAgent.setup.enabled=false' {
+            $r = Get-Rendered ($NaOn + 'nodeAgent.setup.enabled=false')
+            Get-NonScripts $r.Text | Should -Not -Match 'helm\.sh/hook|node-agent-setup'
+            $r.Text | Should -Match 'kind: DaemonSet'
+        }
+
+        It 'refuses <Why>' -ForEach @(
+            @{ Set = @('nodeAgent.enabled=true'); Why = 'nodeAgent.nodeCidrs is required with networkPolicy.enabled' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=zbx.example.net'); Why = 'choose how they authenticate' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'admin.setPassword=false'); Why = 'nodeAgent.setup needs credentials for the Zabbix API' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.autoregistration.apiTokenSecret.name=t', 'nodeAgent.autoregistration.apiTokenSecret.key='); Why = 'apiTokenSecret.key must not be empty' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.autoregistration.apiTokenSecret=t'); Why = 'apiTokenSecret must be a map' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs[0]='); Why = 'nodeAgent.nodeCidrs: "" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24,10.0.1.0}'); Why = 'nodeAgent.nodeCidrs: "10.0.1.0" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs=10.0.0.0/24'); Why = 'nodeAgent.nodeCidrs must be a list' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/33}'); Why = 'nodeAgent.nodeCidrs: "10\.0\.0\.0/33" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={999.1.1.1/8}'); Why = 'nodeAgent.nodeCidrs: "999\.1\.1\.1/8" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.256.0/24}'); Why = 'nodeAgent.nodeCidrs: "10\.0\.256\.0/24" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={fd00::/129}'); Why = 'nodeAgent.nodeCidrs: "fd00::/129" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'securityContext.runAsUser=1997'); Why = 'securityContext\.runAsUser is applied to every container, the node agents'' included, and would override nodeAgent\.podSecurityContext\.runAsUser' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false', 'securityContext.runAsGroup=1995'); Why = 'securityContext\.runAsGroup is applied to every container' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.setup.backoffLimit=null'); Why = 'backoffLimit must be a whole number from 0 to 3 \(got <nil>\)' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.setup.backoffLimit=4'); Why = 'backoffLimit must be a whole number from 0 to 3 \(got 4\)' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.hostMetadata='); Why = 'hostMetadata must not be empty' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.templates=x'); Why = 'templates must be a list' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.podSecurityContext.runAsUser=1997'); Why = 'nodeAgent\.podSecurityContext\.runAsUser \(1997\) must differ from podSecurityContext\.runAsUser' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.podSecurityContext.runAsGroup=70'); Why = 'runAsGroup \(70\) must differ from postgresqlPodSecurityContext\.runAsGroup' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'podSecurityContext.runAsGroup=10050'); Why = 'runAsGroup \(10050\) must differ from podSecurityContext\.runAsGroup' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.podSecurityContext=null'); Why = 'runAsUser must be set to a non-zero id' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.podSecurityContext.runAsGroup=0'); Why = 'runAsGroup must be set to a non-zero id' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.setup=null'); Why = 'nodeAgent\.setup must be a map' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.psk=null'); Why = 'nodeAgent\.psk must be a map' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk=null'); Why = 'nodeAgent\.psk must be a map' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.denyKeys=x'); Why = 'denyKeys must be a list' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.extraEnv[0].name=ZBX_DENYKEY_0', 'nodeAgent.extraEnv[0].value=x[*]'); Why = 'extraEnv: ZBX_DENYKEY_0 is not allowed: put the item keys to refuse in nodeAgent\.denyKeys' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.extraEnv[0].name=ZBX_DENYKEY', 'nodeAgent.extraEnv[0].value=x[*]'); Why = 'extraEnv: ZBX_DENYKEY is not allowed' }
+        ) {
+            $r = Get-Rendered $Set
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match $Why
+        }
+
+        It 'accepts IPv4 and IPv6 CIDRs with valid prefixes in nodeCidrs' {
+            $r = Get-Rendered @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={0.0.0.0/0,10.0.0.0/32,255.255.255.255/32,172.18.0.0/16,fd00::/64,::/0,fd00::1/128}')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $np = Get-Doc $r.Text 'NetworkPolicy' 't-zabbix-server'
+            foreach ($c in '0.0.0.0/0', '10.0.0.0/32', '255.255.255.255/32', '172.18.0.0/16', 'fd00::/64', '::/0', 'fd00::1/128') {
+                $np | Should -Match ([regex]::Escape("cidr: `"$c`""))
+            }
+        }
+
+        It 'keeps container runAsUser/runAsGroup out of securityContext only with the node agents on' {
+            # Chart-wide container ids would override the agents' own (pod-level) ids; without node
+            # agents the setting stays the user's business.
+            $r = Get-Rendered @('securityContext.runAsUser=1997', 'securityContext.runAsGroup=1995')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $r = Get-Rendered ($NaOn + @('securityContext.runAsNonRoot=true'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            foreach ($n in 'agent', 'agent-config') {
+                $c = (Get-ContainerSpec (Get-Manifest $r.Docs 'DaemonSet' 't-zabbix-node-agent') $n).Container.securityContext
+                $c.Contains('runAsUser') | Should -BeFalse -Because $n
+                $c.Contains('runAsGroup') | Should -BeFalse -Because $n
+            }
+        }
+
+        It 'renders with nodeAgent.setup or nodeAgent.psk null while the node agents are off' {
+            $r = Get-Rendered @('nodeAgent.setup=null', 'nodeAgent.psk=null')
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+        }
+
+        It 'renders no null values' {
+            foreach ($set in @($NaOn, ($NaOn + 'nodeAgent.psk.enabled=false'), ($NaOn + 'nodeAgent.autoregistration.apiTokenSecret.name=tok'),
+                    @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false'))) {
+                $r = Get-Rendered $set
+                $r.ExitCode | Should -Be 0 -Because $r.Text
+                Get-NullKeys $r.Text | Should -BeNullOrEmpty -Because ($set -join ' ')
+            }
+        }
+
+        It 'says in the notes what it created and what the namespace needs (<Why>)' -ForEach @(
+            @{ Why = 'in-cluster'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}')
+               Match = @('privileged', 'n-zabbix-node-agent', 'Kubernetes nodes', 'host\.get', 'signed in as Admin', 'put the new one in the Secret too',
+                   'logs -l app\.kubernetes\.io/instance=n,app\.kubernetes\.io/component=node-agent -c agent --prefix') }
+            @{ Why = 'in-cluster, API token'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.autoregistration.apiTokenSecret.name=zbx-token')
+               Match = @('with the API token\s+from the Secret zbx-token', 'Change it in the UI') }
+            @{ Why = 'remote, unencrypted'; Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false'); Match = @('privileged', 'unencrypted', 'remote') }
+        ) {
+            $a = @('install', 'n', $Chart, '--dry-run=client', '--namespace', 'default')
+            foreach ($s in $Set) { $a += @('--set', $s) }
+            $out = Join-Output (helm @a 2>&1)
+            foreach ($m in $Match) { $out | Should -Match $m }
         }
     }
 

@@ -105,8 +105,167 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- if hasKey .Values.snmptraps "port" }}{{ fail "snmptraps.port moved to snmptraps.service.port (the traps have their own Service now)" }}{{ end }}
 {{- include "zabbix.validateKindSwitch" . }}
 {{- if not .Values.agent.hostname }}{{ fail "agent.hostname must not be empty" }}{{ end }}
+{{- include "zabbix.validateNodeAgent" . }}
 {{- range $k := list "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
 {{- if hasKey $.Values.podLabels $k }}{{ fail (printf "podLabels must not set %s (used by the selectors)" $k) }}{{ end }}
+{{- end }}
+{{- end }}
+
+{{/* Node agents (nodeAgent): "true" when they send to a remote server (nodeAgent.serverActive),
+     else empty. */}}
+{{- define "zabbix.nodeAgent.remote" -}}
+{{- include "zabbix.nodeAgent.checkShape" . }}
+{{- if and .Values.nodeAgent.enabled .Values.nodeAgent.serverActive }}true{{ end }}
+{{- end }}
+
+{{/* "true" when the setup Job (and what it needs) is rendered: node agents on, with the
+     in-cluster server, and nodeAgent.setup.enabled. */}}
+{{- define "zabbix.nodeAgent.setup" -}}
+{{- include "zabbix.nodeAgent.checkShape" . }}
+{{- if and .Values.nodeAgent.enabled .Values.nodeAgent.setup.enabled (not (include "zabbix.nodeAgent.remote" .)) }}true{{ end }}
+{{- end }}
+
+{{- define "zabbix.nodeAgent.pskSecret" -}}
+{{- default (printf "%s-node-agent-psk" (include "zabbix.fullname" .)) .Values.nodeAgent.psk.existingSecret }}
+{{- end }}
+
+{{/* Data (base64) of the generated PSK Secret, as JSON: the stored values (lookup), else a new
+     identity and key. Computed once and cached on the root context for the rest of the render,
+     so the Secret and the DaemonSet's checksum/psk always agree: rendering it twice would draw
+     two different keys, and the checksum would hash one that is never saved. Call with $. */}}
+{{- define "zabbix.nodeAgent.pskData" -}}
+{{- if not (hasKey $ "zabbixNodeAgentPskData") }}
+{{- $existing := include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "Secret" "ns" .Release.Namespace "name" (include "zabbix.nodeAgent.pskSecret" .)) | fromJson }}
+{{- $data := $existing.data | default dict }}
+{{- /* hasKey: a stored value is kept as it is, never replaced on an upgrade. The key: 32 random
+       bytes as 64 hex digits (Zabbix wants it in hex). */}}
+{{- $_ := set $ "zabbixNodeAgentPskData" (dict
+      "identity" (ternary (get $data "identity") (printf "%s-node-agent" (include "zabbix.fullname" .) | b64enc) (hasKey $data "identity"))
+      "psk" (ternary (get $data "psk") (printf "%x" (randBytes 32 | b64dec) | b64enc) (hasKey $data "psk"))) }}
+{{- end }}
+{{- toJson (get $ "zabbixNodeAgentPskData") }}
+{{- end }}
+
+{{/* Checksum of the node agents' PSK (for their pod template), or empty when it can't be known:
+     the generated Secret's data (zabbix.nodeAgent.pskData), or the existingSecret's as lookup
+     finds it (nothing without cluster access, e.g. helm template). Call with $. */}}
+{{- define "zabbix.nodeAgent.pskChecksum" -}}
+{{- if .Values.nodeAgent.psk.existingSecret }}
+{{- $s := include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "Secret" "ns" .Release.Namespace "name" .Values.nodeAgent.psk.existingSecret) | fromJson }}
+{{- with $s.data }}
+{{- dict "identity" (get . "identity" | default "") "psk" (get . "psk" | default "") | toJson | sha256sum }}
+{{- end }}
+{{- else }}
+{{- include "zabbix.nodeAgent.pskData" . | sha256sum }}
+{{- end }}
+{{- end }}
+
+{{/* Command (JSON list) that runs a shell command with ZBX_TLSPSKIDENTITY set from the PSK
+     identity file, without trailing line breaks (as the setup Job reads it). Call with the
+     command as the context; the container's args are passed on as "$@". */}}
+{{- define "zabbix.nodeAgent.withIdentity" -}}
+{{- list "/bin/sh" "-c" (printf "set -e; ZBX_TLSPSKIDENTITY=$(cat /run/secrets/zabbix-node-agent/identity); export ZBX_TLSPSKIDENTITY; %s" .) "zabbix-node-agent" | toJson }}
+{{- end }}
+
+{{/* The setup Job's API token Secret (nodeAgent.autoregistration.apiTokenSecret.name), or empty:
+     then it signs in as Admin with the admin Secret. */}}
+{{- define "zabbix.nodeAgent.apiTokenSecret" -}}
+{{- with .Values.nodeAgent.autoregistration }}{{ with .apiTokenSecret }}{{ .name }}{{ end }}{{ end }}
+{{- end }}
+
+{{/* Where the node agents send their data (ZBX_SERVER_HOST of the agent image, its ServerActive). */}}
+{{- define "zabbix.nodeAgent.serverActive" -}}
+{{- default (printf "%s-server.%s.svc:%v" (include "zabbix.fullname" .) .Release.Namespace .Values.server.service.port) .Values.nodeAgent.serverActive }}
+{{- end }}
+
+{{/* Fails with a clear message when a nodeAgent section the templates read fields of is not a
+     map (e.g. --set nodeAgent.setup=null), instead of a nil pointer error from wherever it is
+     read first. Called by the node agent templates and helpers. Renders nothing. */}}
+{{- define "zabbix.nodeAgent.checkShape" -}}
+{{- if .Values.nodeAgent.enabled }}
+{{- range $k := list "psk" "setup" }}
+{{- if not (kindIs "map" (get $.Values.nodeAgent $k)) }}
+{{- fail (printf "nodeAgent.%s must be a map (see values.yaml), not null or a single value; to turn it off set nodeAgent.%s.enabled=false" $k $k) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* Fails on nodeAgent values that would render a broken or ambiguous setup. Renders nothing. */}}
+{{- define "zabbix.validateNodeAgent" -}}
+{{- $na := .Values.nodeAgent }}
+{{- if $na.enabled }}
+{{- include "zabbix.nodeAgent.checkShape" . }}
+{{- /* With hostPID the agent can read /proc/<pid>/environ and /proc/<pid>/root/... of every
+       process with its own uid and gid: it must not share them with the chart's other pods. */}}
+{{- $psc := $na.podSecurityContext | default dict }}
+{{- if not (kindIs "map" $psc) }}{{ fail "nodeAgent.podSecurityContext must be a map" }}{{ end }}
+{{- range $f := list "runAsUser" "runAsGroup" }}
+{{- $id := get $psc $f }}
+{{- if or (not (regexMatch "^[0-9]+$" (toString $id))) (eq (toString $id) "0") }}
+{{- fail (printf "nodeAgent.podSecurityContext.%s must be set to a non-zero id of the node agents' own (got %q): with hostPID the agent can read the environment and files of every process running with its user and group, so they must not be the image's Zabbix user or any other workload's" $f (toString $id)) }}
+{{- end }}
+{{- range $other := list "podSecurityContext" "postgresqlPodSecurityContext" }}
+{{- $o := get $.Values $other | default dict }}
+{{- if and (hasKey $o $f) (eq (toString (get $o $f)) (toString $id)) }}
+{{- fail (printf "nodeAgent.podSecurityContext.%s (%v) must differ from %s.%s: with hostPID the node agent could read the environment and files (e.g. passwords) of those pods' processes" $f $id $other $f) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* securityContext is applied to every container, the node agent's too, and a container's
+       runAsUser/runAsGroup win over the pod's: chart-wide ids would give the agent the other
+       pods' user and group back. Refused rather than silently dropped for the agent. */}}
+{{- $csc := .Values.securityContext | default dict }}
+{{- range $f := list "runAsUser" "runAsGroup" }}
+{{- if and (kindIs "map" $csc) (hasKey $csc $f) (not (kindIs "invalid" (get $csc $f))) }}
+{{- fail (printf "securityContext.%s is applied to every container, the node agents' included, and would override nodeAgent.podSecurityContext.%s: with hostPID the agent could then read the environment and files of the other pods' processes. Remove it from securityContext and set the ids per pod instead (podSecurityContext, postgresqlPodSecurityContext, nodeAgent.podSecurityContext)" $f $f) }}
+{{- end }}
+{{- end }}
+{{- if not (or (kindIs "slice" $na.denyKeys) (kindIs "invalid" $na.denyKeys)) }}{{ fail "nodeAgent.denyKeys must be a list of item key patterns ([] = none)" }}{{ end }}
+{{- range $na.denyKeys }}{{ if not . }}{{ fail "nodeAgent.denyKeys must not contain empty patterns" }}{{ end }}{{ end }}
+{{- if not (or (kindIs "slice" $na.extraEnv) (kindIs "invalid" $na.extraEnv)) }}{{ fail "nodeAgent.extraEnv must be a list of env vars ({ name: ..., value: ... })" }}{{ end }}
+{{- range $na.extraEnv }}
+{{- if and (kindIs "map" .) (regexMatch "^ZBX_DENYKEY(_[0-9]+)?$" (toString (get . "name"))) }}
+{{- fail (printf "nodeAgent.extraEnv: %s is not allowed: put the item keys to refuse in nodeAgent.denyKeys (the chart numbers them ZBX_DENYKEY_0, _1, ... and the image wants them without gaps)" (get . "name")) }}
+{{- end }}
+{{- end }}
+{{- if not $na.hostMetadata }}{{ fail "nodeAgent.hostMetadata must not be empty (the autoregistration action matches on it)" }}{{ end }}
+{{- if not $na.hostGroup }}{{ fail "nodeAgent.hostGroup must not be empty" }}{{ end }}
+{{- if not (kindIs "slice" $na.templates) }}{{ fail "nodeAgent.templates must be a list of template names" }}{{ end }}
+{{- range $na.templates }}{{ if not . }}{{ fail "nodeAgent.templates must not contain empty names" }}{{ end }}{{ end }}
+{{- if not (regexMatch "^[0-9]{1,5}$" (toString $na.setup.timeoutSeconds)) }}{{ fail "nodeAgent.setup.timeoutSeconds must be a whole number of seconds" }}{{ end }}
+{{- /* Each attempt of the Job signs in once (Admin login): at most 4 attempts keep one run
+       below Zabbix's 5 failed logins in a row, after which it blocks Admin's logins for
+       login_block (30 s by default). The count carries over between runs until a login
+       succeeds, so this limits one run only. */}}
+{{- if not (regexMatch "^[0-3]$" (toString $na.setup.backoffLimit)) }}{{ fail (printf "nodeAgent.setup.backoffLimit must be a whole number from 0 to 3 (got %v): each retry of the setup Job signs in as Admin once, and after 5 failed logins in a row Zabbix blocks Admin's logins for a while (login_block, 30 seconds by default)" $na.setup.backoffLimit) }}{{ end }}
+{{- if and $na.nodeCidrs (not (kindIs "slice" $na.nodeCidrs)) }}{{ fail "nodeAgent.nodeCidrs must be a list of CIDRs, e.g. [10.0.0.0/24]" }}{{ end }}
+{{- range $na.nodeCidrs }}
+{{- /* IPv4: octets 0-255, prefix 0-32. IPv6: hex groups and colons (a trailing dotted IPv4
+       part allowed), prefix 0-128. */}}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
+{{- $v4 := printf "^(%s\\.){3}%s/(3[0-2]|[12]?[0-9])$" $octet $octet }}
+{{- $v6 := "^[0-9a-fA-F:.]*:[0-9a-fA-F:.]*/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$" }}
+{{- if not (and (kindIs "string" .) (or (regexMatch $v4 .) (regexMatch $v6 .))) }}
+{{- fail (printf "nodeAgent.nodeCidrs: %q is not a CIDR (e.g. 10.0.0.0/24 or fd00::/64)" (toString .)) }}
+{{- end }}
+{{- end }}
+{{- with $na.autoregistration }}{{ with .apiTokenSecret }}
+{{- if not (kindIs "map" .) }}{{ fail "nodeAgent.autoregistration.apiTokenSecret must be a map: { name: <Secret>, key: <key> }" }}{{ end }}
+{{- if and .name (not .key) }}{{ fail "nodeAgent.autoregistration.apiTokenSecret.key must not be empty when name is set" }}{{ end }}
+{{- end }}{{ end }}
+{{- if include "zabbix.nodeAgent.remote" . }}
+{{- if and $na.psk.enabled (not $na.psk.existingSecret) }}
+{{- fail (printf "nodeAgent.serverActive (%s) sends the node agents to a remote Zabbix server: choose how they authenticate. Either nodeAgent.psk.enabled=true with nodeAgent.psk.existingSecret (a Secret with the keys identity and psk: the autoregistration PSK the remote server has; a generated key could never match it), or nodeAgent.psk.enabled=false (unencrypted)." $na.serverActive) }}
+{{- end }}
+{{- else }}
+{{- if and .Values.networkPolicy.enabled (not $na.nodeCidrs) }}
+{{- fail "nodeAgent.nodeCidrs is required with networkPolicy.enabled: the node agents use the host network, so the trapper's NetworkPolicy must let in the nodes' addresses (e.g. --set nodeAgent.nodeCidrs={10.0.0.0/24}). See the README, Node agents." }}
+{{- end }}
+{{- if and $na.setup.enabled (not (include "zabbix.nodeAgent.apiTokenSecret" .)) (not (or .Values.admin.setPassword .Values.admin.existingSecret)) }}
+{{- fail "nodeAgent.setup needs credentials for the Zabbix API: set nodeAgent.autoregistration.apiTokenSecret (an API token of a Super admin, recommended), or let it sign in as Admin with the admin Secret (admin.setPassword or admin.existingSecret), or set nodeAgent.setup.enabled=false and configure Zabbix yourself" }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -263,7 +422,8 @@ affinity:
 {{- end }}
 {{- end }}
 
-{{/* Pod metadata. Call with (dict "root" $ "component" "server"). */}}
+{{/* Pod metadata. Call with (dict "root" $ "component" "server"); optional "defaultContainer",
+     "noScriptsChecksum" true, and "annotations" (more annotations, as YAML lines). */}}
 {{- define "zabbix.podMetadata" -}}
 {{- $root := .root -}}
 labels:
@@ -278,7 +438,12 @@ labels:
 {{- $annotations = printf "%s\nkubectl.kubernetes.io/default-container: %s" $annotations . }}
 {{- end }}
 {{- if not .noScriptsChecksum }}
-{{- $annotations = printf "%s\nchecksum/scripts: %s" $annotations (include (print $root.Template.BasePath "/configmap.yaml") $root | sha256sum) }}
+{{- /* The scripts only: the ConfigMap's labels carry the chart version, which alone must not
+       restart the pods. */}}
+{{- $annotations = printf "%s\nchecksum/scripts: %s" $annotations ((include (print $root.Template.BasePath "/configmap.yaml") $root | fromYaml).data | toJson | sha256sum) }}
+{{- end }}
+{{- with .annotations }}
+{{- $annotations = printf "%s\n%s" $annotations . }}
 {{- end }}
 {{- with $root.Values.podAnnotations }}
 {{- $annotations = printf "%s\n%s" $annotations (toYaml .) }}
