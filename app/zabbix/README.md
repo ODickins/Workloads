@@ -1512,11 +1512,11 @@ changes; the next run completes them.
 `proxy.register.macros` sets more user macros on `k8s-<clusterName>` (with
 `kubernetesMonitoring`), e.g. the template's filters and thresholds, or credentials of your own
 templates linked with `templates.link`. Macro name (quoted in YAML) -> value; a value is a string,
-a plain whole number such as `5`, or a map with `type` `text` (default) or `secret`, and an
-optional `description`. Quote values that aren't plain integers: YAML reads `1.10` as the number
-1.1 and `0123` as octal (83); a decimal, an exponent or a whole number of ±2^53 or beyond is refused
-unquoted (it can't be written back as written; `0123` and `0x1F` can't be told apart from 83 and
-31, so quote them too), and `true`/`false` must be quoted:
+a whole number such as `5`, or a map with `type` `text` (default) or `secret`, and an optional
+`description` (at most 2048 characters). Unquoted, YAML reads a value as a number and its spelling
+is lost: only whole numbers below 2^53 are taken, written as plain integers (`1.0`, `1e3`, `0x1F`
+and `0123` become 1, 1000, 31 and 83); a fraction (`1.10`) or a bigger number is refused. Quote
+anything whose spelling matters, and quote `true`/`false`:
 
 ```yaml
 proxy:
@@ -1542,8 +1542,10 @@ kubectl -n zabbix create secret generic my-app-zabbix --from-literal=password=$p
 The render checks the entries: names `{$NAME}` or `{$NAME:"context"}` (also `{$NAME:context}`
 and `{$NAME:regex:"..."}`; NAME of `A-Z`, `0-9`, `_` and `.`; Zabbix's rules for the context: a
 quoted one with `\"` for a quote inside and nothing after its closing quote, an unquoted one
-without `}`; an empty context is refused), values of at most 2048 characters, types, a
-`secretName` and `key` for `secret` and no inline `value` there, at most 30 entries. The Job's
+not empty and without `}`; an empty quoted context, `{$X:""}`, is accepted), values and
+descriptions of at most 2048 characters, types, a `secretName` and `key` for `secret` and no inline
+`value` there, at most 30 entries, and all of them together within 100000 bytes (the Job gets them
+in one environment variable, and Linux allows at most 128 KiB in one). The Job's
 own `{$KUBE.API.URL}`, `{$KUBE.API.TOKEN}` and `{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}` are
 refused (it sets them itself), and so is its record below, in any spelling Zabbix takes as the
 same macro. Two entries that are one macro to Zabbix (`{$X:a}`, `{$X:"a"}` and `{$X: "a" }`: a
@@ -1558,7 +1560,10 @@ Each run creates or updates these macros by name, with their value, type and des
 description you leave out stays as it is on the host); the host's other macros are left alone.
 Zabbix takes `{$X:abc}` and `{$X:"abc"}` as the same macro: the Job finds an existing macro in
 either spelling for a simple context (no quotes, backslashes or `}` in it, not starting with a
-space), and updates it as it is spelled on the host. Other spellings of the same macro (e.g.
+space), likewise `{$X:regex:abc}` and `{$X:regex:"abc"}`, and updates it as it is spelled on the
+host. A quoted context that starts with `regex:` has no other spelling: `{$X:"regex:abc"}` is the
+context `regex:abc`, while `{$X:regex:abc}` is the regular expression `abc`, another macro (the Job
+never touches one for the other). Other spellings of the same macro (e.g.
 spaces around a quoted context) aren't matched: spell the entry as on the host.
 
 **A macro named in `proxy.register.macros` is the chart's from then on**, even one that existed

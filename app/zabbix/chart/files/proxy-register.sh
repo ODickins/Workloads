@@ -473,7 +473,9 @@ done < "$WORK/extraids"
 # recording it).
 #
 # A name with a context is also found in its other spelling ({$X:a} and {$X:"a"}, which Zabbix
-# takes as the same macro), for a context without quotes, backslashes, "}" and a leading space.
+# takes as the same macro), for a context without quotes, backslashes, "}" and a leading space;
+# likewise {$X:regex:a} and {$X:regex:"a"}. A quoted context starting with regex: has no other
+# spelling ({$X:"regex:a"} is a context, {$X:regex:a} the regular expression a: two macros).
 #
 # The record of what this Job set is the host macro {$K8S.REGISTER.MACROS}: one entry per macro,
 # "<hostmacroid>:<name hash>:<value hash>", space-separated (the first 16 hex digits of the
@@ -506,11 +508,18 @@ macro_get() {
     macro_entry
 }
 # alt_name <name JSON>: the other spelling of a name with a simple context, {$X:a} <->
-# {$X:"a"} (also after regex:), as a JSON string; empty for any other name.
+# {$X:"a"}, or {$X:regex:a} <-> {$X:regex:"a"}, as a JSON string; empty for any other name. A
+# quoted context that starts with regex: ({$X:"regex:a"}) has none: unquoted, {$X:regex:a} is
+# the regular expression a, another macro. Nor has an unquoted regex: whose expression isn't
+# simple ({$X:regex: a}): never taken as the context "regex: a".
 alt_name() {
     printf '%s' "$1" | sed -n \
-        -e 's/^"\({\$[A-Z0-9_.]*:\(regex:\)\{0,1\}\)\\"\([^" \\}][^"\\}]*\)\\"}"$/"\1\3}"/p' -e t \
-        -e 's/^"\({\$[A-Z0-9_.]*:\(regex:\)\{0,1\}\)\([^" \\}][^"\\}]*\)}"$/"\1\\"\3\\"}"/p'
+        -e '/^"{\$[A-Z0-9_.]*:\\"regex:/d' \
+        -e 's/^"\({\$[A-Z0-9_.]*:regex:\)\\"\([^" \\}][^"\\}]*\)\\"}"$/"\1\2}"/p' -e t \
+        -e 's/^"\({\$[A-Z0-9_.]*:regex:\)\([^" \\}][^"\\}]*\)}"$/"\1\\"\2\\"}"/p' -e t \
+        -e '/^"{\$[A-Z0-9_.]*:regex:/d' \
+        -e 's/^"\({\$[A-Z0-9_.]*:\)\\"\([^" \\}][^"\\}]*\)\\"}"$/"\1\2}"/p' -e t \
+        -e 's/^"\({\$[A-Z0-9_.]*:\)\([^" \\}][^"\\}]*\)}"$/"\1\\"\2\\"}"/p'
 }
 # macro_get_name <name JSON>: macro_get of the macro of that name, in either spelling.
 macro_get_name() {

@@ -614,9 +614,11 @@ proxy:
     template: Kubernetes Cluster by HTTP
     # More user macros on the cluster's host (needs kubernetesMonitoring.enabled), created or
     # updated by name on every run; the host's other macros stay. Macro name (quoted in YAML:
-    # {$NAME} or {$NAME:"context"}) -> value: a string, a plain whole number (quote any other
-    # number: 1.10 would read 1.1, and YAML reads 0123 as octal), or a map with type text
-    # (default) or secret and an optional description:
+    # {$NAME} or {$NAME:"context"}) -> value: a string, a whole number, or a map with type text
+    # (default) or secret and an optional description (at most 2048 characters). Unquoted, only
+    # whole numbers below 2^53 are taken, written as plain integers (1.0, 1e3, 0x1F, 0123 become
+    # 1, 1000, 31, 83); a fraction or a bigger number is refused. Quote anything whose spelling
+    # matters:
     #   "{$KUBE.LLD.FILTER.NAMESPACE.NOT_MATCHES}": "^kube-"
     #   "{$KUBE.NODE.NUMBER.THRESHOLD}": 5
     #   "{$MY.TEXT}": { value: "x", description: "Set by Helm" }
@@ -625,9 +627,9 @@ proxy:
     # the Job), never from the values; the Job never logs any macro's value. Refused: the Job's
     # own {$KUBE.API.URL}, {$KUBE.API.TOKEN}, {$HTTP.TLS.VERIFY:"Kubernetes Cluster"} and its
     # record {$K8S.REGISTER.MACROS}, and two names Zabbix takes as one macro ({$X:a} and
-    # {$X:"a"}). At most 30; a null entry is no entry. Set without register (or in full mode) it
-    # fails the render. A macro named here is the chart's from then on, even one made by hand
-    # before: overwritten on every run. The Job records what it set (in the host macro
+    # {$X:"a"}). At most 30, within 100000 bytes together; a null entry is no entry. Set without
+    # register (or in full mode) it fails the render. A macro named here is the chart's from then
+    # on, even one made by hand before: overwritten on every run. The Job records what it set (in the host macro
     # {$K8S.REGISTER.MACROS}): a removed entry's macro is deleted on the next run if the Job set
     # it and it is unchanged since; one changed by hand, and a secret one (its value can't be
     # read back), is left. README, Registering on the central server.

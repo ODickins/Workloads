@@ -8,6 +8,12 @@
 {{- if $k8s }}{{ $macros = include "zabbix.proxy.registerMacros" . | fromJsonArray }}{{ end -}}
 {{- $secretMacros := list -}}
 {{- range $i, $m := $macros }}{{ if eq $m.kind "secret" }}{{ $secretMacros = append $secretMacros (set $m "file" (printf "m%d" $i)) }}{{ end }}{{ end -}}
+{{- /* ZBX_MACROS: one per line, tab-separated: kind, name (JSON), value (JSON; secret: its file)
+     and description (JSON, or empty). One environment string, which Linux caps at 128 KiB
+     (MAX_ARG_STRLEN): refused well before that. */}}
+{{- $macroEnv := "" -}}
+{{- with $macros }}{{ $l := list }}{{ range $i, $m := . }}{{ $l = append $l (printf "%s\t%s\t%s\t%s" $m.kind (toJson $m.name) (eq $m.kind "secret" | ternary (printf "/run/secrets/register-macros/m%d" $i) (toJson $m.value)) ($m.hasDescription | ternary (toJson $m.description) "")) }}{{ end }}{{ $macroEnv = join "\n" $l }}{{ end -}}
+{{- if gt (len $macroEnv) 100000 }}{{ fail (printf "proxy.register.macros: together the macros come to %d bytes for the register Job (names, values and descriptions, JSON-encoded): at most 100000, as the Job gets them in one environment variable and Linux allows at most 128 KiB in one. Shorten values or descriptions, or set fewer macros" (len $macroEnv)) }}{{ end -}}
 # The register Job's script and the API client it sources, in their own ConfigMap (only with
 # the Job).
 apiVersion: v1
@@ -118,7 +124,7 @@ spec:
             # JSON string; secret: the file in /run/secrets/register-macros with the value) and
             # description (a JSON string, or empty: left as it is).
             - name: ZBX_MACROS
-              value: {{ $l := list }}{{ range $i, $m := . }}{{ $l = append $l (printf "%s\t%s\t%s\t%s" $m.kind (toJson $m.name) (eq $m.kind "secret" | ternary (printf "/run/secrets/register-macros/m%d" $i) (toJson $m.value)) ($m.hasDescription | ternary (toJson $m.description) "")) }}{{ end }}{{ join "\n" $l | quote }}
+              value: {{ $macroEnv | quote }}
             {{- end }}
             {{- end }}
           {{- with $p.register.resources }}

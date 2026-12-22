@@ -1142,8 +1142,8 @@ spec:
 {{- /* Zabbix's rules (CUserMacroParser): the context (after "regex:" for a regular
      expression) is either quoted, "...", with \" for a quote inside and nothing but spaces after
      the closing quote, or unquoted: anything up to the first "}", not starting with a quote. Spaces
-     before it (and before "regex:") don't count. An empty context, which Zabbix allows, is refused
-     here. */}}
+     before it (and before "regex:") don't count. An empty quoted context ({$X:""}) is accepted;
+     an empty unquoted one ({$X:}), which Zabbix allows, is refused here. */}}
 {{- $ctx := `("([^"\\]|\\+[^\\])*" *|[^ "}][^}]*)\}$` }}
 {{- $badName := not (regexMatch (printf `^\{\$[A-Z0-9_.]+(: *%s|\}$)` $ctx) $name) }}
 {{- if regexMatch `^\{\$[A-Z0-9_.]+: *regex:` $name }}{{ $badName = not (regexMatch (printf `^\{\$[A-Z0-9_.]+: *regex: *%s` $ctx) $name) }}{{ end }}
@@ -1155,7 +1155,10 @@ spec:
 {{- $key := include "zabbix.macroKey" $name }}
 {{- with get $seen $key }}{{ fail (printf "%s and %q are the same macro to Zabbix (a context is the same quoted or not, and spaces after \":\", \"regex:\" and the closing quote don't count): keep one" $what .) }}{{ end }}
 {{- $_ := set $seen $key $name }}
-{{- if or (has $key (list "{$KUBE.API.URL}" "{$KUBE.API.TOKEN}" "{$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"}")) (regexMatch "^\\{\\$HTTP\\.TLS\\.VERIFY:\\s*\"?Kubernetes Cluster\"?\\s*\\}$" $name) }}
+{{- /* (By $key: {$HTTP.TLS.VERIFY:Kubernetes Cluster} and {$HTTP.TLS.VERIFY: "Kubernetes Cluster" }
+     too; {$HTTP.TLS.VERIFY:Kubernetes Cluster }, its unquoted trailing space counting, is
+     another macro.) */}}
+{{- if has $key (list "{$KUBE.API.URL}" "{$KUBE.API.TOKEN}" "{$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"}") }}
 {{- fail (printf "%s: the register Job sets {$KUBE.API.URL}, {$KUBE.API.TOKEN} and {$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"} on the cluster's host itself (on every run), so proxy.register.macros can't set them. Remove it" $what) }}
 {{- end }}
 {{- if eq $key "{$K8S.REGISTER.MACROS}" }}
@@ -1170,6 +1173,9 @@ spec:
 {{- if not (has $type (list "text" "secret")) }}{{ fail (printf "%s: type must be text or secret, got %s" $what (toJson $type)) }}{{ end }}
 {{- if hasKey $v "description" }}
 {{- if not (kindIs "string" $v.description) }}{{ fail (printf "%s: description must be a string, got %s" $what (kindOf $v.description)) }}{{ end }}
+{{- /* (Zabbix allows 65535; the Job gets every macro in one environment variable.) */}}
+{{- $dchars := len (splitList "" $v.description) }}
+{{- if gt $dchars 2048 }}{{ fail (printf "%s: the description is %d characters long: at most 2048 here" $what $dchars) }}{{ end }}
 {{- $_ := set $e "description" $v.description }}{{ $_ := set $e "hasDescription" true }}
 {{- end }}
 {{- if eq $type "secret" }}
@@ -1189,12 +1195,13 @@ spec:
 {{- if or (kindIs "float64" $v) (kindIs "int64" $v) (kindIs "int" $v) }}
 {{- /* A values file gives every number as a float64 (--set: whole numbers as int64), so its
      spelling is lost: 1.10 reads 1.1, 1e21 and 12345678901234567890 can't be written back
-     exactly. Only a whole number below 2^53 (exact in a float64) is taken, as an integer;
-     anything else must be quoted. (0123 and 0x1F read as the whole numbers 83 and 31: that
-     can't be told apart here, the docs say to quote them.) */}}
+     exactly. Only a whole number below 2^53 (exact in a float64) is taken, written as a plain
+     integer (1.0, 1e3, -0, 0x1F and 0123 become 1, 1000, 0, 31 and 83: that can't be told apart
+     here, the docs say to quote what must keep its spelling); a fraction or a bigger number is
+     refused. */}}
 {{- if kindIs "float64" $v }}
 {{- if not (and (eq $v (floor $v)) (lt $v 9007199254740992.0) (gt $v -9007199254740992.0)) }}
-{{- fail (printf "%s: quote the value (\"1.10\", not 1.10): YAML reads it as a number, and only a whole number below 2^53 is written as it reads; a decimal, an exponent or a bigger number would be changed" $what) }}
+{{- fail (printf "%s: quote the value (\"1.10\", not 1.10): YAML reads it as a number, and unquoted only whole numbers below 2^53 are taken, written as plain integers (1.0, 1e3, 0x1F and 0123 become 1, 1000, 31 and 83); a fraction or a bigger number is refused. Quote anything whose spelling matters" $what) }}
 {{- end }}
 {{- $v = int64 $v }}
 {{- end }}
