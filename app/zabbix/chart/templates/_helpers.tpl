@@ -1058,7 +1058,22 @@ spec:
 {{- if not .hostGroup }}{{ fail "proxy.register.hostGroup must not be empty" }}{{ end }}
 {{- if not (regexMatch "^[0-9]{1,5}$" (toString .timeoutSeconds)) }}{{ fail "proxy.register.timeoutSeconds must be a whole number of seconds" }}{{ end }}
 {{- if not (regexMatch "^[0-3]$" (toString .backoffLimit)) }}{{ fail (printf "proxy.register.backoffLimit must be a whole number from 0 to 3 (got %v)" .backoffLimit) }}{{ end }}
+{{- /* macros and hideDiscoveredNodes (fails on what the Job can't set). */}}
+{{- $_ := include "zabbix.proxy.registerMacros" $ }}
 {{- end }}{{ end }}
+{{- end }}
+{{- /* hideDiscoveredNodes wherever it is set: an invalid value, or true where the chart doesn't
+     manage the cluster's host (proxy.register off, full mode), fails instead of being ignored. */}}
+{{- if and (kindIs "map" $p.register) (not (kindIs "invalid" $p.register.hideDiscoveredNodes)) }}
+{{- $_ := include "zabbix.proxy.hideDiscoveredNodes" . }}
+{{- end }}
+{{- /* proxy.register.macros likewise: set (an entry that isn't null) where the register Job
+     doesn't run fails instead of being ignored. */}}
+{{- if and (kindIs "map" $p.register) (not (and $p.enabled $p.register.enabled)) }}
+{{- $m := $p.register.macros }}
+{{- $set := and (not (kindIs "invalid" $m)) (not (kindIs "map" $m)) }}
+{{- if kindIs "map" $m }}{{ range $_, $v := $m }}{{ if not (kindIs "invalid" $v) }}{{ $set = true }}{{ end }}{{ end }}{{ end }}
+{{- if $set }}{{ fail "proxy.register.macros is set, but only the register Job sets those macros, on the cluster's host k8s-<clusterName>, and it runs only with proxy.enabled and proxy.register.enabled (remote mode): turn those on, or remove proxy.register.macros. In full mode (or without proxy.register) the chart doesn't manage the cluster's host: set the macros on it yourself, with its other macros (README, Kubernetes monitoring: \"create the cluster's host\")" }}{{ end }}
 {{- end }}
 {{- $km := .Values.kubernetesMonitoring }}
 {{- if $km.enabled }}
@@ -1080,6 +1095,147 @@ spec:
      The context is quoted; proxy.hostname has no quotes or backslashes (validated). */}}
 {{- define "zabbix.proxy.recordMacro" -}}
 {{- printf "{$K8S.PROXY.CLUSTER:\"%s\"}" (toString .Values.proxy.hostname) | toJson }}
+{{- end }}
+
+{{/* proxy.register.hideDiscoveredNodes: "true" when the register Job sets
+     {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = ".*" on the cluster's host, else empty. auto (or
+     unset, e.g. --reuse-values from a chart without it) = on with node agents that send to this
+     release's proxy. Needs proxy.register and kubernetesMonitoring (there is no cluster host
+     without them): true without them fails. Other values fail. */}}
+{{- define "zabbix.proxy.hideDiscoveredNodes" -}}
+{{- $r := .Values.proxy.register }}
+{{- $h := $r.hideDiscoveredNodes }}
+{{- if kindIs "invalid" $h }}{{ $h = "auto" }}{{ end }}
+{{- if not (or (kindIs "bool" $h) (and (kindIs "string" $h) (eq $h "auto"))) }}
+{{- fail (printf "proxy.register.hideDiscoveredNodes must be auto, true or false (true and false as booleans, not strings), got %s %s" (kindOf $h) (toJson $h)) }}
+{{- end }}
+{{- $on := and .Values.proxy.enabled $r.enabled .Values.kubernetesMonitoring.enabled }}
+{{- if kindIs "bool" $h }}
+{{- if and $h (not $on) }}{{ fail "proxy.register.hideDiscoveredNodes is true, but the register Job only manages the cluster's host k8s-<clusterName> with proxy.enabled, proxy.register.enabled and kubernetesMonitoring.enabled (remote mode): turn those on, or set hideDiscoveredNodes to auto or false. In full mode (or without proxy.register) the chart doesn't manage the cluster's host: set {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = .* on it yourself (README, Kubernetes monitoring: \"With nodeAgent, every node appears twice\")" }}{{ end }}
+{{- if $h }}true{{ end }}
+{{- else if and $on (eq (include "zabbix.nodeAgent.target" .) "proxy") }}true
+{{- end }}
+{{- end }}
+
+{{/* A valid user macro name as Zabbix compares names (CUserMacro's trimMacro, through
+     CUserMacroParser): {$NAME}, or {$NAME:"context"} / {$NAME:regex:"..."} with the context
+     unquoted (\" read as ") and the spaces after ":", "regex:" and the closing quote dropped.
+     An unquoted context is taken as it is, up to "}" (its trailing spaces count). */}}
+{{- define "zabbix.macroKey" -}}
+{{- if contains ":" . }}
+{{- $base := regexReplaceAll `^(\{\$[A-Z0-9_.]+):.*$` . "${1}" }}
+{{- $ctx := regexReplaceAll `^ +` (regexReplaceAll `^\{\$[A-Z0-9_.]+:(.*)\}$` . "${1}") "" }}
+{{- $re := "" }}
+{{- if hasPrefix "regex:" $ctx }}{{ $re = "regex:" }}{{ $ctx = regexReplaceAll `^ +` (trimPrefix "regex:" $ctx) "" }}{{ end }}
+{{- if hasPrefix "\"" $ctx }}{{ $ctx = regexReplaceAll `^"(.*)" *$` $ctx "${1}" | replace "\\\"" "\"" }}{{ end }}
+{{- printf "%s:%s\"%s\"}" $base $re $ctx }}
+{{- else }}{{ . }}{{ end }}
+{{- end }}
+
+{{/* The extra macros the register Job sets on the cluster's host, as a JSON list of
+     {kind, name, value, secretName, key, description, hasDescription}: proxy.register.macros
+     (kind text or secret, sorted by name), then {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = ".*"
+     (kind default) with hideDiscoveredNodes, unless proxy.register.macros has it. Fails on
+     values the Job can't set (names, types, the macros the Job owns). [] without proxy.register
+     or kubernetesMonitoring. */}}
+{{- define "zabbix.proxy.registerMacros" -}}
+{{- $r := .Values.proxy.register }}
+{{- $out := list }}
+{{- if and .Values.proxy.enabled $r.enabled }}
+{{- $m0 := $r.macros }}
+{{- if kindIs "invalid" $m0 }}{{ $m0 = dict }}{{ end }}
+{{- if not (kindIs "map" $m0) }}{{ fail (printf "proxy.register.macros must be a map of macro name -> value (see values.yaml), got %s" (kindOf $m0)) }}{{ end }}
+{{- /* A null entry is no entry (so that a later -f or --set "...=null" can drop one). */}}
+{{- $m := dict }}
+{{- range $name, $v := $m0 }}{{ if not (kindIs "invalid" $v) }}{{ $_ := set $m $name $v }}{{ end }}{{ end }}
+{{- if and $m (not .Values.kubernetesMonitoring.enabled) }}{{ fail "proxy.register.macros: the register Job sets them on the cluster's host k8s-<clusterName>, which it only manages with kubernetesMonitoring.enabled: turn it on, or remove proxy.register.macros" }}{{ end }}
+{{- if gt (len $m) 30 }}{{ fail (printf "proxy.register.macros has %d macros: at most 30 (the Job's record of what it set is one macro value of at most 2048 characters)" (len $m)) }}{{ end }}
+{{- $seen := dict }}
+{{- range $name, $v := $m }}
+{{- $what := printf "proxy.register.macros %q" $name }}
+{{- /* Zabbix's rules (CUserMacroParser): the context (after "regex:" for a regular
+     expression) is either quoted, "...", with \" for a quote inside and nothing but spaces after
+     the closing quote, or unquoted: anything up to the first "}", not starting with a quote. Spaces
+     before it (and before "regex:") don't count. An empty quoted context ({$X:""}) is accepted;
+     an empty unquoted one ({$X:}), which Zabbix allows, is refused here. */}}
+{{- $ctx := `("([^"\\]|\\+[^\\])*" *|[^ "}][^}]*)\}$` }}
+{{- $badName := not (regexMatch (printf `^\{\$[A-Z0-9_.]+(: *%s|\}$)` $ctx) $name) }}
+{{- if regexMatch `^\{\$[A-Z0-9_.]+: *regex:` $name }}{{ $badName = not (regexMatch (printf `^\{\$[A-Z0-9_.]+: *regex: *%s` $ctx) $name) }}{{ end }}
+{{- if or $badName (regexMatch "[[:cntrl:]]" $name) (gt (len (splitList "" $name)) 255) }}
+{{- fail (printf "%s is not a Zabbix user macro name: {$NAME} or {$NAME:\"context\"} (also {$NAME:context} and {$NAME:regex:\"...\"}; a quoted context with \\\" for a quote and nothing after its closing quote, an unquoted one not empty and without \"}\"), NAME of A-Z, 0-9, \"_\" and \".\", at most 255 characters, no control characters. Quote it in YAML (\"{$MY.MACRO}\": value)" $what) }}
+{{- end }}
+{{- /* The name as Zabbix compares macros (its trimMacro): {$X:a}, {$X: "a" } and {$X:"a"} are one
+     macro, so two such entries would set the same one. */}}
+{{- $key := include "zabbix.macroKey" $name }}
+{{- with get $seen $key }}{{ fail (printf "%s and %q are the same macro to Zabbix (a context is the same quoted or not, and spaces after \":\", \"regex:\" and the closing quote don't count): keep one" $what .) }}{{ end }}
+{{- $_ := set $seen $key $name }}
+{{- /* (By $key: {$HTTP.TLS.VERIFY:Kubernetes Cluster} and {$HTTP.TLS.VERIFY: "Kubernetes Cluster" }
+     too; {$HTTP.TLS.VERIFY:Kubernetes Cluster }, its unquoted trailing space counting, is
+     another macro.) */}}
+{{- if has $key (list "{$KUBE.API.URL}" "{$KUBE.API.TOKEN}" "{$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"}") }}
+{{- fail (printf "%s: the register Job sets {$KUBE.API.URL}, {$KUBE.API.TOKEN} and {$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"} on the cluster's host itself (on every run), so proxy.register.macros can't set them. Remove it" $what) }}
+{{- end }}
+{{- if eq $key "{$K8S.REGISTER.MACROS}" }}
+{{- fail (printf "%s: that is the register Job's record of the macros it set (README, Registering on the central server). Remove it" $what) }}
+{{- end }}
+{{- $e := dict "name" $name "kind" "text" "hasDescription" false "description" "" }}
+{{- if kindIs "map" $v }}
+{{- range $k, $_ := $v }}
+{{- if not (has $k (list "value" "type" "description" "secretName" "key")) }}{{ fail (printf "%s: unknown key %q (value, type, description; secretName and key with type secret)" $what $k) }}{{ end }}
+{{- end }}
+{{- $type := $v.type | default "text" }}
+{{- if not (has $type (list "text" "secret")) }}{{ fail (printf "%s: type must be text or secret, got %s" $what (toJson $type)) }}{{ end }}
+{{- if hasKey $v "description" }}
+{{- if not (kindIs "string" $v.description) }}{{ fail (printf "%s: description must be a string, got %s" $what (kindOf $v.description)) }}{{ end }}
+{{- /* (Zabbix allows 65535; the Job gets every macro in one environment variable.) */}}
+{{- $dchars := len (splitList "" $v.description) }}
+{{- if gt $dchars 2048 }}{{ fail (printf "%s: the description is %d characters long: at most 2048 here" $what $dchars) }}{{ end }}
+{{- $_ := set $e "description" $v.description }}{{ $_ := set $e "hasDescription" true }}
+{{- end }}
+{{- if eq $type "secret" }}
+{{- if hasKey $v "value" }}{{ fail (printf "%s: type secret takes its value from a Secret (secretName and key), never inline: remove value" $what) }}{{ end }}
+{{- $sn := $v.secretName | default "" | toString }}
+{{- $sk := $v.key | default "" | toString }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$" $sn) }}{{ fail (printf "%s: type secret needs secretName, the name of a Secret in the release namespace (got %q)" $what $sn) }}{{ end }}
+{{- if not (regexMatch "^[-._a-zA-Z0-9]{1,253}$" $sk) }}{{ fail (printf "%s: type secret needs key, the Secret's key that holds the value (got %q)" $what $sk) }}{{ end }}
+{{- $_ := set $e "kind" "secret" }}{{ $_ := set $e "secretName" $sn }}{{ $_ := set $e "key" $sk }}
+{{- else }}
+{{- if or (hasKey $v "secretName") (hasKey $v "key") }}{{ fail (printf "%s: secretName and key are for type secret (set type: secret), not text" $what) }}{{ end }}
+{{- if not (hasKey $v "value") }}{{ fail (printf "%s: type text needs a value" $what) }}{{ end }}
+{{- $v = $v.value }}
+{{- end }}
+{{- end }}
+{{- if eq $e.kind "text" }}
+{{- if or (kindIs "float64" $v) (kindIs "int64" $v) (kindIs "int" $v) }}
+{{- /* A values file gives every number as a float64 (--set: whole numbers as int64), so its
+     spelling is lost: 1.10 reads 1.1, 1e21 and 12345678901234567890 can't be written back
+     exactly. Only a whole number below 2^53 (exact in a float64) is taken, written as a plain
+     integer (1.0, 1e3, -0, 0x1F and 0123 become 1, 1000, 0, 31 and 83: that can't be told apart
+     here, the docs say to quote what must keep its spelling); a fraction or a bigger number is
+     refused. */}}
+{{- if kindIs "float64" $v }}
+{{- if not (and (eq $v (floor $v)) (lt $v 9007199254740992.0) (gt $v -9007199254740992.0)) }}
+{{- fail (printf "%s: quote the value (\"1.10\", not 1.10): YAML reads it as a number, and unquoted only whole numbers below 2^53 are taken, written as plain integers (1.0, 1e3, 0x1F and 0123 become 1, 1000, 31 and 83); a fraction or a bigger number is refused. Quote anything whose spelling matters" $what) }}
+{{- end }}
+{{- $v = int64 $v }}
+{{- end }}
+{{- $v = toString $v }}
+{{- end }}
+{{- if not (kindIs "string" $v) }}
+{{- fail (printf "%s: the value must be a string (quote it: \"true\"), a number, or a map { value, type, description } (type secret: { type: secret, secretName, key }), got %s" $what (kindOf $v)) }}
+{{- end }}
+{{- $chars := len (splitList "" $v) }}
+{{- if gt $chars 2048 }}{{ fail (printf "%s: the value is %d characters long: Zabbix allows at most 2048" $what $chars) }}{{ end }}
+{{- $_ := set $e "value" $v }}
+{{- end }}
+{{- $out = append $out $e }}
+{{- end }}
+{{- if and (include "zabbix.proxy.hideDiscoveredNodes" .) (not (hasKey $m "{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}")) }}
+{{- $out = append $out (dict "kind" "default" "name" "{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}" "value" ".*" "hasDescription" true
+      "description" "Set by the zabbix Helm chart's proxy register Job (proxy.register.hideDiscoveredNodes): the node agents provide the nodes' hosts, so this template discovers no node hosts.") }}
+{{- end }}
+{{- end }}
+{{- toJson $out }}
 {{- end }}
 
 {{- define "zabbix.proxy.pskSecret" -}}

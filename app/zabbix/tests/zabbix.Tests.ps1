@@ -2279,17 +2279,461 @@ Describe 'Remote mode: proxy, register Job and central setup (bundled stack as t
         @((& $hostOf)[0].parentTemplates.host) -join ',' | Should -Be 'Kubernetes Cluster by HTTP extended'
     }
 
+    It 'reads the vendor template: {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = .* filters out every node of the node host prototype''s discovery' {
+        # "Kubernetes Cluster by HTTP" creates the "Node <name>" hosts from the host prototype of
+        # its rule kube.node.discovery, whose filter (and/or) requires {#NAME} not to match the
+        # macro: ".*" matches every name, so no node is discovered.
+        $tid = (Invoke-Rm 'template.get' @{ filter = @{ host = @('Kubernetes Cluster by HTTP') }; output = @('templateid')
+            selectMacros = @('macro', 'value') }).result
+        ($tid[0].macros | Where-Object { $_.macro -eq '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}' }).value | Should -Be 'CHANGE_IF_NEEDED'
+        $rule = (Invoke-Rm 'discoveryrule.get' @{ templateids = @($tid[0].templateid); filter = @{ key_ = @('kube.node.discovery') }; output = @('itemid', 'name')
+            selectFilter = 'extend'; selectHostPrototypes = @('host', 'name') }).result
+        @($rule).Count | Should -Be 1
+        $rule[0].filter.evaltype | Should -Be '1'   # and
+        $c = @($rule[0].filter.conditions | Where-Object { $_.value -eq '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}' })
+        $c.Count | Should -Be 1
+        $c[0].macro | Should -Be '{#NAME}'
+        $c[0].operator | Should -Be '9'   # does not match
+        @($rule[0].hostPrototypes).Count | Should -Be 1
+        $rule[0].hostPrototypes[0].name | Should -Be 'Node {#NAME}'
+        # No other rule of the template uses the macro.
+        $all = (Invoke-Rm 'discoveryrule.get' @{ templateids = @($tid[0].templateid); output = @('key_'); selectFilter = 'extend' }).result
+        @($all | Where-Object { $_.filter.conditions.value -contains '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}' }).key_ | Should -Be 'kube.node.discovery'
+    }
+
+    It 'sets proxy.register.macros and hideDiscoveredNodes on the cluster host: creates, updates, leaves other macros, removes only what it recorded' {
+        $hostOf = { (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmmac') }; output = @('hostid') }).result }
+        $macrosOf = { param($h) @((Invoke-Rm 'usermacro.get' @{ hostids = @($h); output = @('hostmacroid', 'macro', 'value', 'type', 'description') }).result) }
+        $macroOf = { param($ms, [string]$name) $ms | Where-Object { $_.macro -eq $name } }
+        $recordOf = { param($ms) @(((& $macroOf $ms '{$K8S.REGISTER.MACROS}').value -split ' ') | Where-Object { $_ }) }
+        $sources = $RmSources + @{ 'rmmac-sec' = @{ pw = "s3cr3t-value`n"; pw2 = 'other-secret' } }
+        $set = $RmSet + @('clusterName=rmmac', 'proxy.hostname=rmmac-proxy')
+        $values = {
+            param([string]$Name, [string]$Macros)
+            $f = Join-Path $TestDrive "$Name.yaml"
+            Set-Content -Path $f -Value "proxy:`n  register:`n    macros:$Macros"
+            @('-f', $f)
+        }
+        $first = & $values 'rmmac1' @'
+
+      "{$RM.TEXT}": "one"
+      "{$RM.NUM}": 42
+      "{$RM.CTX:\"a/b\"}": { value: 'q"uo\te/', description: "desc <1>" }
+      "{$RM.SECRET}": { type: secret, secretName: rmmac-sec, key: pw, description: "s" }
+      "{$RM.SECRET2}": { type: secret, secretName: rmmac-sec, key: pw2 }
+      "{$RM.GONE}": "bye"
+      "{$RM.EDITED}": "orig"
+'@
+        $r = Invoke-Helm $set 'rm' $first
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-mac1' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'created macro \{\$RM\.TEXT\} on host "k8s-rmmac" \(proxy\.register\.macros\)'
+        $j.Log | Should -Match 'created macro \{\$RM\.CTX:"a/b"\} on host "k8s-rmmac" \(proxy\.register\.macros\)'
+        $j.Log | Should -Match 'created macro \{\$RM\.SECRET\} on host "k8s-rmmac" \(proxy\.register\.macros\)'
+        $j.Log | Should -Match 'created macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmmac" \(proxy\.register\.hideDiscoveredNodes\)'
+        foreach ($s in 's3cr3t-value', 'other-secret', 'q"uo', 'bye', 'orig') { $j.Log | Should -Not -Match ([regex]::Escape($s)) }
+        $hid = (& $hostOf)[0].hostid
+        $ms = & $macrosOf $hid
+        (& $macroOf $ms '{$RM.TEXT}').value | Should -Be 'one'
+        (& $macroOf $ms '{$RM.NUM}').value | Should -Be '42'
+        $ctx = & $macroOf $ms '{$RM.CTX:"a/b"}'
+        $ctx.value | Should -Be 'q"uo\te/'
+        $ctx.description | Should -Be 'desc <1>'
+        $ctx.type | Should -Be '0'
+        $sec = & $macroOf $ms '{$RM.SECRET}'
+        $sec.type | Should -Be '1'
+        $sec.description | Should -Be 's'
+        # (The API doesn't return secret values; the trailing line break of the Secret is dropped.)
+        Invoke-BundledSql "SELECT value FROM hostmacro WHERE hostid = $hid AND macro = '{`$RM.SECRET}'" | Should -Be 's3cr3t-value'
+        Invoke-BundledSql "SELECT value FROM hostmacro WHERE hostid = $hid AND macro = '{`$RM.SECRET2}'" | Should -Be 'other-secret'
+        $nm = & $macroOf $ms '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}'
+        $nm.value | Should -Be '.*'
+        $nm.description | Should -Match 'proxy\.register\.hideDiscoveredNodes'
+        # The three macros the Job owns, as before.
+        (& $macroOf $ms '{$KUBE.API.URL}').value | Should -Be 'https://kubernetes.default.svc'
+        # The record: one entry per macro it set (7 + the node filter).
+        $rec = & $recordOf $ms
+        $rec.Count | Should -Be 8
+        $rec | ForEach-Object { $_ | Should -Match '^\d+:[0-9a-f]{16}:([0-9a-f]{16}|-)$' }
+        @($rec | Where-Object { $_ -like '*:-' }).Count | Should -Be 2
+        ($rec | Where-Object { $_ -like "$($sec.hostmacroid):*" }) | Should -Not -BeNullOrEmpty
+
+        # The administrator adds a macro, and changes one the Job set.
+        Invoke-Rm 'usermacro.create' @{ hostid = $hid; macro = '{$RM.ADMIN}'; value = 'mine' } | Out-Null
+        Invoke-Rm 'usermacro.update' @{ hostmacroid = (& $macroOf $ms '{$RM.EDITED}').hostmacroid; value = 'hand-edited-value' } | Out-Null
+        # Next upgrade: {$RM.TEXT} changed; {$RM.GONE}, {$RM.EDITED} and {$RM.SECRET2} removed; the node filter off.
+        $second = & $values 'rmmac2' @'
+
+      "{$RM.TEXT}": "two"
+      "{$RM.NUM}": 42
+      "{$RM.CTX:\"a/b\"}": { value: 'q"uo\te/', description: "desc <1>" }
+      "{$RM.SECRET}": { type: secret, secretName: rmmac-sec, key: pw, description: "s" }
+'@
+        $r2 = Invoke-Helm ($set + @('proxy.register.hideDiscoveredNodes=false')) 'rm' $second
+        $r2.ExitCode | Should -Be 0 -Because $r2.Text
+        $j = Invoke-RmJob $r2 'rm-zabbix-proxy-register' 'register' 'rm-mac2' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'updated macro \{\$RM\.TEXT\} on host "k8s-rmmac" \(proxy\.register\.macros\)'
+        $j.Log | Should -Match 'deleted macro \{\$RM\.GONE\} on host "k8s-rmmac": this Job had set it, and neither proxy\.register\.macros nor hideDiscoveredNodes has it any more'
+        $j.Log | Should -Match 'deleted macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmmac"'
+        $j.Log | Should -Match 'left macro \{\$RM\.EDITED\} on host "k8s-rmmac" as it is: neither proxy\.register\.macros nor hideDiscoveredNodes has it any more, but it was changed by hand since this Job set it; no longer recorded'
+        $j.Log | Should -Match 'NOTE: left the secret macro \{\$RM\.SECRET2\} on host "k8s-rmmac" as it is: .+ a secret value can''t be read back through the API .+ Delete it by hand'
+        $j.Log | Should -Not -Match 'RM\.ADMIN'
+        foreach ($s in 's3cr3t-value', 'other-secret', 'hand-edited-value', '"two"') { $j.Log | Should -Not -Match ([regex]::Escape($s)) }
+        $ms = & $macrosOf $hid
+        (& $macroOf $ms '{$RM.TEXT}').value | Should -Be 'two'
+        @($ms | Where-Object { $_.macro -eq '{$RM.TEXT}' }).Count | Should -Be 1
+        & $macroOf $ms '{$RM.GONE}' | Should -BeNullOrEmpty
+        & $macroOf $ms '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}' | Should -BeNullOrEmpty
+        (& $macroOf $ms '{$RM.EDITED}').value | Should -Be 'hand-edited-value'
+        (& $macroOf $ms '{$RM.SECRET2}').type | Should -Be '1'
+        (& $macroOf $ms '{$RM.ADMIN}').value | Should -Be 'mine'
+        (& $macroOf $ms '{$KUBE.API.URL}').value | Should -Be 'https://kubernetes.default.svc'
+        $rec = & $recordOf $ms
+        $rec.Count | Should -Be 4
+        $count = $ms.Count
+
+        # The same again: nothing created or deleted, the record unchanged.
+        $j = Invoke-RmJob $r2 'rm-zabbix-proxy-register' 'register' 'rm-mac3' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Not -Match 'created macro|deleted macro|left '
+        $ms = & $macrosOf $hid
+        $ms.Count | Should -Be $count
+        (& $recordOf $ms) -join ' ' | Should -Be ($rec -join ' ')
+
+        # hideDiscoveredNodes on again, but the macro was set by hand meanwhile: left as it is.
+        $hand = (Invoke-Rm 'usermacro.create' @{ hostid = $hid; macro = '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}'; value = '^worker-' }).result.hostmacroids[0]
+        $r4 = Invoke-Helm $set 'rm' $second
+        $j = Invoke-RmJob $r4 'rm-zabbix-proxy-register' 'register' 'rm-mac4' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'left macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmmac" as it is: set by hand, not by this Job \(proxy\.register\.hideDiscoveredNodes doesn''t change it; an entry in proxy\.register\.macros would\)'
+        (& $macroOf (& $macrosOf $hid) '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}').value | Should -Be '^worker-'
+        # Turned off again: not the Job's, so not deleted.
+        $j = Invoke-RmJob $r2 'rm-zabbix-proxy-register' 'register' 'rm-mac5' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Not -Match 'NODE\.NOT_MATCHES'
+        (& $macroOf (& $macrosOf $hid) '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}').value | Should -Be '^worker-'
+        # Deleted by hand: the next run with it on creates it; changed by hand since, turning it off leaves it.
+        Invoke-Rm 'usermacro.delete' @($hand) | Out-Null
+        $j = Invoke-RmJob $r4 'rm-zabbix-proxy-register' 'register' 'rm-mac6' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'created macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmmac" \(proxy\.register\.hideDiscoveredNodes\)'
+        $nm = & $macroOf (& $macrosOf $hid) '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}'
+        $nm.value | Should -Be '.*'
+        Invoke-Rm 'usermacro.update' @{ hostmacroid = $nm.hostmacroid; value = '^n2$' } | Out-Null
+        $j = Invoke-RmJob $r4 'rm-zabbix-proxy-register' 'register' 'rm-mac7' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'left macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmmac" as it is: changed by hand since this Job set it .+; no longer recorded'
+        (& $macroOf (& $macrosOf $hid) '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}').value | Should -Be '^n2$'
+
+        # An entry in proxy.register.macros wins over a value set by hand.
+        $third = & $values 'rmmac3' @'
+
+      "{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}": "^n1$"
+'@
+        $r8 = Invoke-Helm $set 'rm' $third
+        $j = Invoke-RmJob $r8 'rm-zabbix-proxy-register' 'register' 'rm-mac8' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'updated macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmmac" \(proxy\.register\.macros\)'
+        # The ones it no longer has: the unchanged text macros go, the secret one stays.
+        $j.Log | Should -Match 'deleted macro \{\$RM\.TEXT\}'
+        $j.Log | Should -Match 'deleted macro \{\$RM\.NUM\}'
+        $j.Log | Should -Match 'deleted macro \{\$RM\.CTX:"a/b"\}'
+        $j.Log | Should -Match 'NOTE: left the secret macro \{\$RM\.SECRET\}'
+        $ms = & $macrosOf $hid
+        (& $macroOf $ms '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}').value | Should -Be '^n1$'
+        @(& $recordOf $ms).Count | Should -Be 1
+
+        # No macros and the node filter off: the last recorded one goes, and with it the record.
+        $r9 = Invoke-Helm ($set + @('proxy.register.hideDiscoveredNodes=false')) 'rm'
+        (Get-ContainerSpec (Get-Manifest $r9.Docs 'Job' 'rm-zabbix-proxy-register') 'register').Env.Contains('ZBX_MACROS') | Should -BeFalse
+        $j = Invoke-RmJob $r9 'rm-zabbix-proxy-register' 'register' 'rm-mac9' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'deleted macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\}'
+        $ms = & $macrosOf $hid
+        & $macroOf $ms '{$K8S.REGISTER.MACROS}' | Should -BeNullOrEmpty
+        $want = @('{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}', '{$KUBE.API.TOKEN}', '{$KUBE.API.URL}', '{$RM.ADMIN}', '{$RM.EDITED}', '{$RM.SECRET2}', '{$RM.SECRET}') | Sort-Object
+        $have = @($ms.macro) | Sort-Object
+        ($have -join ',') | Should -Be ($want -join ',')
+    }
+
+    It 'renames 30 recorded macros at once, sets .* again on a node filter it owns, takes back its own .*, and finds the other spelling of a context' {
+        $hostOf = { (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmren') }; output = @('hostid') }).result }
+        $macrosOf = { param($h) @((Invoke-Rm 'usermacro.get' @{ hostids = @($h); output = @('hostmacroid', 'macro', 'value', 'type', 'description') }).result) }
+        $macroOf = { param($ms, [string]$name) $ms | Where-Object { $_.macro -eq $name } }
+        $recordOf = { param($ms) @(((& $macroOf $ms '{$K8S.REGISTER.MACROS}').value -split ' ') | Where-Object { $_ }) }
+        # (With node agents: hideDiscoveredNodes adds the node filter, the 31st macro.)
+        $set = $RmSet + @('clusterName=rmren', 'proxy.hostname=rmren-proxy')
+        $values = {
+            param([string]$Name, [string[]]$Lines)
+            $f = Join-Path $TestDrive "$Name.yaml"
+            Set-Content -Path $f -Value ("proxy:`n  register:`n    macros:" + $(if ($Lines) { ($Lines | ForEach-Object { "`n      $_" }) -join '' } else { ' {}' }))
+            @('-f', $f)
+        }
+        $a = 1..30 | ForEach-Object { '"{$RMREN.A' + $_.ToString('00') + '}": "a' + $_ + '"' }
+        $b = 1..30 | ForEach-Object { '"{$RMREN.B' + $_.ToString('00') + '}": "b' + $_ + '"' }
+        $r = Invoke-Helm $set 'rm' (& $values 'rmren1' $a)
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-ren1'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $hid = (& $hostOf)[0].hostid
+        $ms = & $macrosOf $hid
+        @(& $recordOf $ms).Count | Should -Be 31
+        # A record entry for a macro deleted by hand since: forgotten.
+        Invoke-Rm 'usermacro.delete' @((& $macroOf $ms '{$RMREN.A01}').hostmacroid) | Out-Null
+
+        # All 30 renamed in one run: the old ones go first, so the record never lists both.
+        $r = Invoke-Helm $set 'rm' (& $values 'rmren2' $b)
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-ren2'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        ([regex]::Matches($j.Log, 'deleted macro \{\$RMREN\.A')).Count | Should -Be 29
+        ([regex]::Matches($j.Log, 'created macro \{\$RMREN\.B')).Count | Should -Be 30
+        $j.Log | Should -Not -Match 'RMREN\.A01'
+        $ms = & $macrosOf $hid
+        @($ms | Where-Object { $_.macro -like '{$RMREN.A*' }).Count | Should -Be 0
+        @($ms | Where-Object { $_.macro -like '{$RMREN.B*' }).Count | Should -Be 30
+        $rec = & $recordOf $ms
+        $rec.Count | Should -Be 31
+        $ids = @($ms | Where-Object { $_.macro -like '{$RMREN.B*' -or $_.macro -eq '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}' } | ForEach-Object hostmacroid) | Sort-Object
+        (@($rec | ForEach-Object { ($_ -split ':')[0] }) | Sort-Object) -join ',' | Should -Be ($ids -join ',')
+
+        # The node filter set by an entry, then the entry removed with hideDiscoveredNodes still
+        # on: the Job set it and it is unchanged, so it is set to .* again.
+        $r = Invoke-Helm $set 'rm' (& $values 'rmren3' @('"{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}": "^master"'))
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-ren3'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'updated macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmren" \(proxy\.register\.macros\)'
+        (& $macroOf (& $macrosOf $hid) '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}').value | Should -Be '^master'
+        $r = Invoke-Helm $set 'rm' (& $values 'rmren4' @())
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-ren4'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'updated macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmren" \(proxy\.register\.hideDiscoveredNodes\)'
+        $ms = & $macrosOf $hid
+        $nm = & $macroOf $ms '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}'
+        $nm.value | Should -Be '.*'
+        $nm.description | Should -Match 'proxy\.register\.hideDiscoveredNodes'
+        @(& $recordOf $ms).Count | Should -Be 1
+        @(& $recordOf $ms)[0] | Should -BeLike "$($nm.hostmacroid):*"
+
+        # A run that failed after creating the node filter, before recording it (the record
+        # deleted here): the next run takes it as its own (its value and description), so
+        # turning hideDiscoveredNodes off deletes it.
+        Invoke-Rm 'usermacro.delete' @((& $macroOf $ms '{$K8S.REGISTER.MACROS}').hostmacroid) | Out-Null
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-ren5'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'recorded macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmren" as set by this Job \(proxy\.register\.hideDiscoveredNodes\)'
+        $j.Log | Should -Not -Match 'left macro'
+        @(& $recordOf (& $macrosOf $hid)).Count | Should -Be 1
+        $r = Invoke-Helm ($set + @('proxy.register.hideDiscoveredNodes=false')) 'rm' (& $values 'rmren6' @())
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-ren6'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'deleted macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\}'
+        & $macroOf (& $macrosOf $hid) '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}' | Should -BeNullOrEmpty
+
+        # {$X:abc} and {$X:"abc"} are one macro to Zabbix: an entry finds the one made by hand in
+        # the other spelling, and owns it from then on (deleted when the entry goes).
+        Invoke-Rm 'usermacro.create' @{ hostid = $hid; macro = '{$RMREN.CTX:"abc"}'; value = 'by-hand' } | Out-Null
+        $r = Invoke-Helm ($set + @('proxy.register.hideDiscoveredNodes=false')) 'rm' (& $values 'rmren7' @('"{$RMREN.CTX:abc}": "chart"'))
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-ren7'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'updated macro \{\$RMREN\.CTX:abc\} on host "k8s-rmren" \(proxy\.register\.macros\)'
+        $ctx = @(& $macrosOf $hid | Where-Object { $_.macro -like '{$RMREN.CTX*' })
+        $ctx.Count | Should -Be 1
+        $ctx[0].value | Should -Be 'chart'
+        $r = Invoke-Helm ($set + @('proxy.register.hideDiscoveredNodes=false')) 'rm' (& $values 'rmren8' @())
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-ren8'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'deleted macro \{\$RMREN\.CTX:"abc"\}'
+        @(& $macrosOf $hid | Where-Object { $_.macro -like '{$RMREN.*' }).Count | Should -Be 0
+    }
+
+    It 'never takes a quoted context starting with regex: for a regular expression, nor the other way round' {
+        # {$X:"regex:a"} is the context "regex:a", {$X:regex:a} the regular expression a: two
+        # macros to Zabbix. An entry of one spelling leaves a macro made by hand in the other.
+        $hostOf = { (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmrgx') }; output = @('hostid') }).result }
+        $macrosOf = { param($h) @((Invoke-Rm 'usermacro.get' @{ hostids = @($h); output = @('hostmacroid', 'macro', 'value', 'type', 'description') }).result) }
+        $macroOf = { param($ms, [string]$name) $ms | Where-Object { $_.macro -eq $name } }
+        $recordOf = { param($ms) @(((& $macroOf $ms '{$K8S.REGISTER.MACROS}').value -split ' ') | Where-Object { $_ }) }
+        $set = $RmSet + @('clusterName=rmrgx', 'proxy.hostname=rmrgx-proxy', 'proxy.register.hideDiscoveredNodes=false')
+        $values = {
+            param([string]$Name, [string[]]$Lines)
+            $f = Join-Path $TestDrive "$Name.yaml"
+            Set-Content -Path $f -Value ("proxy:`n  register:`n    macros:" + $(if ($Lines) { ($Lines | ForEach-Object { "`n      $_" }) -join '' } else { ' {}' }))
+            @('-f', $f)
+        }
+        # The host first, then the macros made by hand.
+        $r = Invoke-Helm $set 'rm' (& $values 'rmrgx0' @())
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-rgx0'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $hid = (& $hostOf)[0].hostid
+        $handRe = (Invoke-Rm 'usermacro.create' @{ hostid = $hid; macro = '{$RMRGX.A:regex:a}'; value = 'hand-regex' }).result.hostmacroids[0]
+        $handCtx = (Invoke-Rm 'usermacro.create' @{ hostid = $hid; macro = '{$RMRGX.B:"regex:b"}'; value = 'hand-context' }).result.hostmacroids[0]
+        $handRe | Should -Not -BeNullOrEmpty
+        $handCtx | Should -Not -BeNullOrEmpty
+
+        $r = Invoke-Helm $set 'rm' (& $values 'rmrgx1' @('"{$RMRGX.A:\"regex:a\"}": "chart-context"', '"{$RMRGX.B:regex:b}": "chart-regex"'))
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        # Twice: the second run finds the same two macros (no flip to the ones made by hand).
+        foreach ($n in 'rm-rgx1', 'rm-rgx2') {
+            $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' $n
+            $j.ExitCode | Should -Be 0 -Because $j.Log
+            if ($n -eq 'rm-rgx1') {
+                $j.Log | Should -Match 'created macro \{\$RMRGX\.A:"regex:a"\} on host "k8s-rmrgx" \(proxy\.register\.macros\)'
+                $j.Log | Should -Match 'created macro \{\$RMRGX\.B:regex:b\} on host "k8s-rmrgx" \(proxy\.register\.macros\)'
+            } else {
+                # (Each run sets every entry's macro again: the Job's own two.)
+                $j.Log | Should -Match 'updated macro \{\$RMRGX\.A:"regex:a"\} on host "k8s-rmrgx"'
+                $j.Log | Should -Match 'updated macro \{\$RMRGX\.B:regex:b\} on host "k8s-rmrgx"'
+                $j.Log | Should -Not -Match 'created macro|deleted macro|left '
+            }
+            $j.Log | Should -Not -Match 'RMRGX\.A:regex:a|RMRGX\.B:"regex:b"|hand-|chart-'
+            $ms = & $macrosOf $hid
+            (& $macroOf $ms '{$RMRGX.A:regex:a}').value | Should -Be 'hand-regex'
+            (& $macroOf $ms '{$RMRGX.A:"regex:a"}').value | Should -Be 'chart-context'
+            (& $macroOf $ms '{$RMRGX.B:"regex:b"}').value | Should -Be 'hand-context'
+            (& $macroOf $ms '{$RMRGX.B:regex:b}').value | Should -Be 'chart-regex'
+            $rec = & $recordOf $ms
+            $rec.Count | Should -Be 2
+            @($rec | Where-Object { $_ -like "${handRe}:*" -or $_ -like "${handCtx}:*" }).Count | Should -Be 0
+        }
+
+        # The entries removed: the Job's two go, the ones made by hand stay.
+        $r = Invoke-Helm $set 'rm' (& $values 'rmrgx3' @())
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-rgx3'
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'deleted macro \{\$RMRGX\.A:"regex:a"\}'
+        $j.Log | Should -Match 'deleted macro \{\$RMRGX\.B:regex:b\}'
+        $ms = & $macrosOf $hid
+        (@($ms | Where-Object { $_.macro -like '{$RMRGX.*' }).macro | Sort-Object) -join ',' | Should -Be '{$RMRGX.A:regex:a},{$RMRGX.B:"regex:b"}'
+        (& $macroOf $ms '{$RMRGX.A:regex:a}').value | Should -Be 'hand-regex'
+        (& $macroOf $ms '{$RMRGX.B:"regex:b"}').value | Should -Be 'hand-context'
+        & $macroOf $ms '{$K8S.REGISTER.MACROS}' | Should -BeNullOrEmpty
+    }
+
+    It 'fails clearly on a secret macro whose value file is missing, without logging values' {
+        $f = Join-Path $TestDrive 'rmmacmiss.yaml'
+        Set-Content -Path $f -Value "proxy:`n  register:`n    macros:`n      `"{`$RM.SECRET}`": { type: secret, secretName: rmmacmiss-sec, key: pw }"
+        $r = Invoke-Helm ($RmSet + @('clusterName=rmmacmiss', 'proxy.hostname=rmmacmiss-proxy')) 'rm' @('-f', $f)
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        # (A missing Secret or key keeps the pod from starting; given to the script directly.)
+        $pod = Start-RenderedPod -Rendered $r -Workload 'rm-zabbix-proxy-register' -Name "rm-macmiss-$([guid]::NewGuid().ToString('N').Substring(0, 6))" `
+            -Sources ($RmSources + @{ 'rmmacmiss-sec' = @{ pw = 'never-logged' } }) `
+            -SetEnv @{ register = @{ ZBX_MACROS = "secret`t`"{`$RM.SECRET}`"`t/run/secrets/register-macros/m9`t" } }
+        $c = $pod.Names['register']
+        $code = [int](Join-Output (docker wait $c))
+        $log = Join-Output (docker logs $c 2>&1)
+        $code | Should -Not -Be 0
+        $log | Should -Match 'no file /run/secrets/register-macros/m9 with the value of macro \{\$RM\.SECRET\} \(proxy\.register\.macros: its Secret and key\)'
+        $log | Should -Not -Match 'never-logged'
+        (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmmacmiss') } }).result | Should -BeNullOrEmpty
+        (Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rmmacmiss-proxy') } }).result | Should -BeNullOrEmpty
+    }
+
+    It 'fails clearly, changing nothing, on a secret macro value with <Why>' -ForEach @(
+        @{ Why = 'a line break inside'; Value = "line one`nline two"; Secret = 'line one|line two'; Fail = 'must be one line without control characters' }
+        @{ Why = 'a tab'; Value = "tab-before`ttab-after"; Secret = 'tab-before|tab-after'; Fail = 'must be one line without control characters' }
+        @{ Why = 'a control character'; Value = "ctl-before$([char]1)ctl-after"; Secret = 'ctl-before|ctl-after'; Fail = 'must be one line without control characters' }
+        # 2049 characters of two bytes each (4098 bytes): counted as characters, as Zabbix does.
+        @{ Why = 'more than 2048 characters'; Value = ([string][char]0xE9 * 2049); Secret = ([string][char]0xE9 * 8); Fail = 'is longer than the 2048 characters Zabbix allows' }
+    ) {
+        $f = Join-Path $TestDrive 'rmmacbad.yaml'
+        Set-Content -Path $f -Value "proxy:`n  register:`n    macros:`n      `"{`$RM.SECRET}`": { type: secret, secretName: rmmacbad-sec, key: pw }"
+        $r = Invoke-Helm ($RmSet + @('clusterName=rmmacbad', 'proxy.hostname=rmmacbad-proxy')) 'rm' @('-f', $f)
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-macbad' ($RmSources + @{ 'rmmacbad-sec' = @{ pw = $Value } })
+        $j.ExitCode | Should -Not -Be 0
+        $j.Log | Should -Match ('the value of macro \{\$RM\.SECRET\} \(proxy\.register\.macros, from its Secret\) ' + $Fail)
+        $j.Log | Should -Not -Match $Secret
+        (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmmacbad') } }).result | Should -BeNullOrEmpty
+        (Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rmmacbad-proxy') } }).result | Should -BeNullOrEmpty
+    }
+
+    It 'sets a secret of 2048 multi-byte characters, leaves a secret node filter it set, and ignores glob characters in a hand-edited record' {
+        $hostOf = { (Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rmsec') }; output = @('hostid') }).result }
+        $macrosOf = { param($h) @((Invoke-Rm 'usermacro.get' @{ hostids = @($h); output = @('hostmacroid', 'macro', 'value', 'type', 'description') }).result) }
+        $macroOf = { param($ms, [string]$name) $ms | Where-Object { $_.macro -eq $name } }
+        $recordOf = { param($ms) @(((& $macroOf $ms '{$K8S.REGISTER.MACROS}').value -split ' ') | Where-Object { $_ }) }
+        $long = [string][char]0xE9 * 2048
+        $sources = $RmSources + @{ 'rmsec-sec' = @{ long = $long; nm = 'node-filter-secret' } }
+        $set = $RmSet + @('clusterName=rmsec', 'proxy.hostname=rmsec-proxy', 'proxy.register.hideDiscoveredNodes=true')
+        $values = {
+            param([string]$Name, [string]$Macros)
+            $f = Join-Path $TestDrive "$Name.yaml"
+            Set-Content -Path $f -Value "proxy:`n  register:`n    macros:$Macros"
+            @('-f', $f)
+        }
+        # The node filter set by a secret entry (an entry wins over hideDiscoveredNodes).
+        $r = Invoke-Helm $set 'rm' (& $values 'rmsec1' @'
+
+      "{$RM.KEEP}": "keep"
+      "{$RM.LONG}": { type: secret, secretName: rmsec-sec, key: long }
+      "{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}": { type: secret, secretName: rmsec-sec, key: nm }
+'@)
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $j = Invoke-RmJob $r 'rm-zabbix-proxy-register' 'register' 'rm-sec1' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'created macro \{\$RM\.LONG\} on host "k8s-rmsec" \(proxy\.register\.macros\)'
+        $j.Log | Should -Match 'created macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmsec" \(proxy\.register\.macros\)'
+        $j.Log | Should -Not -Match ([string][char]0xE9 * 8)
+        $j.Log | Should -Not -Match 'node-filter-secret'
+        $hid = (& $hostOf)[0].hostid
+        Invoke-BundledSql "SELECT char_length(value) FROM hostmacro WHERE hostid = $hid AND macro = '{`$RM.LONG}'" | Should -Be '2048'
+        (Invoke-BundledSql "SELECT value = '$long' FROM hostmacro WHERE hostid = $hid AND macro = '{`$RM.LONG}'") | Should -Be 't'
+        $ms = & $macrosOf $hid
+        $rec = & $recordOf $ms
+        $rec.Count | Should -Be 3
+        $keep = @($rec | Where-Object { $_ -like "$((& $macroOf $ms '{$RM.KEEP}').hostmacroid):*" })
+        $keep.Count | Should -Be 1
+
+        # An administrator edits the record: entries with glob characters (never expanded, and
+        # not well-formed: ignored and dropped).
+        Invoke-Rm 'usermacro.update' @{ hostmacroid = (& $macroOf $ms '{$K8S.REGISTER.MACROS}').hostmacroid
+            value = (($rec + @('*', '/*', '?:[0-9a-f]*:-', '1*:0123456789abcdef:-')) -join ' ') } | Out-Null
+
+        # The secret entries removed, hideDiscoveredNodes still on: the secret node filter the Job
+        # set is not overwritten with .* (its value can't be checked), but left and dropped from
+        # the record, like the other secret one.
+        $r2 = Invoke-Helm $set 'rm' (& $values 'rmsec2' @'
+
+      "{$RM.KEEP}": "keep"
+'@)
+        $r2.ExitCode | Should -Be 0 -Because $r2.Text
+        $j = Invoke-RmJob $r2 'rm-zabbix-proxy-register' 'register' 'rm-sec2' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'NOTE: left the secret macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmsec" as it is: this Job set it \(proxy\.register\.macros no longer has it\), but a secret value can''t be read back through the API .+proxy\.register\.hideDiscoveredNodes doesn''t change it.+; no longer recorded'
+        $j.Log | Should -Match 'NOTE: left the secret macro \{\$RM\.LONG\} on host "k8s-rmsec" as it is'
+        $j.Log | Should -Not -Match 'created macro|deleted macro|NOT_MATCHES\} on host "k8s-rmsec" \(proxy'
+        $j.Log | Should -Not -Match 'node-filter-secret'
+        $ms = & $macrosOf $hid
+        $nm = & $macroOf $ms '{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}'
+        $nm.type | Should -Be '1'
+        Invoke-BundledSql "SELECT value FROM hostmacro WHERE hostid = $hid AND macro = '{`$KUBE.LLD.FILTER.NODE.NOT_MATCHES}'" | Should -Be 'node-filter-secret'
+        (& $macroOf $ms '{$RM.LONG}').type | Should -Be '1'
+        # Only the well-formed entry of the wanted macro is left.
+        (& $recordOf $ms) -join ' ' | Should -Be ($keep -join ' ')
+
+        # The next run: the node filter is no longer recorded, so it is as if set by hand.
+        $j = Invoke-RmJob $r2 'rm-zabbix-proxy-register' 'register' 'rm-sec3' $sources
+        $j.ExitCode | Should -Be 0 -Because $j.Log
+        $j.Log | Should -Match 'left macro \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} on host "k8s-rmsec" as it is: set by hand, not by this Job'
+        Invoke-BundledSql "SELECT value FROM hostmacro WHERE hostid = $hid AND macro = '{`$KUBE.LLD.FILTER.NODE.NOT_MATCHES}'" | Should -Be 'node-filter-secret'
+    }
+
     AfterAll {
         if ($RmProxyPod) { docker rm -f @($RmProxyPod.Names.Values) $RmProxyPod.Holder 2>$null | Out-Null }
         docker rm -f "$Id-rm-node-agent" 2>$null | Out-Null
         if ($RmSession) {
-            $hosts = @((Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rm', 'k8s-rmbad', 'rm-test-node', 'k8s-rmlink', 'k8s-rmvia', 'k8s-rmown') }; output = @('hostid') }).result.hostid | Where-Object { $_ })
+            $hosts = @((Invoke-Rm 'host.get' @{ filter = @{ host = @('k8s-rm', 'k8s-rmbad', 'rm-test-node', 'k8s-rmlink', 'k8s-rmvia', 'k8s-rmown', 'k8s-rmmac', 'k8s-rmmacbad', 'k8s-rmren', 'k8s-rmmacmiss', 'k8s-rmsec', 'k8s-rmrgx') }; output = @('hostid') }).result.hostid | Where-Object { $_ })
             if ($hosts) { Invoke-Rm 'host.delete' $hosts | Out-Null }
             $tpls = @((Invoke-Rm 'template.get' @{ filter = @{ host = @('Test rm via', 'Test rm own') }; output = @('templateid') }).result.templateid | Where-Object { $_ })
             if ($tpls) { Invoke-Rm 'template.delete' $tpls | Out-Null }
             $actions = @((Invoke-Rm 'action.get' @{ filter = @{ name = @('k8s node agents (rm)') } }).result.actionid | Where-Object { $_ })
             if ($actions) { Invoke-Rm 'action.delete' $actions | Out-Null }
-            $proxies = @((Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-proxy', 'rm-bad-proxy', 'rm-dup-proxy', 'rm-other-proxy', 'rm-hand-proxy', 'rmlink-proxy', 'rmvia-proxy', 'rmown-proxy') } }).result.proxyid | Where-Object { $_ })
+            $proxies = @((Invoke-Rm 'proxy.get' @{ filter = @{ name = @('rm-proxy', 'rm-bad-proxy', 'rm-dup-proxy', 'rm-other-proxy', 'rm-hand-proxy', 'rmlink-proxy', 'rmvia-proxy', 'rmown-proxy', 'rmmac-proxy', 'rmmacbad-proxy', 'rmren-proxy', 'rmmacmiss-proxy', 'rmsec-proxy', 'rmrgx-proxy') } }).result.proxyid | Where-Object { $_ })
             if ($proxies) { Invoke-Rm 'proxy.delete' $proxies | Out-Null }
             $records = @((Invoke-Rm 'usermacro.get' @{ globalmacro = $true; output = @('globalmacroid'); search = @{ macro = '{$K8S.PROXY.CLUSTER:' } }).result.globalmacroid | Where-Object { $_ })
             if ($records) { Invoke-Rm 'usermacro.deleteglobal' $records | Out-Null }
@@ -4000,10 +4444,11 @@ Describe 'Chart' {
             @{ Why = 'node agents to a remote server'; Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.existingSecret=p') }
             @{ Why = 'node agents with the in-cluster server and setup Job, without its script'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}'); NoSetupScript = $true }
             @{ Why = 'Kubernetes monitoring, without the ClusterRole''s list nodes'; Set = @('kubernetesMonitoring.enabled=true'); ListNodes = $true }
-            @{ Why = 'remote mode with every Job, without their scripts and list nodes'; Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1',
+            # (hideDiscoveredNodes off: on, its auto default with these node agents adds the register Job's ZBX_MACROS.)
+            @{ Why = 'remote mode with every Job and hideDiscoveredNodes off, without their scripts and list nodes'; Set = @('server.enabled=false', 'web.enabled=false', 'database.mode=none', 'clusterName=c1',
                 'proxy.enabled=true', 'proxy.serverAddress=z.example', 'proxy.hostname=c1-proxy', 'kubernetesMonitoring.enabled=true', 'proxy.register.enabled=true',
                 'nodeAgent.autoregistration.apiUrl=https://z.example/api_jsonrpc.php', 'nodeAgent.autoregistration.apiTokenSecret.name=tok',
-                'nodeAgent.enabled=true', 'nodeAgent.psk.existingSecret=p', 'nodeAgent.nodeCidrs={10.0.0.0/24}'); NoSetupScript = $true; ListNodes = $true }
+                'nodeAgent.enabled=true', 'nodeAgent.psk.existingSecret=p', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'proxy.register.hideDiscoveredNodes=false'); NoSetupScript = $true; ListNodes = $true }
         ) {
             # The chart as of $env:ZABBIX_BASE_REF (opt-in: see .NOTES at the top).
             $ref = $env:ZABBIX_BASE_REF
@@ -4534,6 +4979,288 @@ Describe 'Chart' {
         ) {
             # OnRm: on top of a valid remote mode.
             $r = Get-Rendered ($(if ($OnRm) { $RmOn } else { @() }) + $Set)
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match $Why
+        }
+
+        It 'passes proxy.register.macros to the register Job: JSON names and values, secret values from their Secrets as files' {
+            $f = Join-Path $TestDrive 'register-macros.yaml'
+            Set-Content -Path $f -Value @'
+proxy:
+  register:
+    macros:
+      "{$A.TEXT}": "x y"
+      "{$A.NUM}": 100000
+      "{$A.NEG}": -5
+      "{$A.FLOAT}": "1.10"
+      "{$A.CTX:\"k8s/x\"}": { value: 'a"b\c<', description: "d" }
+      "{$A.SECRET}": { type: secret, secretName: app-secret, key: password, description: "" }
+'@
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty
+            $j = Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register'
+            $c = Get-ContainerSpec $j 'register'
+            # One per line, tab-separated, sorted by name: kind, name, value (or the secret's file), description.
+            $t = "`t"
+            $c.Env['ZBX_MACROS'] -split "`n" | Should -Be @(
+                ('text' + $t + '"{$A.CTX:\"k8s/x\"}"' + $t + '"a\"b\\c\u003c"' + $t + '"d"')
+                ('text' + $t + '"{$A.FLOAT}"' + $t + '"1.10"' + $t)
+                ('text' + $t + '"{$A.NEG}"' + $t + '"-5"' + $t)
+                ('text' + $t + '"{$A.NUM}"' + $t + '"100000"' + $t)
+                ('secret' + $t + '"{$A.SECRET}"' + $t + '/run/secrets/register-macros/m4' + $t + '""')
+                ('text' + $t + '"{$A.TEXT}"' + $t + '"x y"' + $t))
+            $s = $j.spec.template.spec
+            $v = $s.volumes | Where-Object { $_.name -eq 'register-macros' }
+            @($v.projected.sources).Count | Should -Be 1
+            $v.projected.defaultMode | Should -Be '0440'
+            $v.projected.sources[0].secret.name | Should -Be 'app-secret'
+            $v.projected.sources[0].secret.items[0].key | Should -Be 'password'
+            $v.projected.sources[0].secret.items[0].path | Should -Be 'm4'
+            $m = $c.Container.volumeMounts | Where-Object { $_.name -eq 'register-macros' }
+            $m.mountPath | Should -Be '/run/secrets/register-macros'
+            $m.readOnly | Should -Be 'true'
+            # Never through the environment.
+            $r.Text | Should -Not -Match 'valueFrom|secretKeyRef'
+            # Without a secret macro: no volume.
+            $r2 = Get-Rendered ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true', 'proxy.register.hideDiscoveredNodes=true'))
+            $r2.ExitCode | Should -Be 0 -Because $r2.Text
+            @($r2.Docs | Where-Object { $_.kind -eq 'Job' } | ForEach-Object { $_.spec.template.spec.volumes.name }) | Should -Not -Contain 'register-macros'
+        }
+
+        It 'takes whole numbers from --set (int64) as they are' {
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true',
+                'proxy.register.macros.{$A}=12345', 'proxy.register.macros.{$B}=-9007199254740993', 'proxy.register.macros.{$C}=1.10'))
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $t = "`t"
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env['ZBX_MACROS'] -split "`n" | Should -Be @(
+                ('text' + $t + '"{$A}"' + $t + '"12345"' + $t)
+                ('text' + $t + '"{$B}"' + $t + '"-9007199254740993"' + $t)
+                ('text' + $t + '"{$C}"' + $t + '"1.10"' + $t))
+        }
+
+        It 'writes the whole numbers of a values file as plain integers (1.0, 1e3, -0, 0x1F, 0123)' {
+            $f = Join-Path $TestDrive 'register-macros-numbers.yaml'
+            Set-Content -Path $f -Value "proxy:`n  register:`n    macros:`n      `"{`$A}`": 1.0`n      `"{`$B}`": 1e3`n      `"{`$C}`": -0`n      `"{`$D}`": 0x1F`n      `"{`$E}`": 0123`n      `"{`$F}`": 9007199254740991"
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $l = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env['ZBX_MACROS'] -split "`n"
+            @($l | ForEach-Object { ($_ -split "`t")[2] }) | Should -Be @('"1"', '"1000"', '"0"', '"31"', '"83"', '"9007199254740991"')
+        }
+
+        It 'accepts {$HTTP.TLS.VERIFY:Kubernetes Cluster } (its unquoted trailing space counts: another macro than the Job''s own)' {
+            $f = Join-Path $TestDrive 'register-macros-tls-space.yaml'
+            Set-Content -Path $f -Value "proxy:`n  register:`n    macros:`n      `"{`$HTTP.TLS.VERIFY:Kubernetes Cluster }`": peer"
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $l = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env['ZBX_MACROS'] -split "`n"
+            @($l | ForEach-Object { ($_ -split "`t")[1] }) | Should -Be @('"{$HTTP.TLS.VERIFY:Kubernetes Cluster }"')
+        }
+
+        It 'takes descriptions of up to 2048 characters, and macros of up to 100000 bytes together' {
+            # 2048 characters of two bytes each (characters are counted), the same in a description.
+            $f = Join-Path $TestDrive 'register-macros-desc.yaml'
+            Set-Content -Path $f -Value ("proxy:`n  register:`n    macros:`n      `"{`$A}`": { value: x, description: `"" + ([string][char]0xE9 * 2048) + '" }')
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $zm = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env['ZBX_MACROS']
+            ($zm -split "`t")[3] | Should -Be ('"' + ([string][char]0xE9 * 2048) + '"')
+            # 24 macros with a value and a description of 2048 characters each: 98783 bytes (25 would be 102899).
+            $lines = 1..24 | ForEach-Object { '"{$M' + $_.ToString('00') + '}": { value: "' + ('v' * 2048) + '", description: "' + ('d' * 2048) + '" }' }
+            Set-Content -Path $f -Value ("proxy:`n  register:`n    macros:`n      " + ($lines -join "`n      "))
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true', 'proxy.register.hideDiscoveredNodes=false')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $zm = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env['ZBX_MACROS']
+            [Text.Encoding]::UTF8.GetByteCount($zm) | Should -Be 98783
+            @($zm -split "`n").Count | Should -Be 24
+        }
+
+        It 'quotes the Secret name of a secret macro (secretName 123)' {
+            $f = Join-Path $TestDrive 'register-macros-num-secret.yaml'
+            Set-Content -Path $f -Value @'
+proxy:
+  register:
+    macros:
+      "{$A.SECRET}": { type: secret, secretName: 123, key: password }
+'@
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $r.Text | Should -Match '(?m)^ +name: "123"$'
+            $v = (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register').spec.template.spec.volumes | Where-Object { $_.name -eq 'register-macros' }
+            $v.projected.sources[0].secret.name | Should -BeOfType [string]
+            $v.projected.sources[0].secret.name | Should -Be '123'
+        }
+
+        It 'refuses proxy.register.macros where the register Job doesn''t run: <Why>' -ForEach @(
+            @{ Why = 'full mode'; Yaml = '"{$A}": x'; Fail = $true }
+            @{ Why = 'full mode, a secret entry'; Yaml = '"{$A}": { type: secret, secretName: s, key: k }'; Fail = $true }
+            @{ Why = 'full mode, not a map'; Raw = "proxy:`n  register:`n    macros: [x]"; Fail = $true }
+            @{ Why = 'remote mode without proxy.register'; Remote = $true; Yaml = '"{$A}": x'; Fail = $true }
+            @{ Why = 'full mode, only null entries, is fine'; Yaml = '"{$A}": null' }
+            @{ Why = 'full mode, empty, is fine'; Raw = "proxy:`n  register:`n    macros: {}" }
+            @{ Why = 'full mode, null, is fine'; Raw = "proxy:`n  register:`n    macros: null" }
+            @{ Why = 'remote mode without proxy.register, only null entries, is fine'; Remote = $true; Yaml = '"{$A}": null' }
+        ) {
+            $f = Join-Path $TestDrive 'register-macros-off.yaml'
+            Set-Content -Path $f -Value $(if ($Raw) { $Raw } else { "proxy:`n  register:`n    macros:`n      $Yaml" })
+            $r = Invoke-Helm $(if ($Remote) { $RmOn } else { @() }) 't' @('-f', $f)
+            if ($Fail) {
+                $r.ExitCode | Should -Not -Be 0
+                $r.Text | Should -Match 'proxy\.register\.macros is set, but only the register Job sets those macros, on the cluster''s host k8s-<clusterName>, and it runs only with proxy\.enabled and proxy\.register\.enabled \(remote mode\).+In full mode \(or without proxy\.register\) the chart doesn''t manage the cluster''s host: set the macros on it yourself.+README, Kubernetes monitoring'
+            } else {
+                $r.ExitCode | Should -Be 0 -Because $r.Text
+                $r.Text | Should -Not -Match 'ZBX_MACROS'
+            }
+        }
+
+        It 'sets {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = .* with hideDiscoveredNodes (<Why>)' -ForEach @(
+            @{ Why = 'auto, node agents to the proxy'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk'); On = $true }
+            @{ Why = 'auto, no node agents'; Set = @(); On = $false }
+            @{ Why = 'false, node agents to the proxy'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk', 'proxy.register.hideDiscoveredNodes=false'); On = $false }
+            @{ Why = 'true, no node agents'; Set = @('proxy.register.hideDiscoveredNodes=true'); On = $true }
+            @{ Why = 'unset (--reuse-values from 0.2.x), node agents to the proxy'; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk', 'proxy.register.hideDiscoveredNodes=null'); On = $true }
+        ) {
+            $r = Get-Rendered ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true') + $Set)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $env = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env
+            if ($On) {
+                $l = $env['ZBX_MACROS'] -split "`t"
+                $l[0] | Should -Be 'default'
+                $l[1] | Should -Be '"{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}"'
+                $l[2] | Should -Be '".*"'
+                $l[3] | Should -Match '^"Set by the zabbix Helm chart''s proxy register Job \(proxy\.register\.hideDiscoveredNodes\)'
+            } else {
+                $env.Contains('ZBX_MACROS') | Should -BeFalse
+            }
+        }
+
+        It 'lets an entry in proxy.register.macros win over hideDiscoveredNodes' {
+            $f = Join-Path $TestDrive 'register-macros-node.yaml'
+            Set-Content -Path $f -Value @'
+proxy:
+  register:
+    macros:
+      "{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}": "^n1$"
+'@
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true', 'proxy.register.hideDiscoveredNodes=true')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env['ZBX_MACROS'] |
+                Should -Be ("text`t" + '"{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}"' + "`t" + '"^n1$"' + "`t")
+        }
+
+        It 'takes a null entry in proxy.register.macros as no entry (a later -f can drop one), and accepts every context spelling Zabbix does' {
+            $f = Join-Path $TestDrive 'register-macros-null.yaml'
+            Set-Content -Path $f -Value @'
+proxy:
+  register:
+    macros:
+      "{$A.DROPPED}": null
+      "{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}": null
+      "{$B:\"x\\\"y\"}": q
+      "{$C:abc}": q
+      "{$D: \"q\" }": q
+      "{$E:regex:\"^a\"}": q
+      "{$F:regex:^b}": q
+      "{$G:a\"b}": q
+      "{$H:\"a\\b\"}": q
+'@
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true', 'proxy.register.hideDiscoveredNodes=true')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $l = (Get-ContainerSpec (Get-Manifest $r.Docs 'Job' 't-zabbix-proxy-register') 'register').Env['ZBX_MACROS'] -split "`n"
+            @($l | ForEach-Object { ($_ -split "`t")[1] }) | Should -Be @(
+                '"{$B:\"x\\\"y\"}"', '"{$C:abc}"', '"{$D: \"q\" }"', '"{$E:regex:\"^a\"}"', '"{$F:regex:^b}"', '"{$G:a\"b}"', '"{$H:\"a\\b\"}"',
+                '"{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}"')
+            # The null entry for the node filter is no entry: hideDiscoveredNodes sets it.
+            ($l[-1] -split "`t")[0] | Should -Be 'default'
+            # Only null entries: as without any.
+            Set-Content -Path $f -Value "proxy:`n  register:`n    macros:`n      `"{`$A}`": null"
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=false')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            # 2048 characters of two bytes each: within the limit (it counts characters).
+            Set-Content -Path $f -Value ("proxy:`n  register:`n    macros:`n      `"{`$A}`": `"" + ([string][char]0xE9 * 2048) + '"')
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true')) 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+        }
+
+        It 'checks hideDiscoveredNodes wherever it is set: <Why>' -ForEach @(
+            @{ Why = 'true in full mode fails'; Set = @('proxy.register.hideDiscoveredNodes=true'); Fail = 'proxy\.register\.hideDiscoveredNodes is true, but the register Job only manages the cluster''s host .+In full mode \(or without proxy\.register\) the chart doesn''t manage the cluster''s host: set \{\$KUBE\.LLD\.FILTER\.NODE\.NOT_MATCHES\} = \.\* on it yourself \(README, Kubernetes monitoring' }
+            @{ Why = 'true in full mode with kubernetesMonitoring fails'; Set = @('kubernetesMonitoring.enabled=true', 'proxy.register.hideDiscoveredNodes=true'); Fail = 'hideDiscoveredNodes is true, but' }
+            @{ Why = 'maybe in full mode fails'; Set = @('proxy.register.hideDiscoveredNodes=maybe'); Fail = 'proxy\.register\.hideDiscoveredNodes must be auto, true or false .+got string "maybe"' }
+            @{ Why = 'true in remote mode without proxy.register fails'; Remote = $true; Set = @('kubernetesMonitoring.enabled=true', 'proxy.register.hideDiscoveredNodes=true'); Fail = 'hideDiscoveredNodes is true, but' }
+            @{ Why = 'maybe in remote mode without proxy.register fails'; Remote = $true; Set = @('proxy.register.hideDiscoveredNodes=maybe'); Fail = 'must be auto, true or false' }
+            @{ Why = 'auto in full mode is fine'; Set = @('proxy.register.hideDiscoveredNodes=auto') }
+            @{ Why = 'false in full mode is fine'; Set = @('proxy.register.hideDiscoveredNodes=false') }
+            @{ Why = 'null in full mode is fine'; Set = @('proxy.register.hideDiscoveredNodes=null') }
+            @{ Why = 'false in remote mode without proxy.register is fine'; Remote = $true; Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24}', 'nodeAgent.psk.existingSecret=central-autoreg-psk', 'proxy.register.hideDiscoveredNodes=false') }
+            @{ Why = 'auto in remote mode without proxy.register is fine'; Remote = $true; Set = @('kubernetesMonitoring.enabled=true', 'proxy.register.hideDiscoveredNodes=auto') }
+        ) {
+            $r = Invoke-Helm ($(if ($Remote) { $RmOn } else { @() }) + $Set)
+            if ($Fail) {
+                $r.ExitCode | Should -Not -Be 0
+                $r.Text | Should -Match $Fail
+            } else {
+                $r.ExitCode | Should -Be 0 -Because $r.Text
+                $r.Text | Should -Not -Match 'ZBX_MACROS'
+            }
+        }
+
+        It 'refuses proxy.register.macros and hideDiscoveredNodes values the Job can''t set (<Why>)' -ForEach @(
+            @{ Yaml = '"{$lower.case}": x'; Why = 'proxy\.register\.macros "\{\$lower\.case\}" is not a Zabbix user macro name: \{\$NAME\} or \{\$NAME:"context"\}' }
+            @{ Yaml = '"{$A B}": x'; Why = 'is not a Zabbix user macro name' }
+            @{ Yaml = '"$A": x'; Why = 'is not a Zabbix user macro name' }
+            @{ Yaml = '"{$A:}": x'; Why = 'proxy\.register\.macros "\{\$A:\}" is not a Zabbix user macro name' }
+            @{ Yaml = '"{$A: }": x'; Why = 'is not a Zabbix user macro name' }
+            @{ Yaml = '"{$B:\"x\"y}": x'; Why = 'is not a Zabbix user macro name' }
+            @{ Yaml = '"{$B:\"x}": x'; Why = 'is not a Zabbix user macro name' }
+            @{ Yaml = '"{$B:\"x\\\\\"}": x'; Why = 'is not a Zabbix user macro name' }
+            @{ Yaml = '"{$B:a}b}": x'; Why = 'is not a Zabbix user macro name' }
+            @{ Yaml = '"{$B:regex:\"x\" y}": x'; Why = 'is not a Zabbix user macro name' }
+            @{ Yaml = '"{$KUBE.API.TOKEN}": x'; Why = 'proxy\.register\.macros "\{\$KUBE\.API\.TOKEN\}": the register Job sets \{\$KUBE\.API\.URL\}, \{\$KUBE\.API\.TOKEN\} and \{\$HTTP\.TLS\.VERIFY:"Kubernetes Cluster"\} on the cluster''s host itself' }
+            @{ Yaml = '"{$KUBE.API.URL}": x'; Why = 'the register Job sets \{\$KUBE\.API\.URL\}' }
+            @{ Yaml = '"{$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"}": peer'; Why = 'the register Job sets \{\$KUBE\.API\.URL\}' }
+            @{ Yaml = '"{$HTTP.TLS.VERIFY:Kubernetes Cluster}": peer'; Why = 'the register Job sets \{\$KUBE\.API\.URL\}' }
+            @{ Yaml = '"{$K8S.REGISTER.MACROS}": x'; Why = 'that is the register Job''s record of the macros it set' }
+            @{ Yaml = '"{$HTTP.TLS.VERIFY: \"Kubernetes Cluster\" }": peer'; Why = 'the register Job sets \{\$KUBE\.API\.URL\}' }
+            @{ Yaml = '"{$HTTP.TLS.VERIFY:  \"Kubernetes Cluster\"}": peer'; Why = 'proxy\.register\.macros "\{\$HTTP\.TLS\.VERIFY:  \\"Kubernetes Cluster\\"\}": the register Job sets' }
+            @{ Yaml = '"{$X:a}": 1' + "`n      " + '"{$X:\"a\"}": 2'; Why = 'proxy\.register\.macros "\{\$X:a\}" and "\{\$X:\\"a\\"\}" are the same macro to Zabbix' }
+            @{ Yaml = '"{$X: \"a\" }": 1' + "`n      " + '"{$X:\"a\"}": 2'; Why = 'are the same macro to Zabbix' }
+            @{ Yaml = '"{$X:regex:^a}": 1' + "`n      " + '"{$X: regex: \"^a\" }": 2'; Why = 'are the same macro to Zabbix' }
+            @{ Yaml = '"{$X:a\"b}": 1' + "`n      " + '"{$X:\"a\\\"b\"}": 2'; Why = 'are the same macro to Zabbix' }
+            @{ Yaml = '"{$A}": 1.10'; Why = 'proxy\.register\.macros "\{\$A\}": quote the value \("1\.10", not 1\.10\): YAML reads it as a number, and unquoted only whole numbers below 2\^53 are taken, written as plain integers \(1\.0, 1e3, 0x1F and 0123 become 1, 1000, 31 and 83\); a fraction or a bigger number is refused\. Quote anything whose spelling matters' }
+            @{ Yaml = '"{$A}": { value: 1.5 }'; Why = 'quote the value' }
+            @{ Yaml = '"{$A}": 1e21'; Why = 'quote the value' }
+            @{ Yaml = '"{$A}": 1e-7'; Why = 'quote the value' }
+            @{ Yaml = '"{$A}": 12345678901234567890'; Why = 'quote the value' }
+            @{ Yaml = '"{$A}": 9007199254740993'; Why = 'quote the value' }
+            @{ Yaml = '"{$A}": true'; Why = 'proxy\.register\.macros "\{\$A\}": the value must be a string \(quote it: "true"\), a number, or a map \{ value, type, description \}.+got bool' }
+            @{ Yaml = '"{$A}": [x]'; Why = 'the value must be a string .+got slice' }
+            @{ Yaml = '"{$A}": { value: [x] }'; Why = 'the value must be a string .+got slice' }
+            @{ Yaml = '"{$A}": { type: secret, value: x, secretName: s, key: k }'; Why = 'type secret takes its value from a Secret \(secretName and key\), never inline: remove value' }
+            @{ Yaml = '"{$A}": { type: secret, key: k }'; Why = 'type secret needs secretName, the name of a Secret in the release namespace' }
+            @{ Yaml = '"{$A}": { type: secret, secretName: Bad_Name, key: k }'; Why = 'type secret needs secretName' }
+            @{ Yaml = '"{$A}": { type: secret, secretName: s }'; Why = 'type secret needs key, the Secret''s key that holds the value' }
+            @{ Yaml = '"{$A}": { value: x, secretName: s, key: k }'; Why = 'secretName and key are for type secret \(set type: secret\), not text' }
+            @{ Yaml = '"{$A}": { type: vault, value: x }'; Why = 'type must be text or secret, got "vault"' }
+            @{ Yaml = '"{$A}": { value: x, other: y }'; Why = 'unknown key "other"' }
+            @{ Yaml = '"{$A}": { description: d }'; Why = 'type text needs a value' }
+            @{ Yaml = '"{$A}": { value: x, description: 5 }'; Why = 'description must be a string' }
+            @{ Yaml = ('"{$A}": { value: x, description: "' + ('d' * 2049) + '" }'); Why = 'proxy\.register\.macros "\{\$A\}": the description is 2049 characters long: at most 2048 here' }
+            @{ Yaml = ('"{$A}": { value: x, description: "' + ([string][char]0xE9 * 2049) + '" }'); Why = 'the description is 2049 characters long: at most 2048 here' }
+            @{ Yaml = ((1..25 | ForEach-Object { '"{$M' + $_.ToString('00') + '}": { value: "' + ('v' * 2048) + '", description: "' + ('d' * 2048) + '" }' }) -join "`n      "); Set = @('proxy.register.hideDiscoveredNodes=false'); Why = 'proxy\.register\.macros: together the macros come to 102899 bytes for the register Job \(names, values and descriptions, JSON-encoded\): at most 100000, as the Job gets them in one environment variable and Linux allows at most 128 KiB in one' }
+            @{ Yaml = ('"{$A}": "' + ('x' * 2049) + '"'); Why = 'the value is 2049 characters long: Zabbix allows at most 2048' }
+            @{ Yaml = ('"{$A}": "' + ([string][char]0xE9 * 2049) + '"'); Why = 'the value is 2049 characters long: Zabbix allows at most 2048' }
+            @{ Yaml = ((1..31 | ForEach-Object { "`"{`$M$_}`": x" }) -join "`n      "); Why = 'proxy\.register\.macros has 31 macros: at most 30' }
+            @{ Yaml = '"{$A}": x'; Set = @('kubernetesMonitoring.enabled=false'); Why = 'proxy\.register\.macros: the register Job sets them on the cluster''s host k8s-<clusterName>, which it only manages with kubernetesMonitoring\.enabled' }
+            @{ Raw = "proxy:`n  register:`n    macros: [x]"; Why = 'proxy\.register\.macros must be a map of macro name -> value' }
+            @{ Raw = "proxy:`n  register:`n    hideDiscoveredNodes: `"true`""; Why = 'proxy\.register\.hideDiscoveredNodes must be auto, true or false \(true and false as booleans, not strings\), got string "true"' }
+            @{ Raw = "proxy:`n  register:`n    hideDiscoveredNodes: yes-please"; Why = 'hideDiscoveredNodes must be auto, true or false .+got string "yes-please"' }
+            @{ Raw = "proxy:`n  register:`n    hideDiscoveredNodes: 1"; Why = 'hideDiscoveredNodes must be auto, true or false .+got float64 1' }
+            @{ Raw = "proxy:`n  register:`n    hideDiscoveredNodes: true"; Set = @('kubernetesMonitoring.enabled=false'); Why = 'proxy\.register\.hideDiscoveredNodes is true, but the register Job only manages the cluster''s host k8s-<clusterName> with proxy\.enabled, proxy\.register\.enabled and kubernetesMonitoring\.enabled' }
+        ) {
+            $f = Join-Path $TestDrive 'register-macros-bad.yaml'
+            $text = if ($Raw) { $Raw } else { "proxy:`n  register:`n    macros:`n      $Yaml" }
+            Set-Content -Path $f -Value $text
+            $r = Invoke-Helm ($RmOn + $RmApi + @('proxy.register.enabled=true', 'kubernetesMonitoring.enabled=true') + @($Set | Where-Object { $_ })) 't' @('-f', $f)
             $r.ExitCode | Should -Not -Be 0
             $r.Text | Should -Match $Why
         }
