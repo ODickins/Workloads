@@ -1806,9 +1806,10 @@ php-saml toolkit), passed as JSON in `ZBX_SSO_SETTINGS`. The frontend uses `base
 `idp.certFingerprint`, `idp.certFingerprintAlgorithm`, `idp.x509certMulti` and some `security`
 options (`signatureAlgorithm`, `digestAlgorithm`, `requestedAuthnContext`, `wantXMLValidation`,
 ...). The image's `zabbix.conf.php` replaces every `'` in the variable with `"` before it decodes
-the JSON, which would break a value that contains `'`; the chart writes `'` as `'`, which
-decodes to the same character, so any string is safe. The value is read from the environment at
-run time, never written into a PHP file.
+the JSON, which would break a value that contains `'`; the chart writes `'` as `\u0027`, which
+decodes to the same character, so any string is safe. It writes `$` as `\u0024` too, as
+Kubernetes expands `$(VAR)` (and `$$`) in environment values. The value is read from the
+environment at run time, never written into a PHP file.
 
 **Behind a TLS-terminating Ingress or gateway** the pod sees plain HTTP on port 8080, and the
 library builds the Assertion Consumer Service (ACS) and logout URLs it sends to the IdP, and
@@ -1826,13 +1827,17 @@ refuses the responses, or the browser posts them to the wrong place. Either:
 
 The render fails when `web.saml.enabled` lacks `idpCertSecret.name`, when a Secret or key name
 is not valid, when `settings` is not a map, or when `web.extraEnv` sets one of the variables the
-chart sets (`ZBX_CERT_STORAGE`, `ZBX_SSO_*`).
+chart sets (`ZBX_CERT_STORAGE`, `ZBX_SSO_*`). An empty or missing key (`idpCertSecret.key`,
+`spSecret.keyKey`, `spSecret.certKey`) is the default: `idp.crt`, `sp.key`, `sp.crt`.
 
 ### 3. Install, then set up SAML in the UI
 
 On `helm install` or `helm upgrade` (with cluster access) the render fails if a Secret named in
-`web.saml` doesn't exist or lacks the key: the pods would not start. Then, signed in as a Super
-admin:
+`web.saml` doesn't exist or lacks the key: the pods would not start. There is no value to skip
+this check: a Secret created in the same release or by an operator (cert-manager, External
+Secrets, ...) has to exist first. Create it before, or install with
+`web.saml.enabled: false` and turn SAML on with an upgrade once the Secret is there. Then,
+signed in as a Super admin:
 
 1. Users > Authentication > SAML settings: enable SAML authentication; fill in the IdP entity
    ID, SSO service URL, (SLO service URL), username attribute and SP entity ID; tick the signing
@@ -1882,7 +1887,10 @@ Only the volume types the "restricted" Pod Security Standard allows are accepted
 the same rule as `templates.folder.volume`), one source per volume. The render fails on a name
 of one of the chart's own volumes (`etc-zabbix`, `saml-certs`, ...), a mount of a volume that is
 not in `web.extraVolumes`, a mount path the chart uses itself (`/etc/zabbix`, `/tmp`,
-`/etc/zabbix/web/certs`, ...), and with `web.saml` a path inside `/etc/zabbix/web/certs`.
+`/etc/zabbix/web/certs`, ...) or a directory above one (`/`, `/etc`, `/etc/zabbix/web`, ...:
+the volume would hide the chart's files, e.g. `zabbix.conf.php`), a mount path used twice, and
+with `web.saml` a path inside `/etc/zabbix/web/certs`. A path below one of the chart's own
+mounts (e.g. `/etc/zabbix/web/custom`) is a nested mount and allowed.
 
 ## Admin password
 

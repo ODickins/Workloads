@@ -5041,8 +5041,8 @@ Describe 'Chart' {
             (Get-Web $r).spec.template.spec.securityContext.fsGroup | Should -Be '1995'
         }
 
-        It 'passes web.saml.settings as JSON that survives the frontend''s quote replacement' {
-            $org = 'O''Brien "Q" \ back\slash é ü 日本 <x>&'
+        It 'passes web.saml.settings as JSON that survives the frontend''s quote replacement and Kubernetes'' $(VAR) expansion' {
+            $org = 'O''Brien "Q" \ back\slash é ü 日本 <x>& a$$b $(HOME) $' + [char]0x2028 + 'x ' + [char]::ConvertFromUtf32(0x1F600)
             $settings = [ordered]@{ baseurl = 'https://zabbix.example.com'; use_proxy_headers = $true; strict = $false
                 organization = @{ 'en-US' = @{ name = $org; displayname = 'x'; url = 'https://e.example' } }
                 security = @{ requestedAuthnContext = @('urn:a', 'urn:b') } }
@@ -5050,6 +5050,11 @@ Describe 'Chart' {
             $r.ExitCode | Should -Be 0 -Because $r.Text
             $json = (Get-ContainerSpec (Get-Web $r) 'web').Env['ZBX_SSO_SETTINGS']
             $json | Should -Not -Match "'"
+            # Kubernetes expands $(VAR) in env values and turns $$ into $: with no "$" left in the
+            # value, its expansion changes nothing.
+            $json | Should -Not -Match '\$'
+            $expanded = [regex]::Replace($json, '\$\$|\$\(([A-Za-z_][A-Za-z0-9_]*)\)', { param($m) if ($m.Value -eq '$$') { '$' } else { 'EXPANDED' } })
+            $expanded | Should -BeExactly $json
             # zabbix.conf.php of the image: json_decode(str_replace("'", '"', $value), true).
             $d = $json.Replace("'", '"') | ConvertFrom-Json -AsHashtable
             $d.baseurl | Should -Be 'https://zabbix.example.com'
@@ -5111,9 +5116,10 @@ Describe 'Chart' {
         It 'refuses broken values: <Why>' -ForEach @(
             @{ Why = 'no IdP Secret'; Set = @('web.saml.enabled=true'); Match = 'needs web\.saml\.idpCertSecret\.name' }
             @{ Why = 'bad Secret name'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=Bad_Name'); Match = 'idpCertSecret\.name must be a Secret name' }
-            @{ Why = 'empty key'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.idpCertSecret.key='); Match = 'idpCertSecret\.key must be a key' }
+            @{ Why = 'bad key'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.idpCertSecret.key=a/b'); Match = 'idpCertSecret\.key must be a key' }
             @{ Why = 'SP key = SP cert'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.spSecret.name=b', 'web.saml.spSecret.certKey=sp.key'); Match = 'keyKey and certKey must be different' }
-            @{ Why = 'empty SP key'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.spSecret.name=b', 'web.saml.spSecret.keyKey='); Match = 'spSecret\.keyKey must be a key' }
+            @{ Why = 'bad SP key'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.spSecret.name=b', 'web.saml.spSecret.keyKey=a/b'); Match = 'spSecret\.keyKey must be a key' }
+            @{ Why = 'SP key = SP cert by default'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.spSecret.name=b', 'web.saml.spSecret.keyKey=', 'web.saml.spSecret.certKey=sp.key'); Match = 'keyKey and certKey must be different' }
             @{ Why = 'settings a string'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.settings=x'); Match = 'web\.saml\.settings must be a map' }
             @{ Why = 'settings a list'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.settings={a,b}'); Match = 'web\.saml\.settings must be a map' }
             @{ Why = 'web.saml a string'; Set = @('web.saml=x'); Match = 'web\.saml must be a map' }
@@ -5128,6 +5134,12 @@ Describe 'Chart' {
             @{ Why = 'a name twice'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumes[1].name=h', 'web.extraVolumes[1].emptyDir.medium=Memory'); Match = 'the name "h" is used twice' }
             @{ Why = 'a volume name with capitals'; Set = @('web.extraVolumes[0].name=Big', 'web.extraVolumes[0].emptyDir.medium=Memory'); Match = 'must be a volume name' }
             @{ Why = 'a chart mount path'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/etc/zabbix/'); Match = 'mountPath /etc/zabbix is taken' }
+            @{ Why = 'a directory above a chart mount path (/etc/zabbix/web hides zabbix.conf.php)'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/etc/zabbix/web'); Match = 'mountPath /etc/zabbix/web is taken: it is or contains /etc/zabbix/web/certs' }
+            @{ Why = 'a directory above a chart mount path, uncleaned'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=//etc/./zabbix/web/../'); Match = 'mountPath /etc/zabbix is taken: it is or contains /etc/zabbix' }
+            @{ Why = '/etc'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/etc'); Match = 'mountPath /etc is taken: it is or contains /etc/nginx' }
+            @{ Why = '/'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/'); Match = 'mountPath / is taken: it is or contains /run/zabbix-db' }
+            @{ Why = 'a directory above the database TLS mounts'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/run/secrets'); Match = 'mountPath /run/secrets is taken: it is or contains /run/secrets/zabbix-db-ca' }
+            @{ Why = 'a mount path twice'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/opt/x', 'web.extraVolumeMounts[1].name=h', 'web.extraVolumeMounts[1].mountPath=/opt/x/'); Match = 'the mountPath /opt/x is used twice' }
             @{ Why = 'the SAML mount path'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/etc/zabbix/web/certs'); Match = 'mountPath /etc/zabbix/web/certs is taken' }
             @{ Why = 'inside the SAML volume'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/etc/zabbix/web/certs/x'); Match = 'inside web\.saml''s read-only certificate volume' }
             @{ Why = 'a relative mount path'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=x'); Match = 'mountPath must be an absolute path' }
@@ -5138,6 +5150,46 @@ Describe 'Chart' {
             $r = if ($String) { Invoke-Helm @() 't' @('--set-string', 'web.saml.enabled=true') } else { Get-Rendered $Set }
             $r.ExitCode | Should -Not -Be 0
             $r.Text | Should -Match $Match
+        }
+
+        It 'renders Secret names YAML would read as other types as strings: <Name>' -ForEach @(
+            @{ Name = 'null' }, @{ Name = 'true' }, @{ Name = '123' }, @{ Name = '1e3' }
+        ) {
+            $r = Invoke-Helm @('web.saml.enabled=true') 't' @('--set-string', "web.saml.idpCertSecret.name=$Name,web.saml.spSecret.name=$Name")
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $v = Get-WebVolume $r 'saml-certs'
+            foreach ($src in $v.projected.sources) {
+                $src.secret.name | Should -BeOfType [string]
+                $src.secret.name | Should -BeExactly $Name
+            }
+            # Quoted: a YAML reader takes it as a string, not null, a boolean or a number.
+            ([regex]::Matches($r.Text, "(?m)^ +name: `"$([regex]::Escape($Name))`"$")).Count | Should -Be 2
+        }
+
+        It 'reads the default keys when web.saml''s key names are null or empty (helm upgrade --reuse-values)' {
+            $f = Join-Path $TestDrive 'null-keys.yaml'
+            [IO.File]::WriteAllText($f, "web:`n  saml:`n    enabled: true`n    idpCertSecret: { name: a, key: null }`n    spSecret: { name: b, keyKey: null, certKey: null }`n")
+            foreach ($r in @((Invoke-Helm @() 't' @('-f', $f)),
+                    (Get-Rendered @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.idpCertSecret.key=', 'web.saml.spSecret.name=b', 'web.saml.spSecret.keyKey=', 'web.saml.spSecret.certKey=')))) {
+                $r.ExitCode | Should -Be 0 -Because $r.Text
+                $v = Get-WebVolume $r 'saml-certs'
+                (@($v.projected.sources | ForEach-Object { $_.secret.items } | ForEach-Object { "$($_.key)=$($_.path)" })) -join ' ' | Should -Be 'idp.crt=idp.crt sp.key=sp.key sp.crt=sp.crt'
+            }
+            # The checksum looks the same keys up.
+            $c = Get-WithValues @{ zzTestOnlyLookups = @{ 'v1/ConfigMap/default/kube-root-ca.crt' = @{ data = @{ 'ca.crt' = 'x' } }
+                    'v1/Secret/default/a' = @{ data = @{ 'idp.crt' = 'SURQ' } }; 'v1/Secret/default/b' = @{ data = @{ 'sp.key' = 'SURQ'; 'sp.crt' = 'SURQ' } } } } @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.idpCertSecret.key=', 'web.saml.spSecret.name=b', 'web.saml.spSecret.keyKey=', 'web.saml.spSecret.certKey=')
+            $c.ExitCode | Should -Be 0 -Because $c.Text
+            Get-SamlSum $c | Should -Match '^[0-9a-f]{64}$'
+        }
+
+        It 'allows extra mount paths outside or below the chart''s own: <Path>' -ForEach @(
+            @{ Path = '/opt/x' }, @{ Path = '/usr/share/zabbix/custom' }, @{ Path = '/etc/zabbix/web/foo' }, @{ Path = '/etc/zabbix/web/certsx' }, @{ Path = '/etc/nginxx' }
+        ) {
+            foreach ($set in @(@(), $SamlOn)) {
+                $r = Get-Rendered ($set + @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', "web.extraVolumeMounts[0].mountPath=$Path", 'web.extraVolumeMounts[1].name=h', 'web.extraVolumeMounts[1].mountPath=/srv/other'))
+                $r.ExitCode | Should -Be 0 -Because $r.Text
+                @((Get-ContainerSpec (Get-Web $r) 'web').Container.volumeMounts | Where-Object { $_.name -eq 'h' } | ForEach-Object { $_.mountPath }) | Should -Be @($Path, '/srv/other')
+            }
         }
 
         It 'renders values from earlier chart versions (helm upgrade --reuse-values): no web.saml, extraVolumes or extraVolumeMounts' {

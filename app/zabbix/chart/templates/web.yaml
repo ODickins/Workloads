@@ -85,9 +85,10 @@ spec:
             {{- end }}
             {{- with .Values.web.saml.settings }}
             # The frontend reads it with every "'" replaced by '"' before decoding: the chart
-            # writes "'" as \u0027, which decodes to the same character.
+            # writes "'" as \u0027, which decodes to the same character. "$" as \u0024 as well:
+            # Kubernetes expands $(VAR) in env values (and $$ to $).
             - name: ZBX_SSO_SETTINGS
-              value: {{ toJson . | replace "'" "\\u0027" | toJson }}
+              value: {{ toJson . | replace "'" "\\u0027" | replace "$" "\\u0024" | toJson }}
             {{- end }}
             {{- end }}
             {{- with .Values.web.extraEnv }}
@@ -224,24 +225,24 @@ spec:
                 path: password
         {{- end }}
         {{- if $saml }}
+        {{- $samlKeys := include "zabbix.web.samlKeys" . | fromJson }}
         # web.saml's certificates. 0440: readable by the pod's fsGroup.
         - name: saml-certs
           projected:
             defaultMode: 0440
             sources:
               - secret:
-                  name: {{ .Values.web.saml.idpCertSecret.name }}
+                  name: {{ .Values.web.saml.idpCertSecret.name | toString | quote }}
                   items:
-                    - key: {{ .Values.web.saml.idpCertSecret.key | quote }}
+                    - key: {{ $samlKeys.idp | quote }}
                       path: idp.crt
               {{- if $samlSp }}
-              {{- $sp := .Values.web.saml.spSecret }}
               - secret:
-                  name: {{ $samlSp }}
+                  name: {{ $samlSp | toString | quote }}
                   items:
-                    - key: {{ $sp.keyKey | quote }}
+                    - key: {{ $samlKeys.spKey | quote }}
                       path: sp.key
-                    - key: {{ $sp.certKey | quote }}
+                    - key: {{ $samlKeys.spCert | quote }}
                       path: sp.crt
               {{- end }}
         {{- end }}

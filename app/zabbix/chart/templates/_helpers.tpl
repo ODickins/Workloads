@@ -1520,15 +1520,33 @@ zabbix-api.sh: |
 {{- if and .Values.web.enabled (kindIs "map" $saml) (eq (toString (get $saml "enabled")) "true") }}true{{ end }}
 {{- end }}
 
+{{/* The keys web.saml reads from its Secrets, as JSON {idp, spKey, spCert}: idpCertSecret.key,
+     spSecret.keyKey and spSecret.certKey, each with values.yaml's default (idp.crt, sp.key,
+     sp.crt) when it is missing, null or empty (values of an earlier chart version,
+     --reuse-values). Call with $. */}}
+{{- define "zabbix.web.samlKeys" -}}
+{{- $saml := .Values.web.saml | default dict }}
+{{- $keys := dict }}
+{{- range $f := list (list "idp" "idpCertSecret" "key" "idp.crt") (list "spKey" "spSecret" "keyKey" "sp.key") (list "spCert" "spSecret" "certKey" "sp.crt") }}
+{{- $m := get $saml (index $f 1) }}
+{{- $v := "" }}
+{{- if kindIs "map" $m }}{{ $v = get $m (index $f 2) }}{{ end }}
+{{- if or (kindIs "invalid" $v) (eq (toString $v) "") }}{{ $v = index $f 3 }}{{ end }}
+{{- $_ := set $keys (index $f 0) (toString $v) }}
+{{- end }}
+{{- toJson $keys }}
+{{- end }}
+
 {{/* The files of web.saml's certificate volume, as a JSON list of {secret, key, path}: idp.crt,
      and sp.key and sp.crt with web.saml.spSecret. Call with $. */}}
 {{- define "zabbix.web.samlFiles" -}}
 {{- $saml := .Values.web.saml }}
-{{- $files := list (dict "secret" $saml.idpCertSecret.name "key" $saml.idpCertSecret.key "path" "idp.crt") }}
+{{- $keys := include "zabbix.web.samlKeys" . | fromJson }}
+{{- $files := list (dict "secret" (toString $saml.idpCertSecret.name) "key" $keys.idp "path" "idp.crt") }}
 {{- $sp := $saml.spSecret | default dict }}
 {{- if $sp.name }}
-{{- $files = append $files (dict "secret" $sp.name "key" $sp.keyKey "path" "sp.key") }}
-{{- $files = append $files (dict "secret" $sp.name "key" $sp.certKey "path" "sp.crt") }}
+{{- $files = append $files (dict "secret" (toString $sp.name) "key" $keys.spKey "path" "sp.key") }}
+{{- $files = append $files (dict "secret" (toString $sp.name) "key" $keys.spCert "path" "sp.crt") }}
 {{- end }}
 {{- toJson $files }}
 {{- end }}
@@ -1572,18 +1590,18 @@ zabbix-api.sh: |
 {{- $name := toString (get $idp "name" | default "") }}
 {{- if not $name }}{{ fail "web.saml.enabled needs web.saml.idpCertSecret.name: the Secret with the IdP's certificate (PEM), e.g. kubectl create secret generic zabbix-saml --from-file=idp.crt=idp.pem" }}{{ end }}
 {{- if not (regexMatch $nameRe $name) }}{{ fail (printf "web.saml.idpCertSecret.name must be a Secret name (lowercase letters, digits, \"-\", \".\"), got %q" $name) }}{{ end }}
-{{- $key := toString (get $idp "key" | default "") }}
+{{- $keys := include "zabbix.web.samlKeys" . | fromJson }}
+{{- $key := $keys.idp }}
 {{- if not (regexMatch $keyRe $key) }}{{ fail (printf "web.saml.idpCertSecret.key must be a key of the Secret (letters, digits, \"-\", \"_\", \".\"), got %q" $key) }}{{ end }}
 {{- $sp := index $saml "spSecret" }}
 {{- if not (or (kindIs "invalid" $sp) (kindIs "map" $sp)) }}{{ fail "web.saml.spSecret must be a map: { name: <Secret>, keyKey: sp.key, certKey: sp.crt } (name \"\" = none)" }}{{ end }}
 {{- $spName := toString (get ($sp | default dict) "name" | default "") }}
 {{- if $spName }}
 {{- if not (regexMatch $nameRe $spName) }}{{ fail (printf "web.saml.spSecret.name must be a Secret name (lowercase letters, digits, \"-\", \".\"), got %q" $spName) }}{{ end }}
-{{- range $k := list "keyKey" "certKey" }}
-{{- $v := toString (get $sp $k | default "") }}
+{{- range $k, $v := dict "keyKey" $keys.spKey "certKey" $keys.spCert }}
 {{- if not (regexMatch $keyRe $v) }}{{ fail (printf "web.saml.spSecret.%s must be a key of the Secret (letters, digits, \"-\", \"_\", \".\"), got %q" $k $v) }}{{ end }}
 {{- end }}
-{{- if eq (toString $sp.keyKey) (toString $sp.certKey) }}{{ fail "web.saml.spSecret.keyKey and certKey must be different keys: the SP's private key and its certificate" }}{{ end }}
+{{- if eq $keys.spKey $keys.spCert }}{{ fail "web.saml.spSecret.keyKey and certKey must be different keys: the SP's private key and its certificate" }}{{ end }}
 {{- end }}
 {{- $settings := index $saml "settings" }}
 {{- if not (or (kindIs "invalid" $settings) (kindIs "map" $settings)) }}{{ fail (printf "web.saml.settings must be a map of the SAML library's settings (see values.yaml), e.g. { baseurl: \"https://zabbix.example.com\" }, got %s" (kindOf $settings)) }}{{ end }}
@@ -1612,6 +1630,7 @@ zabbix-api.sh: |
 {{- end }}
 {{- $mounts := $w.extraVolumeMounts }}
 {{- if not (or (kindIs "invalid" $mounts) (kindIs "slice" $mounts)) }}{{ fail "web.extraVolumeMounts must be a list of volume mounts, e.g. [{ name: branding, mountPath: /usr/share/zabbix/local/conf, readOnly: true }]" }}{{ end }}
+{{- $mountPaths := list }}
 {{- range $i, $m := $mounts | default list }}
 {{- if not (kindIs "map" $m) }}{{ fail (printf "web.extraVolumeMounts[%d] must be a volume mount, e.g. { name: branding, mountPath: /usr/share/zabbix/local/conf, readOnly: true }" $i) }}{{ end }}
 {{- $n := toString (get $m "name" | default "") }}
@@ -1619,7 +1638,15 @@ zabbix-api.sh: |
 {{- $p := toString (get $m "mountPath" | default "") }}
 {{- if not (hasPrefix "/" $p) }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath must be an absolute path, got %q" $i $p) }}{{ end }}
 {{- $p = clean $p }}
-{{- if has $p $ownPaths }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath %s is taken: the web container's own mounts are %s" $i $p (join ", " $ownPaths)) }}{{ end }}
+{{- /* Not one of the chart's own mount paths, nor a directory above one (/, /etc, /etc/zabbix/web,
+       ...): mounted there, the volume would hide what the chart's mount provides (e.g.
+       /etc/zabbix/web hides zabbix.conf.php in etc-zabbix). Below one is fine (a nested mount),
+       except inside web.saml's read-only volume. */}}
+{{- range $o := $ownPaths }}
+{{- if or (eq $p "/") (eq $p $o) (hasPrefix (printf "%s/" $p) $o) }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath %s is taken: it is or contains %s; the web container's own mounts are %s" $i $p $o (join ", " $ownPaths)) }}{{ end }}
+{{- end }}
+{{- if has $p $mountPaths }}{{ fail (printf "web.extraVolumeMounts: the mountPath %s is used twice" $p) }}{{ end }}
+{{- $mountPaths = append $mountPaths $p }}
 {{- if and $samlOn (hasPrefix "/etc/zabbix/web/certs/" $p) }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath %s is inside web.saml's read-only certificate volume (/etc/zabbix/web/certs)" $i $p) }}{{ end }}
 {{- end }}
 {{- end }}
