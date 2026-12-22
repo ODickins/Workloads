@@ -112,7 +112,7 @@ The same command does both:
 
 ```powershell
 helm upgrade --install ftp-server oci://ghcr.io/odickins/workloads/charts/ftp-server `
-  --version 0.2.1 -n ftp-server -f values.yaml
+  --version 0.2.2 -n ftp-server -f values.yaml
 ```
 
 The notes printed after install list the management commands. They also warn about risky
