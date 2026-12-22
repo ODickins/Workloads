@@ -232,7 +232,7 @@ The same command does both:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.2.1 -n zabbix -f values.yaml
+  --version 0.3.0 -n zabbix -f values.yaml
 ```
 
 The first start creates the schema in the empty database (about a minute). The web pod becomes
@@ -291,7 +291,7 @@ ingress:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.2.1 -n zabbix -f values.yaml
+  --version 0.3.0 -n zabbix -f values.yaml
 ```
 
 The database password is generated into the `zabbix-postgresql` Secret and kept across upgrades.
@@ -356,7 +356,7 @@ kubectl -n zabbix wait --for=delete pod -l app.kubernetes.io/instance=zabbix,app
   ```powershell
   kubectl -n zabbix scale statefulset zabbix-postgresql zabbix-server --replicas=0
   # ...wait as above...
-  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.2.1 -n zabbix -f values.yaml `
+  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.3.0 -n zabbix -f values.yaml `
     --set workload.kind=Deployment --set database.bundled.persistence.existingClaim=data-zabbix-postgresql-0
   ```
   Keep `existingClaim` set from then on. (For a Singleton, the claim must also be labelled for
@@ -472,7 +472,7 @@ nodeAgent:
 ```powershell
 kubectl label namespace zabbix pod-security.kubernetes.io/enforce=privileged --overwrite
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.2.1 -n zabbix -f values.yaml --timeout 15m
+  --version 0.3.0 -n zabbix -f values.yaml --timeout 15m
 ```
 
 ### Pod Security: a deliberate exception
@@ -2059,10 +2059,22 @@ notes warn about it.
 
 ## Upgrades
 
-- **0.2.0 → 0.2.1** refuses a `nodeAgent.nodeCidrs` entry whose address has bits set beyond
-  the prefix (e.g. `172.20.20.140/29`), naming the network address to use (`172.20.20.136/29`).
-  The API server refused such a NetworkPolicy at apply, after `helm template` had passed. No
-  upgrade impact: a value refused now could never be applied.
+- **0.2.0 → 0.3.0** adds `proxy.register.macros` and `proxy.register.hideDiscoveredNodes`
+  (remote mode; see [More macros on the cluster's host](#more-macros-on-the-clusters-host-proxyregistermacros-hidediscoverednodes)),
+  SAML certificates for the frontend (`web.saml`; see [SAML](#saml)) and `web.extraVolumes` /
+  `web.extraVolumeMounts`. Nothing changes unless you set them, with one exception: in remote
+  mode with `proxy.register`, `kubernetesMonitoring` and node agents reporting through the proxy,
+  `hideDiscoveredNodes` defaults to `auto`, so the next upgrade's register Job sets
+  `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` on `k8s-<clusterName>`. The "Node <name>" hosts the
+  template discovered (duplicates of the agents' hosts) are then no longer discovered, and Zabbix
+  removes them after the discovery rule's "Delete lost resources" period. Set
+  `proxy.register.hideDiscoveredNodes: false` to keep them. A macro of that name you set on the
+  host by hand is left as it is.
+
+  It also refuses a `nodeAgent.nodeCidrs` entry whose address has bits set beyond the prefix
+  (e.g. `172.20.20.140/29`), naming the network address to use (`172.20.20.136/29`). The API
+  server refused such a NetworkPolicy at apply, after `helm template` had passed, so a value
+  refused now could never have been applied.
 - **0.1.0 → 0.2.0** adds node agents (`nodeAgent`), remote mode (the proxy and
   `kubernetesMonitoring`) and the Zabbix templates (`kubernetesMonitoring.templates`,
   `templates.import`, `templates.link`, `templates.folder`; see [Templates](#templates)), all off
