@@ -950,6 +950,26 @@ does all of this):
 | `{$KUBE.API.URL}` | `https://kubernetes.default.svc` |
 | `{$KUBE.API.TOKEN}` | the token, type **Secret text** |
 | `{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}` | `none`: kube-state-metrics is plain HTTP, and the template refuses `http://` with verification on (this also leaves the API server's certificate unverified, as the template has no CA setting) |
+| `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` | `.*` **with `nodeAgent`** (see below) |
+
+**With `nodeAgent`, every node appears twice** unless you set that last macro: the template's
+"Node discovery" rule creates a host "Node <name>" per node (from its host prototype; its items
+read node-exporter on `:9100`, "not supported" without it), and the node agents create their own
+hosts by autoregistration. The rule's filter requires the node name **not** to match
+`{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` (default `CHANGE_IF_NEEDED`), so `.*` on the cluster's host
+stops it: no node hosts are discovered (the cluster-level node items, such as "Node count",
+stay). The chart never creates the cluster's host in full mode, so set the macro there yourself
+(Data collection > Hosts > the host > Macros), or with the API:
+
+```json
+{"jsonrpc":"2.0","method":"usermacro.create","id":1,
+ "params":{"hostid":"<the cluster host's id>","macro":"{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}","value":".*"}}
+```
+
+Node hosts discovered before are deleted by Zabbix once the rule no longer finds them, after
+the rule's "Delete lost resources" period (7 days for this rule), or delete them by hand. In
+remote mode `proxy.register.hideDiscoveredNodes` sets the macro
+([Registering on the central server](#registering-on-the-central-server)).
 
 **Prerequisites this chart doesn't install:** kube-state-metrics (any Service whose name ends in
 `kube-state-metrics` **after a prefix**, such as `monitoring-kube-state-metrics`: the template
@@ -1443,7 +1463,8 @@ Without API access from the remote cluster, set the central server up by hand:
 2. **Cluster host** (with `kubernetesMonitoring`): Data collection > Hosts > Create host: name
    `k8s-<clusterName>`, a host group, "Monitored by" **Proxy** = `proxy.hostname`, template
    "Kubernetes Cluster by HTTP", the three macros of
-   [Kubernetes monitoring](#kubernetes-monitoring).
+   [Kubernetes monitoring](#kubernetes-monitoring), and with `nodeAgent`
+   `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` (no duplicate node hosts, same section).
 3. **Node agents** (with `nodeAgent`): see below.
 
 Or let the chart do it: `proxy.register.enabled: true` with the central server's API URL and a
@@ -1478,12 +1499,75 @@ place:
   its three macros updated or created by name (other macros stay). The token macro is written on
   every run, so a rotated ServiceAccount token flows through with the next `helm upgrade`. Then
   the host's `templates.link` entries (`templates.link.k8s-<clusterName>`) are added, as in
-  [Your own templates](#your-own-templates-templatesimport-templateslink).
+  [Your own templates](#your-own-templates-templatesimport-templateslink), and the macros of
+  `proxy.register.macros` and `hideDiscoveredNodes` are set (below).
 
 Every check comes first (the PSK files, the proxy's owner, the ServiceAccount token, the
 template, the host), so a refused or failed check changes nothing on the central server. A
 failure after the first write (e.g. the API stops answering halfway) may leave part of the
 changes; the next run completes them.
+
+#### More macros on the cluster's host (proxy.register.macros, hideDiscoveredNodes)
+
+`proxy.register.macros` sets more user macros on `k8s-<clusterName>` (with
+`kubernetesMonitoring`), e.g. the template's filters and thresholds, or credentials of your own
+templates linked with `templates.link`. Macro name (quoted in YAML) -> value; a value is a string
+(a number is written as it reads; `true`/`false` must be quoted), or a map with `type` `text`
+(default) or `secret`, and an optional `description`:
+
+```yaml
+proxy:
+  register:
+    macros:
+      "{$KUBE.LLD.FILTER.NAMESPACE.NOT_MATCHES}": "^kube-"
+      "{$KUBE.NODE.NUMBER.THRESHOLD}": 5
+      "{$HTTP.TLS.VERIFY:\"My app\"}": { value: peer, description: "Set by Helm" }
+      "{$MY.APP.PASSWORD}": { type: secret, secretName: my-app-zabbix, key: password }
+```
+
+A `secret` macro (Zabbix "Secret text") takes its value from a key of a Secret in the release
+namespace, never from the values: the Job mounts that key as a file and sends it from there (it
+is not in the Job's arguments or environment, and the Job never logs any macro's value). The
+value must be one line (a trailing line break is dropped), at most 2048 characters. A missing
+Secret or key keeps the Job's pod from starting ([Troubleshooting the Jobs](#troubleshooting-the-jobs)).
+
+```powershell
+$pw = Read-Host 'my app password' -MaskInput
+kubectl -n zabbix create secret generic my-app-zabbix --from-literal=password=$pw
+```
+
+The render checks the entries: names `{$NAME}` or `{$NAME:"context"}` (also
+`{$NAME:regex:"..."}`; NAME of `A-Z`, `0-9`, `_` and `.`), types, a `secretName` and `key` for
+`secret` and no inline `value` there, at most 30 entries. The Job's own `{$KUBE.API.URL}`,
+`{$KUBE.API.TOKEN}` and `{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}` are refused (it sets them
+itself), and so is its record below.
+
+Each run creates or updates these macros by name, with their value, type and description (a
+description you leave out stays as it is on the host); the host's other macros are left alone.
+
+**Node hosts:** "Kubernetes Cluster by HTTP" discovers every node as a host "Node <name>" whose
+items read node-exporter on `:9100` (not installed by this chart), and the node agents register
+the same nodes as hosts of their own: each node appears twice. `proxy.register.hideDiscoveredNodes`
+sets `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` on the cluster's host, which the template's
+"Node discovery" filter applies to the node names, so it discovers none ([Kubernetes
+monitoring](#kubernetes-monitoring)). `auto` (default) = on when `nodeAgent.enabled` and the
+agents send to this proxy (`nodeAgent.serverActive` empty); `true` = always (needs
+`kubernetesMonitoring`); `false` = off. An entry for that macro in `proxy.register.macros` wins
+over it. Unlike an entry there, it never changes a macro of that name that it didn't set: one set
+by hand (or changed by hand since) is left as it is, with a log line.
+
+**What the Job set, and removing it:** the Job records the macros it set in the host macro
+`{$K8S.REGISTER.MACROS}` on the cluster's host (one entry per macro: its id and the first 16
+hex digits of the SHA-256 of its name and of its value as the API returns them; `-` for a secret
+value, which the API doesn't return). An entry removed from `proxy.register.macros` (or
+`hideDiscoveredNodes` turned off) deletes the macro on the next run **only if it is in that
+record and its name and value are unchanged** since the Job set it. A macro changed by hand is
+left and dropped from the record ("changed by hand since this Job set it"); a **secret** macro is
+always left and dropped (its value can't be read back to check it), with a note to delete it by
+hand if nothing needs it. A macro the Job didn't record (made by hand, or before this feature)
+is never deleted. Deleting `{$K8S.REGISTER.MACROS}` makes the Job forget what it set: it then
+deletes none of those macros. The record lives and goes with the host; the record value holds
+at most 2048 characters, hence the 30 entries.
 
 **`proxy.hostname` must be unique per central server.** Two clusters with the same proxy name
 would share one proxy on the central server, and each register Job would replace the other's
@@ -1605,6 +1689,12 @@ shared `existingSecret`.
 With `networkPolicy.enabled`, `nodeAgent.nodeCidrs` is required, as with the in-cluster server:
 the proxy lets the nodes' addresses in to 10051 next to `proxy.trapperFrom`.
 
+With `proxy.register` and `kubernetesMonitoring`, the register Job also sets
+`{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` on the cluster's host
+(`proxy.register.hideDiscoveredNodes: auto`), so "Kubernetes Cluster by HTTP" doesn't create a
+second host for each node ([More macros on the cluster's host](#more-macros-on-the-clusters-host-proxyregistermacros-hidediscoverednodes)).
+Without `proxy.register`, set that macro on the cluster's host by hand.
+
 #### The central server's own node agents
 
 A common layout: the central server is this chart in full mode with `nodeAgent` in its own
@@ -1658,7 +1748,8 @@ nodeAgent:
   ServiceAccount token Secret (`<release>-zabbix-kubernetes-token`, for `proxy.register` with
   `kubernetesMonitoring`) has no `token` key yet because the token controller hasn't filled it
   (or doesn't run), or a `nodeAgent.psk.existingSecret` / `proxy.psk.existingSecret` lacks the
-  `identity` or `psk` key, or the API token or CA Secret (or its `key`) doesn't exist. The
+  `identity` or `psk` key, or the API token or CA Secret (or its `key`), or the Secret of a
+  secret macro in `proxy.register.macros` (or its `key`), doesn't exist. The
   script hasn't started, so its log is empty; the pod's events say which:
 
   ```powershell
@@ -1710,6 +1801,8 @@ nodeAgent:
 | `proxy.register.takeOver` | `false` | `true`: adopt a proxy named `proxy.hostname` that no `{$K8S.PROXY.CLUSTER:"<name>"}` macro records (made by hand), and a host `k8s-<clusterName>` monitored by the server or a proxy group (refused otherwise). For one upgrade. See [Registering on the central server](#registering-on-the-central-server). |
 | `proxy.register.hostGroup` | `Kubernetes clusters` | Group of the cluster's host. |
 | `proxy.register.template` | `Kubernetes Cluster by HTTP` | Template linked to the cluster's host. With `kubernetesMonitoring.templates.enabled`: "Kubernetes Cluster by HTTP (extended)" instead (another value is refused), and a host linked to the vendor template is moved to it. |
+| `proxy.register.macros` | `{}` | More macros on the cluster's host (with `kubernetesMonitoring`): name -> value, or `{value, type: text, description}`, or `{type: secret, secretName, key, description}` (the value from a Secret). Created or updated on every run; a removed one is deleted if the Job set it and it is unchanged (not a secret one). At most 30. See [More macros on the cluster's host](#more-macros-on-the-clusters-host-proxyregistermacros-hidediscoverednodes). |
+| `proxy.register.hideDiscoveredNodes` | `auto` | `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` on the cluster's host: no "Node <name>" hosts discovered next to the node agents' hosts. `auto` = with node agents that send to this proxy; `true`; `false`. Never changes a macro of that name set by hand. |
 | `proxy.register.timeoutSeconds` | `120` | How long the Job waits for the API and the ServiceAccount token; then it fails, and the release with it. Its limit is this + 120 s (within Helm's default `--timeout` 5m). |
 | `proxy.register.backoffLimit` | `2` | Retries, 0 to 3. |
 | `proxy.register.resources` | 10m/16Mi, limits 200m/64Mi | The Job's container. |

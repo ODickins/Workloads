@@ -4,6 +4,10 @@
 {{- $name := include "zabbix.proxyName" . -}}
 {{- $k8s := .Values.kubernetesMonitoring.enabled -}}
 {{- $caSecret := include "zabbix.centralApiCaSecret" . -}}
+{{- $macros := list -}}
+{{- if $k8s }}{{ $macros = include "zabbix.proxy.registerMacros" . | fromJsonArray }}{{ end -}}
+{{- $secretMacros := list -}}
+{{- range $i, $m := $macros }}{{ if eq $m.kind "secret" }}{{ $secretMacros = append $secretMacros (set $m "file" (printf "m%d" $i)) }}{{ end }}{{ end -}}
 # The register Job's script and the API client it sources, in their own ConfigMap (only with
 # the Job).
 apiVersion: v1
@@ -108,6 +112,14 @@ spec:
               value: {{ toJson "https://kubernetes.default.svc" | quote }}
             - name: ZBX_KUBE_TOKEN_FILE
               value: /run/secrets/kubernetes/token
+            {{- with $macros }}
+            # proxy.register.macros and hideDiscoveredNodes, set on the cluster's host: one per
+            # line, tab-separated: kind (text, secret or default), name (JSON string), value (a
+            # JSON string; secret: the file in /run/secrets/register-macros with the value) and
+            # description (a JSON string, or empty: left as it is).
+            - name: ZBX_MACROS
+              value: {{ $l := list }}{{ range $i, $m := . }}{{ $l = append $l (printf "%s\t%s\t%s\t%s" $m.kind (toJson $m.name) (eq $m.kind "secret" | ternary (printf "/run/secrets/register-macros/m%d" $i) (toJson $m.value)) ($m.hasDescription | ternary (toJson $m.description) "")) }}{{ end }}{{ join "\n" $l | quote }}
+            {{- end }}
             {{- end }}
           {{- with $p.register.resources }}
           resources:
@@ -128,6 +140,11 @@ spec:
             {{- if $k8s }}
             - name: kubernetes-token
               mountPath: /run/secrets/kubernetes
+              readOnly: true
+            {{- end }}
+            {{- if $secretMacros }}
+            - name: register-macros
+              mountPath: /run/secrets/register-macros
               readOnly: true
             {{- end }}
             {{- if $caSecret }}
@@ -169,6 +186,20 @@ spec:
             items:
               - key: token
                 path: token
+        {{- end }}
+        {{- with $secretMacros }}
+        # The values of the secret macros of proxy.register.macros, one file each (m<n>).
+        - name: register-macros
+          projected:
+            defaultMode: 0440
+            sources:
+              {{- range . }}
+              - secret:
+                  name: {{ .secretName }}
+                  items:
+                    - key: {{ .key | quote }}
+                      path: {{ .file }}
+              {{- end }}
         {{- end }}
         {{- if $caSecret }}
         - name: api-ca
