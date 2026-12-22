@@ -4972,6 +4972,194 @@ Describe 'Chart' {
         }
     }
 
+    Context 'SAML and extra volumes (web.saml, web.extraVolumes)' {
+        BeforeAll {
+            $script:SamlOn = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=zbx-idp')
+            $script:SamlSp = $SamlOn + @('web.saml.spSecret.name=zbx-sp', 'web.saml.spSecret.keyKey=tls.key', 'web.saml.spSecret.certKey=tls.crt')
+            # Renders with values from a file (JSON, which YAML reads too) and these --set values.
+            function Get-WithValues([hashtable]$Values, [string[]]$Set = @()) {
+                $f = Join-Path $TestDrive "saml-$([guid]::NewGuid().ToString('N')).json"
+                [IO.File]::WriteAllText($f, ($Values | ConvertTo-Json -Depth 20))
+                Invoke-Helm $Set 't' @('-f', $f)
+            }
+            function Get-Web($R) { Get-Manifest $R.Docs 'Deployment' 't-zabbix-web' }
+            function Get-WebVolume($R, [string]$Name) { (Get-Web $R).spec.template.spec.volumes | Where-Object { $_.name -eq $Name } }
+            function Get-SamlSum($R) { (Get-Web $R).spec.template.metadata.annotations['checksum/saml'] }
+            $b64 = { param($t) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t)) }
+            # The release namespace as lookup sees it in a cluster (kube-root-ca.crt), and Secrets.
+            $script:SamlCluster = {
+                param([string]$Idp = 'IDP', [string]$Sp = 'SPKEY')
+                @{ 'v1/ConfigMap/default/kube-root-ca.crt' = @{ data = @{ 'ca.crt' = 'x' } }
+                   'v1/Secret/default/zbx-idp' = @{ data = @{ 'idp.crt' = (& $b64 $Idp) } }
+                   'v1/Secret/default/zbx-sp' = @{ data = @{ 'tls.key' = (& $b64 $Sp); 'tls.crt' = (& $b64 'SPCERT') } } }
+            }.GetNewClosure()
+        }
+
+        It 'renders no SAML volume, variable or checksum, and no extra volumes, by default' {
+            $Default.Text | Should -Not -Match 'saml|ZBX_SSO_|ZBX_CERT_STORAGE|/etc/zabbix/web/certs'
+            $names = @((Get-Web $Default).spec.template.spec.volumes | ForEach-Object { $_.name })
+            $names | Should -Be @('zabbix-db', 'tmp-db', 'db-source', 'scripts', 'etc-nginx', 'etc-php', 'etc-zabbix', 'tmp-web', 'php-session', 'ssl-ca-internal', 'tmp-admin-password', 'admin')
+        }
+
+        It 'mounts the IdP certificate read-only at /etc/zabbix/web/certs and uses file storage' {
+            $r = Get-Rendered $SamlOn
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $web = Get-ContainerSpec (Get-Web $r) 'web'
+            $web.Env['ZBX_CERT_STORAGE'] | Should -Be 'file'
+            $web.Env['ZBX_SSO_IDP_CERTFILE'] | Should -Be '/etc/zabbix/web/certs/idp.crt'
+            foreach ($k in 'ZBX_SSO_SP_KEYFILE', 'ZBX_SSO_SP_CERTFILE', 'ZBX_SSO_SETTINGS') { $web.Env.Contains($k) | Should -BeFalse -Because $k }
+            $m = $web.Container.volumeMounts | Where-Object { $_.name -eq 'saml-certs' }
+            $m.mountPath | Should -Be '/etc/zabbix/web/certs'
+            $m.readOnly | Should -Be 'true'
+            # Mounted after (inside) the etc-zabbix emptyDir.
+            $paths = @($web.Container.volumeMounts | ForEach-Object { $_.mountPath })
+            $paths.IndexOf('/etc/zabbix/web/certs') | Should -BeGreaterThan $paths.IndexOf('/etc/zabbix')
+            $v = Get-WebVolume $r 'saml-certs'
+            $v.projected.defaultMode | Should -Be '0440'
+            @($v.projected.sources).Count | Should -Be 1
+            $v.projected.sources[0].secret.name | Should -Be 'zbx-idp'
+            $v.projected.sources[0].secret.items[0].key | Should -Be 'idp.crt'
+            $v.projected.sources[0].secret.items[0].path | Should -Be 'idp.crt'
+            # Only the web container gets it.
+            foreach ($c in Get-PodContainers (Get-Web $r)) {
+                if ($c.name -ne 'web') { @($c.volumeMounts | Where-Object { $_.name -eq 'saml-certs' }).Count | Should -Be 0 -Because $c.name }
+            }
+            (Get-Web $r).spec.template.metadata.annotations.Contains('checksum/saml') | Should -BeFalse   # no cluster
+        }
+
+        It 'adds the SP key and certificate from web.saml.spSecret (its own keys, mode 0440)' {
+            $r = Get-Rendered ($SamlSp + 'web.saml.idpCertSecret.key=cert.pem')
+            $web = Get-ContainerSpec (Get-Web $r) 'web'
+            $web.Env['ZBX_SSO_SP_KEYFILE'] | Should -Be '/etc/zabbix/web/certs/sp.key'
+            $web.Env['ZBX_SSO_SP_CERTFILE'] | Should -Be '/etc/zabbix/web/certs/sp.crt'
+            $v = Get-WebVolume $r 'saml-certs'
+            $v.projected.defaultMode | Should -Be '0440'
+            $v.projected.sources[0].secret.items[0].key | Should -Be 'cert.pem'
+            $sp = $v.projected.sources[1].secret
+            $sp.name | Should -Be 'zbx-sp'
+            ($sp.items | ForEach-Object { "$($_.key)=$($_.path)" }) -join ' ' | Should -Be 'tls.key=sp.key tls.crt=sp.crt'
+            (Get-Web $r).spec.template.spec.securityContext.fsGroup | Should -Be '1995'
+        }
+
+        It 'passes web.saml.settings as JSON that survives the frontend''s quote replacement' {
+            $org = 'O''Brien "Q" \ back\slash é ü 日本 <x>&'
+            $settings = [ordered]@{ baseurl = 'https://zabbix.example.com'; use_proxy_headers = $true; strict = $false
+                organization = @{ 'en-US' = @{ name = $org; displayname = 'x'; url = 'https://e.example' } }
+                security = @{ requestedAuthnContext = @('urn:a', 'urn:b') } }
+            $r = Get-WithValues @{ web = @{ saml = @{ settings = $settings } } } $SamlOn
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $json = (Get-ContainerSpec (Get-Web $r) 'web').Env['ZBX_SSO_SETTINGS']
+            $json | Should -Not -Match "'"
+            # zabbix.conf.php of the image: json_decode(str_replace("'", '"', $value), true).
+            $d = $json.Replace("'", '"') | ConvertFrom-Json -AsHashtable
+            $d.baseurl | Should -Be 'https://zabbix.example.com'
+            $d.use_proxy_headers | Should -BeTrue
+            $d.strict | Should -BeFalse
+            $d.organization['en-US'].name | Should -BeExactly $org
+            $d.security.requestedAuthnContext | Should -Be @('urn:a', 'urn:b')
+        }
+
+        It 'checksums the Secrets as lookup finds them (only the hash; nothing without cluster access)' {
+            $a = Get-WithValues @{ zzTestOnlyLookups = (& $SamlCluster) } $SamlSp
+            $a.ExitCode | Should -Be 0 -Because $a.Text
+            Get-SamlSum $a | Should -Match '^[0-9a-f]{64}$'
+            Get-SamlSum (Get-WithValues @{ zzTestOnlyLookups = (& $SamlCluster) } $SamlSp) | Should -Be (Get-SamlSum $a)
+            Get-SamlSum (Get-WithValues @{ zzTestOnlyLookups = (& $SamlCluster 'IDP2') } $SamlSp) | Should -Not -Be (Get-SamlSum $a)
+            Get-SamlSum (Get-WithValues @{ zzTestOnlyLookups = (& $SamlCluster 'IDP' 'SPKEY2') } $SamlSp) | Should -Not -Be (Get-SamlSum $a)
+            # Without the SP Secret mounted, its changes don't count.
+            $i1 = Get-WithValues @{ zzTestOnlyLookups = (& $SamlCluster 'IDP' 'A') } $SamlOn
+            Get-SamlSum $i1 | Should -Be (Get-SamlSum (Get-WithValues @{ zzTestOnlyLookups = (& $SamlCluster 'IDP' 'B') } $SamlOn))
+            $a.Text | Should -Not -Match ([regex]::Escape((& $b64 'IDP')))
+            # A Secret lookup can't see (namespace not visible): no annotation, the render goes on.
+            $none = Get-WithValues @{ zzTestOnlyLookups = @{ 'v1/Secret/default/zbx-idp' = @{ data = @{ 'idp.crt' = 'SURQ' } } } } $SamlSp
+            $none.ExitCode | Should -Be 0 -Because $none.Text
+            (Get-Web $none).spec.template.metadata.annotations.Contains('checksum/saml') | Should -BeFalse
+        }
+
+        It 'refuses a missing <Why> when lookup can see the namespace' -ForEach @(
+            @{ Why = 'IdP Secret'; Drop = 'v1/Secret/default/zbx-idp'; Match = 'the Secret "zbx-idp" \(for idp\.crt\) is not in the namespace "default"' }
+            @{ Why = 'SP Secret'; Drop = 'v1/Secret/default/zbx-sp'; Match = 'the Secret "zbx-sp" \(for sp\.key\) is not in the namespace "default"' }
+            @{ Why = 'key'; Key = 'idp.pem'; Match = 'the Secret "zbx-idp" has no key "idp\.pem" \(for idp\.crt\); its keys: idp\.crt' }
+        ) {
+            $objects = & $SamlCluster
+            if ($Drop) { $objects.Remove($Drop) }
+            $set = $SamlSp; if ($Key) { $set += "web.saml.idpCertSecret.key=$Key" }
+            $r = Get-WithValues @{ zzTestOnlyLookups = $objects } $set
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match $Match
+        }
+
+        It 'renders web.extraVolumes and web.extraVolumeMounts as given, in the web container only' {
+            $r = Get-WithValues @{ web = @{
+                    extraVolumes = @(@{ name = 'branding'; configMap = @{ name = 'zabbix-branding' } }, @{ name = 'scratch'; emptyDir = @{ sizeLimit = '1Mi' } })
+                    extraVolumeMounts = @(@{ name = 'branding'; mountPath = '/usr/share/zabbix/local/conf'; readOnly = $true }) } }
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            (Get-WebVolume $r 'branding').configMap.name | Should -Be 'zabbix-branding'
+            (Get-WebVolume $r 'scratch').emptyDir.sizeLimit | Should -Be '1Mi'
+            $m = (Get-ContainerSpec (Get-Web $r) 'web').Container.volumeMounts | Where-Object { $_.name -eq 'branding' }
+            $m.mountPath | Should -Be '/usr/share/zabbix/local/conf'
+            $m.readOnly | Should -Be 'true'
+            foreach ($c in Get-PodContainers (Get-Web $r)) {
+                if ($c.name -ne 'web') { @($c.volumeMounts | Where-Object { $_.name -eq 'branding' }).Count | Should -Be 0 -Because $c.name }
+            }
+            # Next to SAML's volume.
+            $s = Get-WithValues @{ web = @{ extraVolumes = @(@{ name = 'b'; secret = @{ secretName = 's' } }); extraVolumeMounts = @(@{ name = 'b'; mountPath = '/etc/zabbix/web/other' }) } } $SamlOn
+            $s.ExitCode | Should -Be 0 -Because $s.Text
+            @((Get-Web $s).spec.template.spec.volumes | ForEach-Object { $_.name })[-2..-1] | Should -Be @('saml-certs', 'b')
+        }
+
+        It 'refuses broken values: <Why>' -ForEach @(
+            @{ Why = 'no IdP Secret'; Set = @('web.saml.enabled=true'); Match = 'needs web\.saml\.idpCertSecret\.name' }
+            @{ Why = 'bad Secret name'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=Bad_Name'); Match = 'idpCertSecret\.name must be a Secret name' }
+            @{ Why = 'empty key'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.idpCertSecret.key='); Match = 'idpCertSecret\.key must be a key' }
+            @{ Why = 'SP key = SP cert'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.spSecret.name=b', 'web.saml.spSecret.certKey=sp.key'); Match = 'keyKey and certKey must be different' }
+            @{ Why = 'empty SP key'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.spSecret.name=b', 'web.saml.spSecret.keyKey='); Match = 'spSecret\.keyKey must be a key' }
+            @{ Why = 'settings a string'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.settings=x'); Match = 'web\.saml\.settings must be a map' }
+            @{ Why = 'settings a list'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.saml.settings={a,b}'); Match = 'web\.saml\.settings must be a map' }
+            @{ Why = 'web.saml a string'; Set = @('web.saml=x'); Match = 'web\.saml must be a map' }
+            @{ Why = 'enabled as a string'; Set = @('web.saml.enabled="true"'); String = $true; Match = 'web\.saml\.enabled must be true or false' }
+            @{ Why = 'without the frontend'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.enabled=false'); Match = 'which web\.enabled=false leaves out' }
+            @{ Why = 'SAML variable in extraEnv'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.extraEnv[0].name=ZBX_SSO_IDP_CERT', 'web.extraEnv[0].value=x'); Match = 'web\.extraEnv must not set ZBX_SSO_IDP_CERT with web\.saml\.enabled' }
+            @{ Why = 'hostPath volume'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].hostPath.path=/'); Match = 'hostPath is not allowed: the web pod runs under the "restricted" Pod Security Standard' }
+            @{ Why = 'two sources'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumes[0].secret.secretName=s'); Match = 'exactly one volume source .*got emptyDir, secret' }
+            @{ Why = 'no source'; Set = @('web.extraVolumes[0].name=h'); Match = 'exactly one volume source .*got none' }
+            @{ Why = 'a chart volume name'; Set = @('web.extraVolumes[0].name=etc-zabbix', 'web.extraVolumes[0].emptyDir.medium=Memory'); Match = '"etc-zabbix" is taken' }
+            @{ Why = 'SAML''s volume name'; Set = @('web.extraVolumes[0].name=saml-certs', 'web.extraVolumes[0].emptyDir.medium=Memory'); Match = '"saml-certs" is taken' }
+            @{ Why = 'a name twice'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumes[1].name=h', 'web.extraVolumes[1].emptyDir.medium=Memory'); Match = 'the name "h" is used twice' }
+            @{ Why = 'a volume name with capitals'; Set = @('web.extraVolumes[0].name=Big', 'web.extraVolumes[0].emptyDir.medium=Memory'); Match = 'must be a volume name' }
+            @{ Why = 'a chart mount path'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/etc/zabbix/'); Match = 'mountPath /etc/zabbix is taken' }
+            @{ Why = 'the SAML mount path'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/etc/zabbix/web/certs'); Match = 'mountPath /etc/zabbix/web/certs is taken' }
+            @{ Why = 'inside the SAML volume'; Set = @('web.saml.enabled=true', 'web.saml.idpCertSecret.name=a', 'web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=/etc/zabbix/web/certs/x'); Match = 'inside web\.saml''s read-only certificate volume' }
+            @{ Why = 'a relative mount path'; Set = @('web.extraVolumes[0].name=h', 'web.extraVolumes[0].emptyDir.medium=Memory', 'web.extraVolumeMounts[0].name=h', 'web.extraVolumeMounts[0].mountPath=x'); Match = 'mountPath must be an absolute path' }
+            @{ Why = 'a mount of an unknown volume'; Set = @('web.extraVolumeMounts[0].name=etc-zabbix', 'web.extraVolumeMounts[0].mountPath=/x'); Match = 'there is no volume "etc-zabbix" in web\.extraVolumes' }
+            @{ Why = 'extraVolumes a string'; Set = @('web.extraVolumes=x'); Match = 'web\.extraVolumes must be a list' }
+            @{ Why = 'extraVolumeMounts a string'; Set = @('web.extraVolumeMounts=x'); Match = 'web\.extraVolumeMounts must be a list' }
+        ) {
+            $r = if ($String) { Invoke-Helm @() 't' @('--set-string', 'web.saml.enabled=true') } else { Get-Rendered $Set }
+            $r.ExitCode | Should -Not -Be 0
+            $r.Text | Should -Match $Match
+        }
+
+        It 'renders values from earlier chart versions (helm upgrade --reuse-values): no web.saml, extraVolumes or extraVolumeMounts' {
+            $f = Join-Path $TestDrive 'old-web.yaml'
+            [IO.File]::WriteAllText($f, "web:`n  saml: null`n  extraVolumes: null`n  extraVolumeMounts: null`n")
+            $r = Invoke-Helm @() 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $r.Text | Should -Not -Match 'saml'
+            # spSecret and settings left out: no SP files, no settings.
+            [IO.File]::WriteAllText($f, "web:`n  saml:`n    enabled: true`n    idpCertSecret: { name: a, key: idp.crt }`n    spSecret: null`n    settings: null`n")
+            $r = Invoke-Helm @() 't' @('-f', $f)
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $r.Text | Should -Not -Match 'ZBX_SSO_SP_|ZBX_SSO_SETTINGS'
+        }
+
+        It 'renders no null keys with SAML and extra volumes' {
+            $r = Get-WithValues @{ web = @{ saml = @{ settings = @{ baseurl = 'https://z.example' } }; extraVolumes = @(@{ name = 'b'; configMap = @{ name = 'c' } }); extraVolumeMounts = @(@{ name = 'b'; mountPath = '/b' }) } } $SamlSp
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            Get-NullKeys $r.Text | Should -BeNullOrEmpty
+        }
+    }
+
     It 'puts SNMP traps on their own Service' {
         $r = Get-Rendered @('snmptraps.enabled=true', 'snmptraps.service.type=LoadBalancer')
         $t = Get-Manifest $r.Docs 'Service' 't-zabbix-snmptraps'

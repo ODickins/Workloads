@@ -116,6 +116,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- include "zabbix.validateNodeAgent" . }}
 {{- include "zabbix.validateProxy" . }}
 {{- include "zabbix.validateTemplates" . }}
+{{- include "zabbix.validateWeb" . }}
 {{- range $k := list "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
 {{- if hasKey $.Values.podLabels $k }}{{ fail (printf "podLabels must not set %s (used by the selectors)" $k) }}{{ end }}
 {{- end }}
@@ -305,7 +306,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- end }}
 {{- /* Added after the first chart versions: unset means false, so values from before (helm
        upgrade --reuse-values) still render. */}}
-{{- range $path := list "kubernetesMonitoring.templates.enabled" "templates.folder.enabled" }}
+{{- range $path := list "kubernetesMonitoring.templates.enabled" "templates.folder.enabled" "web.saml.enabled" }}
 {{- include "zabbix.checkBool" (dict "root" $ "path" $path "nilOk" true) }}
 {{- end }}
 {{- end }}
@@ -1462,8 +1463,7 @@ zabbix-api.sh: |
 {{- if not (and (kindIs "map" $v) $v) }}{{ fail "templates.folder.enabled needs templates.folder.volume: the folder's volume source, e.g. { configMap: { name: zabbix-templates } } or { persistentVolumeClaim: { claimName: zabbix-templates, readOnly: true } }" }}{{ end }}
 {{- if hasKey $v "name" }}{{ fail "templates.folder.volume is the volume source only (e.g. { configMap: { name: x } }), without a name: the chart names the volume" }}{{ end }}
 {{- if ne (len $v) 1 }}{{ fail (printf "templates.folder.volume must have exactly one volume source (configMap, persistentVolumeClaim, projected, ...), got %s" (keys $v | sortAlpha | join ", ")) }}{{ end }}
-{{- /* The volume types the "restricted" Pod Security Standard allows (the pod must stay within it). */}}
-{{- $allowed := list "configMap" "secret" "persistentVolumeClaim" "projected" "emptyDir" "downwardAPI" "csi" "ephemeral" }}
+{{- $allowed := include "zabbix.restrictedVolumeTypes" . | fromJsonArray }}
 {{- range $k, $_ := $v }}{{ if not (has $k $allowed) }}{{ fail (printf "templates.folder.volume: %s is not allowed: the pod runs under the \"restricted\" Pod Security Standard, which allows only %s volumes. Put the templates in a ConfigMap, or on a claim (persistentVolumeClaim; e.g. a local or hostPath PersistentVolume made by an administrator)" $k (join ", " $allowed)) }}{{ end }}{{ end }}
 {{- $sub := toString ($f.subPath | default "") }}
 {{- if and $sub (or (hasPrefix "/" $sub) (regexMatch "(^|/)\\.\\.(/|$)" $sub) (not (regexMatch "^[A-Za-z0-9._/-]+$" $sub))) }}{{ fail (printf "templates.folder.subPath must be a relative path inside the volume (letters, digits, \".\", \"_\", \"-\", \"/\"; no \"..\"), got %q" $sub) }}{{ end }}
@@ -1494,5 +1494,132 @@ zabbix-api.sh: |
 {{- if and (eq $mode "local") (not $adminOk) }}
 {{- fail "templates.folder.enabled needs credentials for the Zabbix API: set nodeAgent.autoregistration.apiTokenSecret (an API token of a Super admin, recommended), or let it sign in as Admin with the admin Secret (admin.setPassword or admin.existingSecret)" }}
 {{- end }}
+{{- end }}
+{{- end }}
+
+{{/* The volume types the "restricted" Pod Security Standard allows, as a JSON list: the pods must
+     stay within it (templates.folder.volume, web.extraVolumes). */}}
+{{- define "zabbix.restrictedVolumeTypes" -}}
+{{- list "configMap" "secret" "persistentVolumeClaim" "projected" "emptyDir" "downwardAPI" "csi" "ephemeral" | toJson }}
+{{- end }}
+
+{{/* "true" when lookup can see the release's namespace in the cluster, else empty (helm
+     template, --dry-run=client, a GitOps tool that renders without cluster access, or a
+     namespace that helm install --create-namespace has yet to create). Looks for the
+     kube-root-ca.crt ConfigMap, which Kubernetes puts in every namespace, so it needs no more
+     access than the chart's own objects. Call with $. */}}
+{{- define "zabbix.clusterVisible" -}}
+{{- if (include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "ConfigMap" "ns" .Release.Namespace "name" "kube-root-ca.crt") | fromJson) }}true{{ end }}
+{{- end }}
+
+{{/* "true" when the web frontend takes its SAML certificates from Secrets (web.saml.enabled),
+     else empty. web.saml may be missing (values of an earlier chart version, --reuse-values).
+     Call with $. */}}
+{{- define "zabbix.web.samlOn" -}}
+{{- $saml := .Values.web.saml }}
+{{- if and .Values.web.enabled (kindIs "map" $saml) (eq (toString (get $saml "enabled")) "true") }}true{{ end }}
+{{- end }}
+
+{{/* The files of web.saml's certificate volume, as a JSON list of {secret, key, path}: idp.crt,
+     and sp.key and sp.crt with web.saml.spSecret. Call with $. */}}
+{{- define "zabbix.web.samlFiles" -}}
+{{- $saml := .Values.web.saml }}
+{{- $files := list (dict "secret" $saml.idpCertSecret.name "key" $saml.idpCertSecret.key "path" "idp.crt") }}
+{{- $sp := $saml.spSecret | default dict }}
+{{- if $sp.name }}
+{{- $files = append $files (dict "secret" $sp.name "key" $sp.keyKey "path" "sp.key") }}
+{{- $files = append $files (dict "secret" $sp.name "key" $sp.certKey "path" "sp.crt") }}
+{{- end }}
+{{- toJson $files }}
+{{- end }}
+
+{{/* Checksum of the files web.saml mounts (for the web pod template: the frontend reads them
+     at each login, but a new pod makes the change certain and visible), from the Secrets as
+     lookup finds them: only the hash, never the data. Empty when lookup can't see the cluster
+     (zabbix.clusterVisible). Fails when it can and a Secret or key is missing, as the pod
+     would not start. Call with $. */}}
+{{- define "zabbix.web.samlChecksum" -}}
+{{- $visible := include "zabbix.clusterVisible" . }}
+{{- $data := dict }}
+{{- $complete := true }}
+{{- range $f := include "zabbix.web.samlFiles" . | fromJsonArray }}
+{{- $s := include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "Secret" "ns" $.Release.Namespace "name" $f.secret) | fromJson }}
+{{- if not $s }}
+{{- if $visible }}{{ fail (printf "web.saml: the Secret %q (for %s) is not in the namespace %q: create it first (README: SAML)" $f.secret $f.path $.Release.Namespace) }}{{ end }}
+{{- $complete = false }}
+{{- else if not (hasKey ($s.data | default dict) $f.key) }}
+{{- fail (printf "web.saml: the Secret %q has no key %q (for %s); its keys: %s" $f.secret $f.key $f.path (keys ($s.data | default dict) | sortAlpha | join ", " | default "none")) }}
+{{- else }}
+{{- $_ := set $data $f.path (get $s.data $f.key) }}
+{{- end }}
+{{- end }}
+{{- if $complete }}{{ toJson $data | sha256sum }}{{ end }}
+{{- end }}
+
+{{/* Fails on web.saml, web.extraVolumes and web.extraVolumeMounts values that would render a
+     broken web pod or one outside the "restricted" Pod Security Standard. Renders nothing. */}}
+{{- define "zabbix.validateWeb" -}}
+{{- $w := .Values.web }}
+{{- $saml := $w.saml }}
+{{- if not (or (kindIs "invalid" $saml) (kindIs "map" $saml)) }}{{ fail "web.saml must be a map (see values.yaml), not a single value; to turn it off set web.saml.enabled=false" }}{{ end }}
+{{- $samlOn := and (kindIs "map" $saml) (eq (toString (get $saml "enabled")) "true") }}
+{{- if $samlOn }}
+{{- if not $w.enabled }}{{ fail "web.saml.enabled configures the web frontend, which web.enabled=false leaves out: turn web.saml off" }}{{ end }}
+{{- $nameRe := "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$" }}
+{{- $keyRe := "^[-._a-zA-Z0-9]{1,253}$" }}
+{{- $idp := index $saml "idpCertSecret" }}
+{{- if not (kindIs "map" $idp) }}{{ fail "web.saml.idpCertSecret must be a map: { name: <Secret>, key: idp.crt }" }}{{ end }}
+{{- $name := toString (get $idp "name" | default "") }}
+{{- if not $name }}{{ fail "web.saml.enabled needs web.saml.idpCertSecret.name: the Secret with the IdP's certificate (PEM), e.g. kubectl create secret generic zabbix-saml --from-file=idp.crt=idp.pem" }}{{ end }}
+{{- if not (regexMatch $nameRe $name) }}{{ fail (printf "web.saml.idpCertSecret.name must be a Secret name (lowercase letters, digits, \"-\", \".\"), got %q" $name) }}{{ end }}
+{{- $key := toString (get $idp "key" | default "") }}
+{{- if not (regexMatch $keyRe $key) }}{{ fail (printf "web.saml.idpCertSecret.key must be a key of the Secret (letters, digits, \"-\", \"_\", \".\"), got %q" $key) }}{{ end }}
+{{- $sp := index $saml "spSecret" }}
+{{- if not (or (kindIs "invalid" $sp) (kindIs "map" $sp)) }}{{ fail "web.saml.spSecret must be a map: { name: <Secret>, keyKey: sp.key, certKey: sp.crt } (name \"\" = none)" }}{{ end }}
+{{- $spName := toString (get ($sp | default dict) "name" | default "") }}
+{{- if $spName }}
+{{- if not (regexMatch $nameRe $spName) }}{{ fail (printf "web.saml.spSecret.name must be a Secret name (lowercase letters, digits, \"-\", \".\"), got %q" $spName) }}{{ end }}
+{{- range $k := list "keyKey" "certKey" }}
+{{- $v := toString (get $sp $k | default "") }}
+{{- if not (regexMatch $keyRe $v) }}{{ fail (printf "web.saml.spSecret.%s must be a key of the Secret (letters, digits, \"-\", \"_\", \".\"), got %q" $k $v) }}{{ end }}
+{{- end }}
+{{- if eq (toString $sp.keyKey) (toString $sp.certKey) }}{{ fail "web.saml.spSecret.keyKey and certKey must be different keys: the SP's private key and its certificate" }}{{ end }}
+{{- end }}
+{{- $settings := index $saml "settings" }}
+{{- if not (or (kindIs "invalid" $settings) (kindIs "map" $settings)) }}{{ fail (printf "web.saml.settings must be a map of the SAML library's settings (see values.yaml), e.g. { baseurl: \"https://zabbix.example.com\" }, got %s" (kindOf $settings)) }}{{ end }}
+{{- $samlEnv := list "ZBX_CERT_STORAGE" "ZBX_SSO_SETTINGS" "ZBX_SSO_IDP_CERT" "ZBX_SSO_IDP_CERTFILE" "ZBX_SSO_SP_KEY" "ZBX_SSO_SP_KEYFILE" "ZBX_SSO_SP_CERT" "ZBX_SSO_SP_CERTFILE" }}
+{{- range $e := $w.extraEnv | default list }}
+{{- if and (kindIs "map" $e) (has (toString $e.name) $samlEnv) }}{{ fail (printf "web.extraEnv must not set %s with web.saml.enabled: the chart sets %s from web.saml" $e.name (join ", " $samlEnv)) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- /* The web pod's own volumes and the web container's own mounts (whether rendered or not). */}}
+{{- $ownVolumes := list "zabbix-db" "tmp-db" "db-source" "scripts" "hooks" "db-ca" "db-client" "etc-nginx" "etc-php" "etc-zabbix" "tmp-web" "php-session" "ssl-ca-internal" "tmp-admin-password" "admin" "saml-certs" }}
+{{- $ownPaths := list "/run/zabbix-db" "/run/secrets/zabbix-db-ca" "/run/secrets/zabbix-db-client" "/etc/nginx" "/etc/php85" "/etc/zabbix" "/tmp" "/var/lib/php/session" "/var/lib/zabbix/ssl/ssl_ca_internal" "/etc/zabbix/web/certs" }}
+{{- $allowed := include "zabbix.restrictedVolumeTypes" . | fromJsonArray }}
+{{- $vols := $w.extraVolumes }}
+{{- if not (or (kindIs "invalid" $vols) (kindIs "slice" $vols)) }}{{ fail "web.extraVolumes must be a list of volumes, e.g. [{ name: branding, configMap: { name: zabbix-branding } }]" }}{{ end }}
+{{- $names := list }}
+{{- range $i, $v := $vols | default list }}
+{{- if not (kindIs "map" $v) }}{{ fail (printf "web.extraVolumes[%d] must be a volume: a name and one volume source, e.g. { name: branding, configMap: { name: zabbix-branding } }" $i) }}{{ end }}
+{{- $n := toString (get $v "name" | default "") }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $n) }}{{ fail (printf "web.extraVolumes[%d].name must be a volume name (lowercase letters, digits, \"-\"; at most 63), got %q" $i $n) }}{{ end }}
+{{- if has $n $ownVolumes }}{{ fail (printf "web.extraVolumes[%d].name %q is taken: the web pod's own volumes are %s" $i $n (join ", " $ownVolumes)) }}{{ end }}
+{{- if has $n $names }}{{ fail (printf "web.extraVolumes: the name %q is used twice" $n) }}{{ end }}
+{{- $names = append $names $n }}
+{{- $src := omit $v "name" }}
+{{- if ne (len $src) 1 }}{{ fail (printf "web.extraVolumes[%d] (%s) must have exactly one volume source (configMap, secret, persistentVolumeClaim, ...), got %s" $i $n (keys $src | sortAlpha | join ", " | default "none")) }}{{ end }}
+{{- range $k, $_ := $src }}{{ if not (has $k $allowed) }}{{ fail (printf "web.extraVolumes[%d] (%s): %s is not allowed: the web pod runs under the \"restricted\" Pod Security Standard, which allows only %s volumes" $i $n $k (join ", " $allowed)) }}{{ end }}{{ end }}
+{{- end }}
+{{- $mounts := $w.extraVolumeMounts }}
+{{- if not (or (kindIs "invalid" $mounts) (kindIs "slice" $mounts)) }}{{ fail "web.extraVolumeMounts must be a list of volume mounts, e.g. [{ name: branding, mountPath: /usr/share/zabbix/local/conf, readOnly: true }]" }}{{ end }}
+{{- range $i, $m := $mounts | default list }}
+{{- if not (kindIs "map" $m) }}{{ fail (printf "web.extraVolumeMounts[%d] must be a volume mount, e.g. { name: branding, mountPath: /usr/share/zabbix/local/conf, readOnly: true }" $i) }}{{ end }}
+{{- $n := toString (get $m "name" | default "") }}
+{{- if not (has $n $names) }}{{ fail (printf "web.extraVolumeMounts[%d]: there is no volume %q in web.extraVolumes (it mounts only those)" $i $n) }}{{ end }}
+{{- $p := toString (get $m "mountPath" | default "") }}
+{{- if not (hasPrefix "/" $p) }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath must be an absolute path, got %q" $i $p) }}{{ end }}
+{{- $p = clean $p }}
+{{- if has $p $ownPaths }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath %s is taken: the web container's own mounts are %s" $i $p (join ", " $ownPaths)) }}{{ end }}
+{{- if and $samlOn (hasPrefix "/etc/zabbix/web/certs/" $p) }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath %s is inside web.saml's read-only certificate volume (/etc/zabbix/web/certs)" $i $p) }}{{ end }}
 {{- end }}
 {{- end }}

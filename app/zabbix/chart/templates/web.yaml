@@ -1,6 +1,9 @@
 {{- include "zabbix.validate" . -}}
 {{- $fullname := include "zabbix.fullname" . -}}
 {{- $sc := .Values.securityContext -}}
+{{- $saml := include "zabbix.web.samlOn" . -}}
+{{- $samlSp := "" -}}
+{{- if $saml }}{{ $samlSp = (.Values.web.saml.spSecret | default dict).name | default "" }}{{ end -}}
 {{- if .Values.web.enabled -}}
 # Web frontend (nginx + PHP-FPM). Stateless: sessions live in the database, so it scales out.
 apiVersion: apps/v1
@@ -16,7 +19,11 @@ spec:
       {{- include "zabbix.selectorLabels" (dict "root" . "component" "web") | nindent 6 }}
   template:
     metadata:
-      {{- include "zabbix.podMetadata" (dict "root" . "component" "web" "defaultContainer" "web") | nindent 6 }}
+      {{- /* checksum/saml: the certificates web.saml mounts, as lookup finds their Secrets
+             (nothing without cluster access). */}}
+      {{- $samlSum := "" }}
+      {{- if $saml }}{{ $samlSum = include "zabbix.web.samlChecksum" . }}{{ end }}
+      {{- include "zabbix.podMetadata" (dict "root" . "component" "web" "defaultContainer" "web" "annotations" (ternary (printf "checksum/saml: %s" $samlSum) "" (ne $samlSum ""))) | nindent 6 }}
     spec:
       {{- include "zabbix.podCommon" (dict "root" . "securityContext" .Values.podSecurityContext) | nindent 6 }}
       initContainers:
@@ -64,6 +71,25 @@ spec:
               value: {{ .Values.web.timezone | quote }}
             - name: EXPOSE_WEB_SERVER_INFO
               value: "off"
+            {{- if $saml }}
+            # SAML (web.saml): certificates from the files below, not from the database.
+            - name: ZBX_CERT_STORAGE
+              value: file
+            - name: ZBX_SSO_IDP_CERTFILE
+              value: /etc/zabbix/web/certs/idp.crt
+            {{- if $samlSp }}
+            - name: ZBX_SSO_SP_KEYFILE
+              value: /etc/zabbix/web/certs/sp.key
+            - name: ZBX_SSO_SP_CERTFILE
+              value: /etc/zabbix/web/certs/sp.crt
+            {{- end }}
+            {{- with .Values.web.saml.settings }}
+            # The frontend reads it with every "'" replaced by '"' before decoding: the chart
+            # writes "'" as \u0027, which decodes to the same character.
+            - name: ZBX_SSO_SETTINGS
+              value: {{ toJson . | replace "'" "\\u0027" | toJson }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.web.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -117,6 +143,15 @@ spec:
               mountPath: /var/lib/php/session
             - name: ssl-ca-internal
               mountPath: /var/lib/zabbix/ssl/ssl_ca_internal
+            {{- if $saml }}
+            # Inside etc-zabbix (the entrypoint writes nothing here).
+            - name: saml-certs
+              mountPath: /etc/zabbix/web/certs
+              readOnly: true
+            {{- end }}
+            {{- with .Values.web.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
         {{- if .Values.admin.setPassword }}
         # Replaces the default Admin password over the API (files/admin-password.sh). Ready only
         # while Admin doesn't have the default password (read from the database: postgres
@@ -187,5 +222,30 @@ spec:
             items:
               - key: {{ .Values.admin.passwordKey }}
                 path: password
+        {{- end }}
+        {{- if $saml }}
+        # web.saml's certificates. 0440: readable by the pod's fsGroup.
+        - name: saml-certs
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ .Values.web.saml.idpCertSecret.name }}
+                  items:
+                    - key: {{ .Values.web.saml.idpCertSecret.key | quote }}
+                      path: idp.crt
+              {{- if $samlSp }}
+              {{- $sp := .Values.web.saml.spSecret }}
+              - secret:
+                  name: {{ $samlSp }}
+                  items:
+                    - key: {{ $sp.keyKey | quote }}
+                      path: sp.key
+                    - key: {{ $sp.certKey | quote }}
+                      path: sp.crt
+              {{- end }}
+        {{- end }}
+        {{- with .Values.web.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
 {{- end }}

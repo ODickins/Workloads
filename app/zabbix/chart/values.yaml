@@ -863,6 +863,42 @@ web:
   # kubelet's built-in sleep action (Kubernetes 1.30+), so nothing runs inside the container.
   preStopSleepSeconds: 20
   extraEnv: []
+  # SAML single sign-on (README: SAML). The chart mounts the certificates from Secrets, read-only,
+  # at /etc/zabbix/web/certs and switches the frontend to file certificate storage
+  # (ZBX_CERT_STORAGE=file): the certificate fields of the SAML form (Users > Authentication)
+  # are then hidden, and certificates saved there before are not used. The rest of the SAML
+  # configuration (IdP and SP entity IDs, SSO URL, attribute names, JIT provisioning) stays in
+  # the UI. A change to the Secrets restarts the web pods (checksum/saml, from helm lookup: not
+  # with helm template or a GitOps tool without cluster access).
+  saml:
+    enabled: false
+    # Required with enabled: the Secret (in the release's namespace) with the IdP's certificate
+    # (PEM), and its key. Mounted as idp.crt.
+    idpCertSecret:
+      name: ""
+      key: idp.crt
+    # Optional: the SP's private key and certificate (PEM), for signed requests or encrypted
+    # assertions. Empty name = none. Mounted as sp.key (mode 0440, readable by the pod's
+    # fsGroup) and sp.crt. May be the same Secret as idpCertSecret.
+    spSecret:
+      name: ""
+      keyKey: sp.key
+      certKey: sp.crt
+    # Advanced settings of the SAML library ($SSO['SETTINGS']), passed as JSON in
+    # ZBX_SSO_SETTINGS. Behind a gateway or Ingress that terminates TLS, set baseurl (or
+    # use_proxy_headers: true, when the proxy sets X-Forwarded-Proto/-Host/-Port), so the ACS
+    # and SLS URLs are https. e.g.
+    #   { baseurl: "https://zabbix.example.com/", strict: true,
+    #     security: { signatureAlgorithm: "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256" } }
+    settings: {}
+  # More volumes for the web pod, and where the web container mounts them (as given, Kubernetes
+  # syntax). Only the volume types of the "restricted" Pod Security Standard: configMap, secret,
+  # persistentVolumeClaim, projected, emptyDir, downwardAPI, csi, ephemeral. Names and mount
+  # paths must not be the chart's own. e.g. rebranding with a ConfigMap that holds brand.conf.php:
+  #   extraVolumes: [{ name: branding, configMap: { name: zabbix-branding } }]
+  #   extraVolumeMounts: [{ name: branding, mountPath: /usr/share/zabbix/local/conf, readOnly: true }]
+  extraVolumes: []
+  extraVolumeMounts: []
   resources:
     requests:
       cpu: 50m
