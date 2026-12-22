@@ -27,6 +27,8 @@ capabilities.
 - **Kubernetes monitoring (opt-in):** `kubernetesMonitoring.enabled: true` gives Zabbix's
   "Kubernetes Cluster by HTTP" template the API access it needs (see
   [Kubernetes monitoring](#kubernetes-monitoring)).
+- **SAML single sign-on (opt-in):** `web.saml` mounts the IdP certificate (and the SP key and
+  certificate) from Secrets into the frontend; the rest is set up in the UI (see [SAML](#saml)).
 - **Zabbix templates (opt-in):** imported over the Zabbix API by a hook Job (the chart's PVC
   usage templates, your own files, links to hosts) or from a mounted folder by a sidecar (see
   [Templates](#templates)).
@@ -1726,6 +1728,169 @@ nodeAgent:
 | `kubernetesMonitoring.stateMetricsPeers` | `[]` | Peers for 8080 (kube-state-metrics' pods). `[]` = any address: the token can leak (see [The token and the kube-state-metrics endpoint](#the-token-and-the-kube-state-metrics-endpoint)). |
 | `kubernetesMonitoring.nodeExporterPeers` | `[]` | Peers for 9100 (node-exporter, the nodes' addresses). `[]` = any address. |
 | `image.proxy` | `zabbix/zabbix-proxy-sqlite3:alpine-8.0.0`, pinned by digest | The proxy image (same Zabbix version as the server). |
+
+## SAML
+
+Zabbix signs users in with SAML 2.0 when an identity provider (IdP) is set up in the frontend.
+The frontend needs the IdP's certificate, and for signed requests or encrypted assertions its own
+(SP) private key and certificate. `web.saml` mounts them from Secrets into the web pods; the
+rest of the SAML configuration stays in the Zabbix UI (Users > Authentication > SAML settings):
+IdP and SP entity IDs, SSO and SLO URLs, the username and group attributes, the signing and
+encryption options, JIT provisioning and SCIM.
+
+### Certificates: files or the database
+
+Zabbix 8.0 keeps the SAML certificates in one of two places, set by the frontend's
+`$SSO['CERT_STORAGE']` (the image's `ZBX_CERT_STORAGE`):
+
+- `database` (the image's default): pasted into the SAML form of the UI and stored in the
+  database. Files are not read at all.
+- `file`: read from the files that `$SSO['IDP_CERT']`, `$SSO['SP_KEY']` and `$SSO['SP_CERT']`
+  name (the image's `ZBX_SSO_IDP_CERTFILE`, `ZBX_SSO_SP_KEYFILE`, `ZBX_SSO_SP_CERTFILE`). The UI
+  then hides the certificate fields, the API neither takes nor returns them, and certificates
+  stored in the database before are ignored.
+
+The two never mix: there is no precedence of one over the other. `web.saml.enabled: true` selects
+`file` and points the three variables at the mounted files, so the certificates live in Secrets
+(rotated with `kubectl`, kept out of database dumps, the same in every replica). Without
+`web.saml`, the frontend stays on `database`, and the certificates can be pasted in the UI as
+usual.
+
+The files are mounted read-only at `/etc/zabbix/web/certs` (`idp.crt`, and `sp.key` and
+`sp.crt` with `web.saml.spSecret`), a projected volume inside the frontend's writable
+`/etc/zabbix` `emptyDir`. The image's entrypoint only reads this directory (it writes inline
+certificates, `ZBX_SSO_*_CERT` variables the chart doesn't use, to `certs_internal`). The files
+are owned by root and the pod's `fsGroup` (1995), mode 0440, so the frontend (uid 1997, gid 1995)
+reads them and nothing else in the pod can change them. Keep `podSecurityContext.fsGroup` if you
+change the security context: without it the files belong to root's group and the frontend can't
+read them.
+
+### 1. Create the Secrets
+
+In the release's namespace. The IdP's certificate (PEM, as downloaded from the IdP's metadata or
+admin page):
+
+```powershell
+kubectl -n zabbix create secret generic zabbix-saml-idp --from-file=idp.crt=./idp.pem
+```
+
+Optionally the SP's key and certificate, e.g. a self-signed pair (a `kubernetes.io/tls` Secret
+works too, with `keyKey: tls.key` and `certKey: tls.crt`):
+
+```powershell
+openssl req -x509 -newkey rsa:3072 -nodes -days 1095 -subj "/CN=zabbix.example.com" -keyout sp.key -out sp.crt
+kubectl -n zabbix create secret generic zabbix-saml-sp --from-file=sp.key=./sp.key --from-file=sp.crt=./sp.crt
+```
+
+### 2. Values
+
+```yaml
+web:
+  saml:
+    enabled: true
+    idpCertSecret:
+      name: zabbix-saml-idp
+      key: idp.crt
+    spSecret:                  # optional; name "" = none
+      name: zabbix-saml-sp
+      keyKey: sp.key
+      certKey: sp.crt
+    settings:
+      baseurl: "https://zabbix.example.com"
+```
+
+`settings` is the frontend's `$SSO['SETTINGS']`: advanced options of the SAML library (the
+php-saml toolkit), passed as JSON in `ZBX_SSO_SETTINGS`. The frontend uses `baseurl`,
+`use_proxy_headers`, `strict`, `compress`, `contactPerson`, `organization`,
+`sp.attributeConsumingService`, `sp.x509certNew`, `idp.singleLogoutService.responseUrl`,
+`idp.certFingerprint`, `idp.certFingerprintAlgorithm`, `idp.x509certMulti` and some `security`
+options (`signatureAlgorithm`, `digestAlgorithm`, `requestedAuthnContext`, `wantXMLValidation`,
+...). The image's `zabbix.conf.php` replaces every `'` in the variable with `"` before it decodes
+the JSON, which would break a value that contains `'`; the chart writes `'` as `\u0027`, which
+decodes to the same character, so any string is safe. It writes `$` as `\u0024` too, as
+Kubernetes expands `$(VAR)` (and `$$`) in environment values. The value is read from the
+environment at run time, never written into a PHP file.
+
+**Behind a TLS-terminating Ingress or gateway** the pod sees plain HTTP on port 8080, and the
+library builds the Assertion Consumer Service (ACS) and logout URLs it sends to the IdP, and
+shows in the SP metadata, from that: `http://<host>:8080/index_sso.php?acs`. The IdP then
+refuses the responses, or the browser posts them to the wrong place. Either:
+
+- set `baseurl` to the public URL (`https://zabbix.example.com`; a path is kept, e.g.
+  `https://example.com/zabbix`). The ACS URL becomes `https://zabbix.example.com/index_sso.php?acs`
+  whatever the request says. Recommended; or
+- set `use_proxy_headers: true`: the library takes the scheme, host and port from
+  `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-Port`. The proxy must send all three
+  (ingress-nginx does): with only `X-Forwarded-Proto: https` the URL is
+  `https://<host>:8080/...`. The headers are trusted from any client that reaches the pod, so
+  limit `networkPolicy.webFrom` to the proxy.
+
+The render fails when `web.saml.enabled` lacks `idpCertSecret.name`, when a Secret or key name
+is not valid, when `settings` is not a map, or when `web.extraEnv` sets one of the variables the
+chart sets (`ZBX_CERT_STORAGE`, `ZBX_SSO_*`). An empty or missing key (`idpCertSecret.key`,
+`spSecret.keyKey`, `spSecret.certKey`) is the default: `idp.crt`, `sp.key`, `sp.crt`.
+
+### 3. Install, then set up SAML in the UI
+
+On `helm install` or `helm upgrade` (with cluster access) the render fails if a Secret named in
+`web.saml` doesn't exist or lacks the key: the pods would not start. There is no value to skip
+this check: a Secret created in the same release or by an operator (cert-manager, External
+Secrets, ...) has to exist first. Create it before, or install with
+`web.saml.enabled: false` and turn SAML on with an upgrade once the Secret is there. Then,
+signed in as a Super admin:
+
+1. Users > Authentication > SAML settings: enable SAML authentication; fill in the IdP entity
+   ID, SSO service URL, (SLO service URL), username attribute and SP entity ID; tick the signing
+   and encryption options you want (they need `web.saml.spSecret`; without it the frontend shows
+   "Invalid array settings: sp_certs_not_found_and_required"). The certificate fields are not
+   shown: the files are used. Optionally turn on JIT provisioning (Configure JIT provisioning,
+   group and media mappings). Update.
+2. Give the IdP the SP metadata from `https://zabbix.example.com/index_sso.php?metadata` (it
+   answers only while SAML is enabled in step 1). Check that its `AssertionConsumerService` and
+   `SingleLogoutService` locations are the https URLs; if they show `http://...:8080`, see
+   `baseurl` above.
+3. Without JIT provisioning, create the users in Zabbix with the usernames the IdP sends. The
+   sign-in page then shows "Sign in with Single Sign-On (SAML)".
+
+### Changing the certificates
+
+The frontend reads the files at every SAML request, and the kubelet updates a mounted Secret
+within a minute or so, so a new certificate is used without a restart. The web pods' template
+carries a `checksum/saml` annotation as well: a hash of the mounted keys of the Secrets as Helm's
+`lookup` finds them (only the hash, never the data), so `helm upgrade` after a change of a
+Secret restarts the web pods, which makes the change certain and visible. Rendered without
+cluster access (`helm template`, `--dry-run=client`, Argo CD and other GitOps tools that render
+with `helm template`), `lookup` finds nothing: the annotation is left out, a changed Secret
+doesn't restart the pods, and a missing Secret is not caught at render time (the pods wait for
+it in `ContainerCreating`). The same holds for a namespace that `helm install --create-namespace`
+has yet to create.
+
+### Other volumes
+
+`web.extraVolumes` adds volumes to the web pod and `web.extraVolumeMounts` mounts them in the
+`web` container, both as given (Kubernetes syntax), for anything else the frontend should read,
+e.g. a rebranding (`brand.conf.php`) at `/usr/share/zabbix/local/conf`:
+
+```yaml
+web:
+  extraVolumes:
+    - name: branding
+      configMap: { name: zabbix-branding }
+  extraVolumeMounts:
+    - name: branding
+      mountPath: /usr/share/zabbix/local/conf
+      readOnly: true
+```
+
+Only the volume types the "restricted" Pod Security Standard allows are accepted (`configMap`,
+`secret`, `persistentVolumeClaim`, `projected`, `emptyDir`, `downwardAPI`, `csi`, `ephemeral`;
+the same rule as `templates.folder.volume`), one source per volume. The render fails on a name
+of one of the chart's own volumes (`etc-zabbix`, `saml-certs`, ...), a mount of a volume that is
+not in `web.extraVolumes`, a mount path the chart uses itself (`/etc/zabbix`, `/tmp`,
+`/etc/zabbix/web/certs`, ...) or a directory above one (`/`, `/etc`, `/etc/zabbix/web`, ...:
+the volume would hide the chart's files, e.g. `zabbix.conf.php`), a mount path used twice, and
+with `web.saml` a path inside `/etc/zabbix/web/certs`. A path below one of the chart's own
+mounts (e.g. `/etc/zabbix/web/custom`) is a nested mount and allowed.
 
 ## Admin password
 
