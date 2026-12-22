@@ -3794,10 +3794,14 @@ Describe 'Chart' {
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={999.1.1.1/8}'); Why = 'nodeAgent.nodeCidrs: "999\.1\.1\.1/8" is not a CIDR' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.256.0/24}'); Why = 'nodeAgent.nodeCidrs: "10\.0\.256\.0/24" is not a CIDR' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={fd00::/129}'); Why = 'nodeAgent.nodeCidrs: "fd00::/129" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={1::2::3/64}'); Why = 'nodeAgent.nodeCidrs: "1::2::3/64" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={12345::/64}'); Why = 'nodeAgent.nodeCidrs: "12345::/64" is not a CIDR' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={172.20.20.140/29}'); Why = 'nodeAgent\.nodeCidrs: "172\.20\.20\.140/29" has bits set beyond the prefix; use 172\.20\.20\.136/29 \(or one /32 per node\)' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24,10.42.0.1/24}'); Why = 'nodeAgent\.nodeCidrs: "10\.42\.0\.1/24" has bits set beyond the prefix; use 10\.42\.0\.0/24 ' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={fd00::1/64}'); Why = 'nodeAgent\.nodeCidrs: "fd00::1/64" has bits set beyond the prefix; use fd00::/64 \(or one /128 per node\)' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={2001:db8::8000/96}'); Why = 'nodeAgent\.nodeCidrs: "2001:db8::8000/96" has bits set beyond the prefix; use 2001:db8::/96 ' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={FD00::1/64}'); Why = 'nodeAgent\.nodeCidrs: "FD00::1/64" has bits set beyond the prefix; use fd00::/64 ' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={::ffff:1.2.3.4/120}'); Why = 'nodeAgent\.nodeCidrs: "::ffff:1\.2\.3\.4/120" has bits set beyond the prefix; use ::ffff:1\.2\.3\.0/120 ' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'securityContext.runAsUser=1997'); Why = 'securityContext\.runAsUser is applied to every container, the node agents'' included, and would override nodeAgent\.podSecurityContext\.runAsUser' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false', 'securityContext.runAsGroup=1995'); Why = 'securityContext\.runAsGroup is applied to every container' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.setup.backoffLimit=null'); Why = 'backoffLimit must be a whole number from 0 to 3 \(got <nil>\)' }

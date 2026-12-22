@@ -335,15 +335,20 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- end }}
 {{- end }}
 
+{{/* The regex of one IPv4 octet, 0-255 without leading zeros. */}}
+{{- define "zabbix.cidrOctet" -}}
+(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])
+{{- end }}
+
 {{/* The network address of a CIDR, with the bits after the prefix cleared, as a CIDR: e.g.
      "172.20.20.140/29" gives "172.20.20.136/29" and "fd00::1/64" gives "fd00::/64" (IPv6
-     compressed, lower case; a trailing dotted IPv4 part comes back as hex groups). Renders ""
-     when the address can't be parsed (the callers' regexes check the shape first). Call with
-     the CIDR string. */}}
+     compressed, lower case; an IPv4-mapped address, ::ffff:0:0/96, with its last 32 bits as a
+     dotted IPv4 part: "::ffff:1.2.3.4/120" gives "::ffff:1.2.3.0/120"). Renders "" when the
+     address can't be parsed. Call with the CIDR string. */}}
 {{- define "zabbix.cidrNetwork" -}}
 {{- $parts := splitList "/" (toString .) }}
 {{- $addr := lower (first $parts) }}
-{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
+{{- $octet := include "zabbix.cidrOctet" . }}
 {{- $v4 := printf "^(%s\\.){3}%s$" $octet $octet }}
 {{- if and (eq (len $parts) 2) (regexMatch "^[0-9]{1,3}$" (last $parts)) }}
 {{- $p := atoi (last $parts) }}
@@ -416,7 +421,11 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- end }}
 {{- $hex := list }}
 {{- range $net }}{{ $hex = append $hex (printf "%x" .) }}{{ end }}
-{{- if ge $bestLen 2 }}
+{{- if and (eq $best 0) (eq $bestLen 5) (eq (int64 (index $net 5)) 65535) }}
+{{- /* IPv4-mapped (groups 0-4 zero, group 5 ffff): the last two groups as dotted IPv4. */}}
+{{- $g6 := int64 (index $net 6) }}{{ $g7 := int64 (index $net 7) }}
+{{- printf "::ffff:%d.%d.%d.%d/%d" (div $g6 256) (mod $g6 256) (div $g7 256) (mod $g7 256) $p }}
+{{- else if ge $bestLen 2 }}
 {{- printf "%s::%s/%d" (join ":" (slice $hex 0 $best)) (join ":" (slice $hex (add $best $bestLen | int))) $p }}
 {{- else }}
 {{- printf "%s/%d" (join ":" $hex) $p }}
@@ -433,18 +442,22 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- define "zabbix.checkCidr" -}}
 {{- /* IPv4: octets 0-255, prefix 0-32. IPv6: hex groups and colons (a trailing dotted IPv4
        part allowed), prefix 0-128. */}}
-{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
+{{- $octet := include "zabbix.cidrOctet" . }}
 {{- $v4 := printf "^(%s\\.){3}%s/(3[0-2]|[12]?[0-9])$" $octet $octet }}
 {{- $v6 := "^[0-9a-fA-F:.]*:[0-9a-fA-F:.]*/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$" }}
 {{- if not (and (kindIs "string" .cidr) (or (regexMatch $v4 .cidr) (regexMatch $v6 .cidr))) }}
 {{- fail (printf "%s: %q is not a CIDR (e.g. 10.0.0.0/24 or fd00::/64)" .path (toString .cidr)) }}
 {{- end }}
 {{- /* Compared with the address itself as a full-length prefix, so that a different but
-       equal spelling (fd00:0::/64, FD00::/64) isn't taken for host bits. An address the helper
-       can't parse renders "" on both sides and is left to the API server. */}}
+       equal spelling (fd00:0::/64, FD00::/64) isn't taken for host bits: both sides are the
+       helper's canonical form. */}}
 {{- $addr := first (splitList "/" .cidr) }}
 {{- $bits := ternary 128 32 (contains ":" $addr) }}
 {{- $net := include "zabbix.cidrNetwork" .cidr }}
+{{- if not $net }}
+{{- /* IPv6-shaped but not an address (1::2::3, 12345::, nine groups, ...). */}}
+{{- fail (printf "%s: %q is not a CIDR (e.g. 10.0.0.0/24 or fd00::/64)" .path .cidr) }}
+{{- end }}
 {{- $self := include "zabbix.cidrNetwork" (printf "%s/%d" $addr $bits) }}
 {{- if ne (first (splitList "/" $net)) (first (splitList "/" $self)) }}
 {{- fail (printf "%s: %q has bits set beyond the prefix; use %s (or one /%d per node)" .path .cidr $net $bits) }}
