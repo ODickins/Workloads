@@ -17,8 +17,14 @@
     chart's workload kinds (Singleton storage entries). The chart's cluster guard (a claim owned by
     a Singleton) is tested without a cluster: its helm lookup is fed fake objects through the
     chart's test-only value zzTestOnlyLookups.
+    With $env:FTP_TEST_KUBE_CONTEXT set, the chart is also installed into a Kubernetes cluster (each
+    workload kind in its own throwaway namespace) to check that an upgrade with the same values
+    changes nothing, and that editing the admin Secret by hand does restart the pod. Without it
+    those tests are skipped.
 
     Needs: Docker, helm, Pester 5+ (Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser).
+    For the cluster tests: kubectl (Docker is still needed: the image is always built) and a cluster (e.g. kind) with the Singleton CRD installed
+    (https://github.com/ODickins/SingletonOperator); the pods do not need to start.
 
 .EXAMPLE
     Invoke-Pester ./app/ftp-server/tests -Output Detailed
@@ -30,8 +36,14 @@
     $c.TestResult.Enabled = $true; $c.TestResult.OutputFormat = 'JUnitXml'
     Invoke-Pester -Configuration $c
 
+.EXAMPLE
+    # Also run the cluster tests against a kind cluster
+    $env:FTP_TEST_KUBE_CONTEXT = 'kind-kind'
+    Invoke-Pester ./app/ftp-server/tests -Output Detailed
+
 .NOTES
-    $env:FTP_TEST_KEEP = '1' keeps the containers, network and volumes for debugging.
+    $env:FTP_TEST_KEEP = '1' keeps the containers, network and volumes (and the cluster test
+    namespaces) for debugging.
 #>
 
 BeforeAll {
@@ -689,6 +701,39 @@ Describe 'Chart' {
     }
 
 
+    It 'hashes the admin Secret it renders into checksum/admin as <_>' -ForEach 'Deployment', 'StatefulSet', 'Singleton' {
+        function Get-AdminHash([string]$Text) {
+            $doc = Get-Doc $Text 'Secret'
+            $u = [regex]::Match($doc, '(?m)^  username: (\S+)$').Groups[1].Value
+            $p = [regex]::Match($doc, '(?m)^  password: (\S+)$').Groups[1].Value
+            # Mirrors ftp-server.adminData's toJson (sorted keys, no spaces): tied to that format.
+            $json = '{"password":"' + $p + '","username":"' + $u + '"}'
+            -join ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json)) | ForEach-Object { $_.ToString('x2') })
+        }
+        $kind = $_
+        function Get-Checksum([string]$Text) {
+            [regex]::Match((Get-Doc $Text $kind), '(?m)^\s+checksum/admin: (\S+)$').Groups[1].Value
+        }
+        # First install: a new random password, and the checksum is of that same password (rendered
+        # twice it would be of a second one that is never saved).
+        $r = Get-Rendered "workload.kind=$_", 'ftps.enabled=false'
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        Get-Checksum $r.Text | Should -Be (Get-AdminHash $r.Text)
+        # Upgrade: the existing Secret's data, as stored.
+        $f = Join-Path $TestDrive 'secret.json'
+        $u = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('admin'))
+        $p = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('Stored-Password-1'))
+        @{ zzTestOnlyLookups = @{ 'v1/Secret/default/t-ftp-server-admin' = @{ data = @{ username = $u; password = $p } } } } |
+            ConvertTo-Json -Depth 10 | Set-Content $f
+        $r = Get-Rendered "workload.kind=$_", 'ftps.enabled=false' -Values $f
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        Get-Doc $r.Text 'Secret' | Should -Match "(?m)^  password: $([regex]::Escape($p))$"
+        Get-Checksum $r.Text | Should -Be (Get-AdminHash $r.Text)
+        # With admin.existingSecret the chart neither renders nor hashes one.
+        $r = Get-Rendered "workload.kind=$_", 'ftps.enabled=false', 'admin.existingSecret=mine'
+        $r.Text | Should -Not -Match 'checksum/admin|(?m)^kind: Secret$'
+    }
+
     # helm template has no cluster: the guard's lookup is fed by the chart's test-only value
     # zzTestOnlyLookups (see ftp-server.lookup), as a cluster would answer.
     It 'refuses to leave a Singleton that owns an existingClaim' {
@@ -724,5 +769,69 @@ Describe 'Chart' {
         $r = Get-Rendered $Set
         $r.ExitCode | Should -Not -Be 0
         $r.Text | Should -Match $Why
+    }
+}
+
+# Needs a cluster: helm lookup only sees a real Secret there, and the bug this covers (the admin
+# checksum changing on the first upgrade after an install) only shows on a real upgrade.
+Describe 'Upgrade in a cluster as <Kind>' -Skip:(-not $env:FTP_TEST_KUBE_CONTEXT) -ForEach @(
+    @{ Kind = 'Deployment' }, @{ Kind = 'StatefulSet' }, @{ Kind = 'Singleton' }
+) {
+    BeforeAll {
+        $script:Ctx = $env:FTP_TEST_KUBE_CONTEXT
+        $script:Ns  = "$Id-$($Kind.ToLowerInvariant())"
+        $script:HelmArgs = @('--kube-context', $Ctx, '-n', $Ns)
+        $script:Set = @('--set', "workload.kind=$Kind")
+        function Invoke-Kubectl { $out = kubectl --context $Ctx -n $Ns @args 2>&1; Assert-Native "kubectl $args`n$out"; $out }
+        # The one document of the workload kind in a manifest.
+        function Get-Workload([string[]]$Manifest) {
+            $d = @((($Manifest -join "`n") -split '(?m)^---\s*$') | Where-Object { $_ -match "(?m)^kind: $Kind\s*$" })
+            $d.Count | Should -Be 1 -Because "one $Kind"
+            $d[0].Trim()
+        }
+        function Get-Checksum([string]$Doc) { [regex]::Match($Doc, '(?m)^\s+checksum/admin: (\S+)$').Groups[1].Value }
+        function Get-Installed { Get-Workload (helm get manifest r @HelmArgs) }
+        # What the next upgrade with the same values would apply (lookup sees the cluster).
+        function Get-Upgrade {
+            $out = helm upgrade r "$Root/chart" @HelmArgs @Set --dry-run=server --hide-notes 2>&1
+            Assert-Native "helm upgrade --dry-run=server`n$($out -join "`n")"
+            Get-Workload $out
+        }
+        function Get-StoredHash {
+            $data = (Invoke-Kubectl get secret r-ftp-server-admin -o json | ConvertFrom-Json).data
+            $json = '{"password":"' + $data.password + '","username":"' + $data.username + '"}'
+            -join ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json)) | ForEach-Object { $_.ToString('x2') })
+        }
+
+        kubectl --context $Ctx create namespace $Ns 2>&1 | Out-Null
+        Assert-Native "create namespace $Ns"
+        Invoke-Kubectl label namespace $Ns pod-security.kubernetes.io/enforce=restricted | Out-Null
+        # No --wait: only the rendered objects matter, not the pod.
+        $out = helm install r "$Root/chart" @HelmArgs @Set 2>&1
+        Assert-Native "helm install`n$($out -join "`n")"
+    }
+
+    AfterAll {
+        if ($env:FTP_TEST_KEEP -eq '1') { Write-Host "Kept: namespace $Ns (context $Ctx)"; return }
+        helm uninstall r @HelmArgs 2>&1 | Out-Null
+        # The admin and TLS Secrets are kept by resource-policy: the namespace takes them along.
+        kubectl --context $Ctx delete namespace $Ns --wait=false 2>&1 | Out-Null
+    }
+
+    It 'hashes the admin password it saved' {
+        Get-Checksum (Get-Installed) | Should -Be (Get-StoredHash)
+    }
+
+    It 'changes nothing in the <Kind> on the next upgrade' {
+        Get-Upgrade | Should -Be (Get-Installed)
+    }
+
+    It 'changes checksum/admin (restarting the pod) when the admin password is changed in the Secret' {
+        $before = Get-Checksum (Get-Installed)
+        $pw = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((New-TestPassword)))
+        Invoke-Kubectl patch secret r-ftp-server-admin --type merge -p "{`"data`":{`"password`":`"$pw`"}}" | Out-Null
+        $after = Get-Checksum (Get-Upgrade)
+        $after | Should -Not -Be $before
+        $after | Should -Be (Get-StoredHash)
     }
 }
