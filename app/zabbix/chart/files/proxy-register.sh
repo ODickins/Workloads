@@ -467,7 +467,8 @@ done < "$WORK/extraids"
 # {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = .*) is softer: a macro of that name that this Job didn't
 # set, or that was changed since it did, is left as it is (an entry in proxy.register.macros sets
 # it whatever it is). One this Job set and that is unchanged since (e.g. by an entry of
-# proxy.register.macros that is gone now) is set to .* again. One that has the value .* and the
+# proxy.register.macros that is gone now) is set to .* again; a secret one it set is left and
+# dropped from the record instead (its value can't be checked). One that has the value .* and the
 # description this Job gives it is taken as this Job's (a run that failed between creating it and
 # recording it).
 #
@@ -482,8 +483,9 @@ done < "$WORK/extraids"
 # can't be checked), is left as it is and dropped from the record, with a log line. A macro this
 # Job didn't record (set by hand) is never deleted. Those no longer wanted are dealt with first,
 # so the record never lists more than one entry per macro of ZBX_MACROS (at most 31 entries of
-# at most 55 characters: within the 2048 of a macro value). The record is saved after each macro
-# this Job creates or changes, so a run that fails halfway still knows what it set.
+# at most 55 characters: within the 2048 of a macro value). The record is saved right after each
+# macro this Job creates or changes, so a run that fails halfway leaves at most the one it was
+# writing unrecorded, which later runs then take as set by hand (never deleted).
 set -f
 REC_MACRO='"{$K8S.REGISTER.MACROS}"'
 REC_DESC="Set by the zabbix Helm chart's proxy register Job: the macros of this host that it set (proxy.register.macros, hideDiscoveredNodes), as hostmacroid:name hash:value hash. When one is no longer wanted the Job deletes it only if it is listed here and unchanged. Without this macro the Job deletes none."
@@ -612,6 +614,11 @@ while IFS="$TAB" read -r kind name val desc; do
             elif [ "${old##*:}" = "$(h16 "$(plain "$val")")" ]; then
                 rec_new="$rec_new $old"
                 continue
+            elif [ "${old##*:}" = - ]; then
+                # A secret this Job set (an entry of proxy.register.macros that is gone now): its
+                # value can't be read back, so it may have been changed by hand since.
+                log "NOTE: left the secret $what as it is: this Job set it (proxy.register.macros no longer has it), but a secret value can't be read back through the API to check that it is still the one this Job set, so $by doesn't change it. Delete it by hand (Data collection > Hosts > the host > Macros) to let $by set it; no longer recorded"
+                continue
             fi
             # This Job's, unchanged since, with another value (an entry of
             # proxy.register.macros that is gone now): set as hideDiscoveredNodes wants it.
@@ -638,7 +645,7 @@ while IFS="$TAB" read -r kind name val desc; do
     macro_get "\"hostmacroids\":[\"$m_id\"]"
     [ -n "$m_id" ] || die "the $what is gone right after usermacro.$( [ "$done_what" = created ] && printf create || printf update)"
     rec_new="$rec_new $m_entry"
-    # Recorded at once: a run that fails later still knows it set this one.
+    # Recorded at once: a run that fails later still has this one in the record.
     [ "$m_entry" = "$old" ] || rec_save "$(rec_union)"
     log "$done_what $what ($by)"
 done < "$WORK/macros"

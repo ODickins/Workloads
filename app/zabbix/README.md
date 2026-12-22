@@ -1511,9 +1511,12 @@ changes; the next run completes them.
 
 `proxy.register.macros` sets more user macros on `k8s-<clusterName>` (with
 `kubernetesMonitoring`), e.g. the template's filters and thresholds, or credentials of your own
-templates linked with `templates.link`. Macro name (quoted in YAML) -> value; a value is a string
-(a number is written as it reads; `true`/`false` must be quoted), or a map with `type` `text`
-(default) or `secret`, and an optional `description`:
+templates linked with `templates.link`. Macro name (quoted in YAML) -> value; a value is a string,
+a plain whole number such as `5`, or a map with `type` `text` (default) or `secret`, and an
+optional `description`. Quote values that aren't plain integers: YAML reads `1.10` as the number
+1.1 and `0123` as octal (83); a decimal, an exponent or a whole number of ±2^53 or beyond is refused
+unquoted (it can't be written back as written; `0123` and `0x1F` can't be told apart from 83 and
+31, so quote them too), and `true`/`false` must be quoted:
 
 ```yaml
 proxy:
@@ -1542,9 +1545,14 @@ quoted one with `\"` for a quote inside and nothing after its closing quote, an 
 without `}`; an empty context is refused), values of at most 2048 characters, types, a
 `secretName` and `key` for `secret` and no inline `value` there, at most 30 entries. The Job's
 own `{$KUBE.API.URL}`, `{$KUBE.API.TOKEN}` and `{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}` are
-refused (it sets them itself), and so is its record below. An entry set to `null` is no entry
-(so a later `-f` file or `--set 'proxy.register.macros.{$A}=null'` can drop one that
-`--reuse-values` keeps).
+refused (it sets them itself), and so is its record below, in any spelling Zabbix takes as the
+same macro. Two entries that are one macro to Zabbix (`{$X:a}`, `{$X:"a"}` and `{$X: "a" }`: a
+context is the same quoted or not, and spaces after `:`, `regex:` and the closing quote don't
+count) are refused too. An entry set to `null` is no entry (so a later `-f` file or
+`--set 'proxy.register.macros.{$A}=null'` can drop one that `--reuse-values` keeps). An entry
+that isn't `null` fails the render where the Job doesn't run (full mode, or without
+`proxy.register.enabled`): set those macros on the cluster's host by hand there
+([Kubernetes monitoring](#kubernetes-monitoring)).
 
 Each run creates or updates these macros by name, with their value, type and description (a
 description you leave out stays as it is on the host); the host's other macros are left alone.
@@ -1569,11 +1577,12 @@ agents send to this proxy (`nodeAgent.serverActive` empty); `true` = always; `fa
 `true` fails the render where the chart doesn't manage the cluster's host (without
 `proxy.register` or `kubernetesMonitoring`, and in full mode: set the macro by hand there, see
 [Kubernetes monitoring](#kubernetes-monitoring)), and so does any other value, wherever it is
-set. An entry for that macro in `proxy.register.macros` wins
-over it. Unlike an entry there, it never changes a macro of that name that it didn't set: one set
-by hand (or changed by hand since) is left as it is, with a log line. One the Job set and that is
-unchanged since is set to `.*` again, e.g. after an entry `"{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}":
-"^master"` is removed from `proxy.register.macros` while `hideDiscoveredNodes` is on. A macro of
+set. An entry for that macro in `proxy.register.macros` wins over it. Unlike an entry there, it
+never changes a macro of that name that it didn't set: one set by hand (or changed by hand since)
+is left as it is, with a log line. One the Job set and that is unchanged since is set to `.*`
+again, e.g. after an entry `"{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}": "^master"` is removed from
+`proxy.register.macros` while `hideDiscoveredNodes` is on; a **secret** one the Job set that way
+is left (its value can't be checked) and dropped from the record, with a note. A macro of
 that name with the value `.*` and the description the Job gives it (left by a run that failed
 between creating and recording it) is taken as the Job's own.
 
@@ -1589,10 +1598,12 @@ hand if nothing needs it. A macro the Job didn't record (made by hand, or before
 is never deleted. Deleting `{$K8S.REGISTER.MACROS}` makes the Job forget what it set: it then
 deletes none of those macros. The record lives and goes with the host. Each run first deals with
 the recorded macros that are no longer wanted (and forgets those deleted by hand), then sets the
-wanted ones, saving the record after each, so a run that fails halfway still knows what it set.
-The record so never holds more than one entry per wanted macro: at most 31 (30 entries and the
-node filter) of at most 55 characters each, within the 2048 characters of a macro value, even
-when every entry is renamed in one upgrade.
+wanted ones, recording each right after writing it: when a run fails, at most the one it was
+writing stays unrecorded. That one is then treated as set by hand: never deleted (still named
+in `proxy.register.macros`, it is recorded by the next run). The record so never holds more than
+one entry per wanted macro: at most 31 (30 entries and the node filter) of at most 55 characters
+each, within the 2048 characters of a macro value, even when every entry is renamed in one
+upgrade.
 
 **`proxy.hostname` must be unique per central server.** Two clusters with the same proxy name
 would share one proxy on the central server, and each register Job would replace the other's
@@ -1826,7 +1837,7 @@ nodeAgent:
 | `proxy.register.takeOver` | `false` | `true`: adopt a proxy named `proxy.hostname` that no `{$K8S.PROXY.CLUSTER:"<name>"}` macro records (made by hand), and a host `k8s-<clusterName>` monitored by the server or a proxy group (refused otherwise). For one upgrade. See [Registering on the central server](#registering-on-the-central-server). |
 | `proxy.register.hostGroup` | `Kubernetes clusters` | Group of the cluster's host. |
 | `proxy.register.template` | `Kubernetes Cluster by HTTP` | Template linked to the cluster's host. With `kubernetesMonitoring.templates.enabled`: "Kubernetes Cluster by HTTP (extended)" instead (another value is refused), and a host linked to the vendor template is moved to it. |
-| `proxy.register.macros` | `{}` | More macros on the cluster's host (with `kubernetesMonitoring`): name -> value, or `{value, type: text, description}`, or `{type: secret, secretName, key, description}` (the value from a Secret). Created or updated on every run, even one made by hand before (it is the chart's from then on); a removed one is deleted if the Job set it and it is unchanged (not a secret one). A `null` entry is no entry. At most 30. See [More macros on the cluster's host](#more-macros-on-the-clusters-host-proxyregistermacros-hidediscoverednodes). |
+| `proxy.register.macros` | `{}` | More macros on the cluster's host (with `kubernetesMonitoring`): name -> value, or `{value, type: text, description}`, or `{type: secret, secretName, key, description}` (the value from a Secret). Created or updated on every run, even one made by hand before (it is the chart's from then on); a removed one is deleted if the Job set it and it is unchanged (not a secret one). A `null` entry is no entry. Quote values that aren't plain integers. At most 30. Set without `proxy.register` (or in full mode) it fails the render. See [More macros on the cluster's host](#more-macros-on-the-clusters-host-proxyregistermacros-hidediscoverednodes). |
 | `proxy.register.hideDiscoveredNodes` | `auto` | `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` on the cluster's host: no "Node <name>" hosts discovered next to the node agents' hosts. `auto` = with node agents that send to this proxy; `true` (fails without `proxy.register` and `kubernetesMonitoring`, e.g. in full mode); `false`. Never changes a macro of that name set by hand. |
 | `proxy.register.timeoutSeconds` | `120` | How long the Job waits for the API and the ServiceAccount token; then it fails, and the release with it. Its limit is this + 120 s (within Helm's default `--timeout` 5m). |
 | `proxy.register.backoffLimit` | `2` | Retries, 0 to 3. |

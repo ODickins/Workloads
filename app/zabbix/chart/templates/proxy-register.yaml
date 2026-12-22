@@ -195,7 +195,7 @@ spec:
             sources:
               {{- range . }}
               - secret:
-                  name: {{ .secretName }}
+                  name: {{ .secretName | quote }}
                   items:
                     - key: {{ .key | quote }}
                       path: {{ .file }}

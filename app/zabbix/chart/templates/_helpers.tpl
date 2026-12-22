@@ -1053,6 +1053,14 @@ spec:
 {{- if and (kindIs "map" $p.register) (not (kindIs "invalid" $p.register.hideDiscoveredNodes)) }}
 {{- $_ := include "zabbix.proxy.hideDiscoveredNodes" . }}
 {{- end }}
+{{- /* proxy.register.macros likewise: set (an entry that isn't null) where the register Job
+     doesn't run fails instead of being ignored. */}}
+{{- if and (kindIs "map" $p.register) (not (and $p.enabled $p.register.enabled)) }}
+{{- $m := $p.register.macros }}
+{{- $set := and (not (kindIs "invalid" $m)) (not (kindIs "map" $m)) }}
+{{- if kindIs "map" $m }}{{ range $_, $v := $m }}{{ if not (kindIs "invalid" $v) }}{{ $set = true }}{{ end }}{{ end }}{{ end }}
+{{- if $set }}{{ fail "proxy.register.macros is set, but only the register Job sets those macros, on the cluster's host k8s-<clusterName>, and it runs only with proxy.enabled and proxy.register.enabled (remote mode): turn those on, or remove proxy.register.macros. In full mode (or without proxy.register) the chart doesn't manage the cluster's host: set the macros on it yourself, with its other macros (README, Kubernetes monitoring: \"create the cluster's host\")" }}{{ end }}
+{{- end }}
 {{- $km := .Values.kubernetesMonitoring }}
 {{- if $km.enabled }}
 {{- range $k := list "apiServerPeers" "stateMetricsPeers" "nodeExporterPeers" }}
@@ -1095,6 +1103,21 @@ spec:
 {{- end }}
 {{- end }}
 
+{{/* A valid user macro name as Zabbix compares names (CUserMacro's trimMacro, through
+     CUserMacroParser): {$NAME}, or {$NAME:"context"} / {$NAME:regex:"..."} with the context
+     unquoted (\" read as ") and the spaces after ":", "regex:" and the closing quote dropped.
+     An unquoted context is taken as it is, up to "}" (its trailing spaces count). */}}
+{{- define "zabbix.macroKey" -}}
+{{- if contains ":" . }}
+{{- $base := regexReplaceAll `^(\{\$[A-Z0-9_.]+):.*$` . "${1}" }}
+{{- $ctx := regexReplaceAll `^ +` (regexReplaceAll `^\{\$[A-Z0-9_.]+:(.*)\}$` . "${1}") "" }}
+{{- $re := "" }}
+{{- if hasPrefix "regex:" $ctx }}{{ $re = "regex:" }}{{ $ctx = regexReplaceAll `^ +` (trimPrefix "regex:" $ctx) "" }}{{ end }}
+{{- if hasPrefix "\"" $ctx }}{{ $ctx = regexReplaceAll `^"(.*)" *$` $ctx "${1}" | replace "\\\"" "\"" }}{{ end }}
+{{- printf "%s:%s\"%s\"}" $base $re $ctx }}
+{{- else }}{{ . }}{{ end }}
+{{- end }}
+
 {{/* The extra macros the register Job sets on the cluster's host, as a JSON list of
      {kind, name, value, secretName, key, description, hasDescription}: proxy.register.macros
      (kind text or secret, sorted by name), then {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = ".*"
@@ -1113,6 +1136,7 @@ spec:
 {{- range $name, $v := $m0 }}{{ if not (kindIs "invalid" $v) }}{{ $_ := set $m $name $v }}{{ end }}{{ end }}
 {{- if and $m (not .Values.kubernetesMonitoring.enabled) }}{{ fail "proxy.register.macros: the register Job sets them on the cluster's host k8s-<clusterName>, which it only manages with kubernetesMonitoring.enabled: turn it on, or remove proxy.register.macros" }}{{ end }}
 {{- if gt (len $m) 30 }}{{ fail (printf "proxy.register.macros has %d macros: at most 30 (the Job's record of what it set is one macro value of at most 2048 characters)" (len $m)) }}{{ end }}
+{{- $seen := dict }}
 {{- range $name, $v := $m }}
 {{- $what := printf "proxy.register.macros %q" $name }}
 {{- /* Zabbix's rules (CUserMacroParser): the context (after "regex:" for a regular
@@ -1126,10 +1150,15 @@ spec:
 {{- if or $badName (regexMatch "[[:cntrl:]]" $name) (gt (len (splitList "" $name)) 255) }}
 {{- fail (printf "%s is not a Zabbix user macro name: {$NAME} or {$NAME:\"context\"} (also {$NAME:context} and {$NAME:regex:\"...\"}; a quoted context with \\\" for a quote and nothing after its closing quote, an unquoted one not empty and without \"}\"), NAME of A-Z, 0-9, \"_\" and \".\", at most 255 characters, no control characters. Quote it in YAML (\"{$MY.MACRO}\": value)" $what) }}
 {{- end }}
-{{- if or (has $name (list "{$KUBE.API.URL}" "{$KUBE.API.TOKEN}")) (regexMatch "^\\{\\$HTTP\\.TLS\\.VERIFY:\\s*\"?Kubernetes Cluster\"?\\s*\\}$" $name) }}
+{{- /* The name as Zabbix compares macros (its trimMacro): {$X:a}, {$X: "a" } and {$X:"a"} are one
+     macro, so two such entries would set the same one. */}}
+{{- $key := include "zabbix.macroKey" $name }}
+{{- with get $seen $key }}{{ fail (printf "%s and %q are the same macro to Zabbix (a context is the same quoted or not, and spaces after \":\", \"regex:\" and the closing quote don't count): keep one" $what .) }}{{ end }}
+{{- $_ := set $seen $key $name }}
+{{- if or (has $key (list "{$KUBE.API.URL}" "{$KUBE.API.TOKEN}" "{$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"}")) (regexMatch "^\\{\\$HTTP\\.TLS\\.VERIFY:\\s*\"?Kubernetes Cluster\"?\\s*\\}$" $name) }}
 {{- fail (printf "%s: the register Job sets {$KUBE.API.URL}, {$KUBE.API.TOKEN} and {$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"} on the cluster's host itself (on every run), so proxy.register.macros can't set them. Remove it" $what) }}
 {{- end }}
-{{- if eq $name "{$K8S.REGISTER.MACROS}" }}
+{{- if eq $key "{$K8S.REGISTER.MACROS}" }}
 {{- fail (printf "%s: that is the register Job's record of the macros it set (README, Registering on the central server). Remove it" $what) }}
 {{- end }}
 {{- $e := dict "name" $name "kind" "text" "hasDescription" false "description" "" }}
@@ -1158,8 +1187,17 @@ spec:
 {{- end }}
 {{- if eq $e.kind "text" }}
 {{- if or (kindIs "float64" $v) (kindIs "int64" $v) (kindIs "int" $v) }}
-{{- /* Numbers as written: a whole number from a values file (float64) without an exponent. */}}
-{{- if and (kindIs "float64" $v) (eq $v (floor $v)) }}{{ $v = int64 $v }}{{ end }}
+{{- /* A values file gives every number as a float64 (--set: whole numbers as int64), so its
+     spelling is lost: 1.10 reads 1.1, 1e21 and 12345678901234567890 can't be written back
+     exactly. Only a whole number below 2^53 (exact in a float64) is taken, as an integer;
+     anything else must be quoted. (0123 and 0x1F read as the whole numbers 83 and 31: that
+     can't be told apart here, the docs say to quote them.) */}}
+{{- if kindIs "float64" $v }}
+{{- if not (and (eq $v (floor $v)) (lt $v 9007199254740992.0) (gt $v -9007199254740992.0)) }}
+{{- fail (printf "%s: quote the value (\"1.10\", not 1.10): YAML reads it as a number, and only a whole number below 2^53 is written as it reads; a decimal, an exponent or a bigger number would be changed" $what) }}
+{{- end }}
+{{- $v = int64 $v }}
+{{- end }}
 {{- $v = toString $v }}
 {{- end }}
 {{- if not (kindIs "string" $v) }}
