@@ -116,6 +116,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- include "zabbix.validateNodeAgent" . }}
 {{- include "zabbix.validateProxy" . }}
 {{- include "zabbix.validateTemplates" . }}
+{{- include "zabbix.validateWeb" . }}
 {{- range $k := list "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
 {{- if hasKey $.Values.podLabels $k }}{{ fail (printf "podLabels must not set %s (used by the selectors)" $k) }}{{ end }}
 {{- end }}
@@ -305,7 +306,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- end }}
 {{- /* Added after the first chart versions: unset means false, so values from before (helm
        upgrade --reuse-values) still render. */}}
-{{- range $path := list "kubernetesMonitoring.templates.enabled" "templates.folder.enabled" }}
+{{- range $path := list "kubernetesMonitoring.templates.enabled" "templates.folder.enabled" "web.saml.enabled" }}
 {{- include "zabbix.checkBool" (dict "root" $ "path" $path "nilOk" true) }}
 {{- end }}
 {{- end }}
@@ -332,6 +333,135 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- fail (printf "%s must be true or false, got %s %s" .path (kindOf $x) (toJson $x)) }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- end }}
+
+{{/* The regex of one IPv4 octet, 0-255 without leading zeros. */}}
+{{- define "zabbix.cidrOctet" -}}
+(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])
+{{- end }}
+
+{{/* The network address of a CIDR, with the bits after the prefix cleared, as a CIDR: e.g.
+     "172.20.20.140/29" gives "172.20.20.136/29" and "fd00::1/64" gives "fd00::/64" (IPv6
+     compressed, lower case; an IPv4-mapped address, ::ffff:0:0/96, with its last 32 bits as a
+     dotted IPv4 part: "::ffff:1.2.3.4/120" gives "::ffff:1.2.3.0/120"). Renders "" when the
+     address can't be parsed. Call with the CIDR string. */}}
+{{- define "zabbix.cidrNetwork" -}}
+{{- $parts := splitList "/" (toString .) }}
+{{- $addr := lower (first $parts) }}
+{{- $octet := include "zabbix.cidrOctet" . }}
+{{- $v4 := printf "^(%s\\.){3}%s$" $octet $octet }}
+{{- if and (eq (len $parts) 2) (regexMatch "^[0-9]{1,3}$" (last $parts)) }}
+{{- $p := atoi (last $parts) }}
+{{- if and (regexMatch $v4 $addr) (le $p 32) }}
+{{- /* IPv4: the address as one number (int64), less its remainder by 2^(32-prefix). */}}
+{{- $n := 0 }}
+{{- range splitList "." $addr }}{{ $n = add (mul $n 256) (atoi .) }}{{ end }}
+{{- $blk := 1 }}
+{{- range until (int (sub 32 $p)) }}{{ $blk = mul $blk 2 }}{{ end }}
+{{- $n = sub $n (mod $n $blk) }}
+{{- printf "%d.%d.%d.%d/%d" (div $n 16777216) (mod (div $n 65536) 256) (mod (div $n 256) 256) (mod $n 256) $p }}
+{{- else if and (contains ":" $addr) (le $p 128) }}
+{{- /* IPv6: eight 16-bit groups. */}}
+{{- $ok := true }}
+{{- if contains "." $addr }}
+{{- /* A trailing dotted IPv4 part (::ffff:1.2.3.4) becomes the last two groups. */}}
+{{- $tail := regexReplaceAll "^.*:" $addr "" }}
+{{- if regexMatch $v4 $tail }}
+{{- $o := splitList "." $tail }}
+{{- $addr = printf "%s%x:%x" (trimSuffix $tail $addr) (add (mul (atoi (index $o 0)) 256) (atoi (index $o 1))) (add (mul (atoi (index $o 2)) 256) (atoi (index $o 3))) }}
+{{- else }}
+{{- $ok = false }}
+{{- end }}
+{{- end }}
+{{- $groups := list }}
+{{- $halves := splitList "::" $addr }}
+{{- if eq (len $halves) 1 }}
+{{- $groups = splitList ":" $addr }}
+{{- else if eq (len $halves) 2 }}
+{{- $l := list }}{{ if first $halves }}{{ $l = splitList ":" (first $halves) }}{{ end }}
+{{- $r := list }}{{ if last $halves }}{{ $r = splitList ":" (last $halves) }}{{ end }}
+{{- $missing := sub 8 (add (len $l) (len $r)) }}
+{{- if lt $missing 1 }}{{ $ok = false }}{{ else }}
+{{- $groups = $l }}
+{{- range until (int $missing) }}{{ $groups = append $groups "0" }}{{ end }}
+{{- $groups = concat $groups $r }}
+{{- end }}
+{{- else }}
+{{- $ok = false }}
+{{- end }}
+{{- if ne (len $groups) 8 }}{{ $ok = false }}{{ end }}
+{{- range $groups }}{{ if not (regexMatch "^[0-9a-f]{1,4}$" .) }}{{ $ok = false }}{{ end }}{{ end }}
+{{- if $ok }}
+{{- /* Groups wholly within the prefix stay, those wholly after it become 0, and the group
+       the prefix ends in loses its remainder by 2^(bits of it after the prefix). */}}
+{{- $net := list }}
+{{- range $i, $g := $groups }}
+{{- $v := int64 (printf "0x%s" $g) }}
+{{- $lo := mul $i 16 }}
+{{- if le (add $lo 16) $p }}
+{{- $net = append $net $v }}
+{{- else if ge $lo $p }}
+{{- $net = append $net 0 }}
+{{- else }}
+{{- $blk := 1 }}
+{{- range until (int (sub (add $lo 16) $p)) }}{{ $blk = mul $blk 2 }}{{ end }}
+{{- $net = append $net (sub $v (mod $v $blk)) }}
+{{- end }}
+{{- end }}
+{{- /* Compressed: the first longest run of two or more zero groups becomes "::". */}}
+{{- $best := -1 }}{{ $bestLen := 0 }}{{ $cur := -1 }}{{ $curLen := 0 }}
+{{- range $i, $v := $net }}
+{{- if eq (int64 $v) 0 }}
+{{- if lt $cur 0 }}{{ $cur = $i }}{{ $curLen = 0 }}{{ end }}
+{{- $curLen = add $curLen 1 }}
+{{- if gt $curLen $bestLen }}{{ $best = $cur }}{{ $bestLen = $curLen }}{{ end }}
+{{- else }}
+{{- $cur = -1 }}
+{{- end }}
+{{- end }}
+{{- $hex := list }}
+{{- range $net }}{{ $hex = append $hex (printf "%x" .) }}{{ end }}
+{{- if and (eq $best 0) (eq $bestLen 5) (eq (int64 (index $net 5)) 65535) }}
+{{- /* IPv4-mapped (groups 0-4 zero, group 5 ffff): the last two groups as dotted IPv4. */}}
+{{- $g6 := int64 (index $net 6) }}{{ $g7 := int64 (index $net 7) }}
+{{- printf "::ffff:%d.%d.%d.%d/%d" (div $g6 256) (mod $g6 256) (div $g7 256) (mod $g7 256) $p }}
+{{- else if ge $bestLen 2 }}
+{{- printf "%s::%s/%d" (join ":" (slice $hex 0 $best)) (join ":" (slice $hex (add $best $bestLen | int))) $p }}
+{{- else }}
+{{- printf "%s/%d" (join ":" $hex) $p }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* Fails unless .cidr is an IPv4 or IPv6 CIDR whose address has no bits set beyond the prefix
+     (the API server refuses such an ipBlock.cidr at apply, which helm template doesn't catch);
+     the message names the network address to use. Call with
+     (dict "path" "nodeAgent.nodeCidrs" "cidr" .). Renders nothing. */}}
+{{- define "zabbix.checkCidr" -}}
+{{- /* IPv4: octets 0-255, prefix 0-32. IPv6: hex groups and colons (a trailing dotted IPv4
+       part allowed), prefix 0-128. */}}
+{{- $octet := include "zabbix.cidrOctet" . }}
+{{- $v4 := printf "^(%s\\.){3}%s/(3[0-2]|[12]?[0-9])$" $octet $octet }}
+{{- $v6 := "^[0-9a-fA-F:.]*:[0-9a-fA-F:.]*/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$" }}
+{{- if not (and (kindIs "string" .cidr) (or (regexMatch $v4 .cidr) (regexMatch $v6 .cidr))) }}
+{{- fail (printf "%s: %q is not a CIDR (e.g. 10.0.0.0/24 or fd00::/64)" .path (toString .cidr)) }}
+{{- end }}
+{{- /* Compared with the address itself as a full-length prefix, so that a different but
+       equal spelling (fd00:0::/64, FD00::/64) isn't taken for host bits: both sides are the
+       helper's canonical form. */}}
+{{- $addr := first (splitList "/" .cidr) }}
+{{- $bits := ternary 128 32 (contains ":" $addr) }}
+{{- $net := include "zabbix.cidrNetwork" .cidr }}
+{{- if not $net }}
+{{- /* IPv6-shaped but not an address (1::2::3, 12345::, nine groups, ...). */}}
+{{- fail (printf "%s: %q is not a CIDR (e.g. 10.0.0.0/24 or fd00::/64)" .path .cidr) }}
+{{- end }}
+{{- $self := include "zabbix.cidrNetwork" (printf "%s/%d" $addr $bits) }}
+{{- if ne (first (splitList "/" $net)) (first (splitList "/" $self)) }}
+{{- fail (printf "%s: %q has bits set beyond the prefix; use %s (or one /%d per node)" .path .cidr $net $bits) }}
 {{- end }}
 {{- end }}
 
@@ -385,14 +515,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- if not (regexMatch "^[0-3]$" (toString $na.setup.backoffLimit)) }}{{ fail (printf "nodeAgent.setup.backoffLimit must be a whole number from 0 to 3 (got %v): each retry of the setup Job signs in as Admin once, and after 5 failed logins in a row Zabbix blocks Admin's logins for a while (login_block, 30 seconds by default)" $na.setup.backoffLimit) }}{{ end }}
 {{- if and $na.nodeCidrs (not (kindIs "slice" $na.nodeCidrs)) }}{{ fail "nodeAgent.nodeCidrs must be a list of CIDRs, e.g. [10.0.0.0/24]" }}{{ end }}
 {{- range $na.nodeCidrs }}
-{{- /* IPv4: octets 0-255, prefix 0-32. IPv6: hex groups and colons (a trailing dotted IPv4
-       part allowed), prefix 0-128. */}}
-{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
-{{- $v4 := printf "^(%s\\.){3}%s/(3[0-2]|[12]?[0-9])$" $octet $octet }}
-{{- $v6 := "^[0-9a-fA-F:.]*:[0-9a-fA-F:.]*/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$" }}
-{{- if not (and (kindIs "string" .) (or (regexMatch $v4 .) (regexMatch $v6 .))) }}
-{{- fail (printf "nodeAgent.nodeCidrs: %q is not a CIDR (e.g. 10.0.0.0/24 or fd00::/64)" (toString .)) }}
-{{- end }}
+{{- include "zabbix.checkCidr" (dict "path" "nodeAgent.nodeCidrs" "cidr" .) }}
 {{- end }}
 {{- $target := include "zabbix.nodeAgent.target" . }}
 {{- if eq $target "remote" }}
@@ -935,7 +1058,22 @@ spec:
 {{- if not .hostGroup }}{{ fail "proxy.register.hostGroup must not be empty" }}{{ end }}
 {{- if not (regexMatch "^[0-9]{1,5}$" (toString .timeoutSeconds)) }}{{ fail "proxy.register.timeoutSeconds must be a whole number of seconds" }}{{ end }}
 {{- if not (regexMatch "^[0-3]$" (toString .backoffLimit)) }}{{ fail (printf "proxy.register.backoffLimit must be a whole number from 0 to 3 (got %v)" .backoffLimit) }}{{ end }}
+{{- /* macros and hideDiscoveredNodes (fails on what the Job can't set). */}}
+{{- $_ := include "zabbix.proxy.registerMacros" $ }}
 {{- end }}{{ end }}
+{{- end }}
+{{- /* hideDiscoveredNodes wherever it is set: an invalid value, or true where the chart doesn't
+     manage the cluster's host (proxy.register off, full mode), fails instead of being ignored. */}}
+{{- if and (kindIs "map" $p.register) (not (kindIs "invalid" $p.register.hideDiscoveredNodes)) }}
+{{- $_ := include "zabbix.proxy.hideDiscoveredNodes" . }}
+{{- end }}
+{{- /* proxy.register.macros likewise: set (an entry that isn't null) where the register Job
+     doesn't run fails instead of being ignored. */}}
+{{- if and (kindIs "map" $p.register) (not (and $p.enabled $p.register.enabled)) }}
+{{- $m := $p.register.macros }}
+{{- $set := and (not (kindIs "invalid" $m)) (not (kindIs "map" $m)) }}
+{{- if kindIs "map" $m }}{{ range $_, $v := $m }}{{ if not (kindIs "invalid" $v) }}{{ $set = true }}{{ end }}{{ end }}{{ end }}
+{{- if $set }}{{ fail "proxy.register.macros is set, but only the register Job sets those macros, on the cluster's host k8s-<clusterName>, and it runs only with proxy.enabled and proxy.register.enabled (remote mode): turn those on, or remove proxy.register.macros. In full mode (or without proxy.register) the chart doesn't manage the cluster's host: set the macros on it yourself, with its other macros (README, Kubernetes monitoring: \"create the cluster's host\")" }}{{ end }}
 {{- end }}
 {{- $km := .Values.kubernetesMonitoring }}
 {{- if $km.enabled }}
@@ -957,6 +1095,147 @@ spec:
      The context is quoted; proxy.hostname has no quotes or backslashes (validated). */}}
 {{- define "zabbix.proxy.recordMacro" -}}
 {{- printf "{$K8S.PROXY.CLUSTER:\"%s\"}" (toString .Values.proxy.hostname) | toJson }}
+{{- end }}
+
+{{/* proxy.register.hideDiscoveredNodes: "true" when the register Job sets
+     {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = ".*" on the cluster's host, else empty. auto (or
+     unset, e.g. --reuse-values from a chart without it) = on with node agents that send to this
+     release's proxy. Needs proxy.register and kubernetesMonitoring (there is no cluster host
+     without them): true without them fails. Other values fail. */}}
+{{- define "zabbix.proxy.hideDiscoveredNodes" -}}
+{{- $r := .Values.proxy.register }}
+{{- $h := $r.hideDiscoveredNodes }}
+{{- if kindIs "invalid" $h }}{{ $h = "auto" }}{{ end }}
+{{- if not (or (kindIs "bool" $h) (and (kindIs "string" $h) (eq $h "auto"))) }}
+{{- fail (printf "proxy.register.hideDiscoveredNodes must be auto, true or false (true and false as booleans, not strings), got %s %s" (kindOf $h) (toJson $h)) }}
+{{- end }}
+{{- $on := and .Values.proxy.enabled $r.enabled .Values.kubernetesMonitoring.enabled }}
+{{- if kindIs "bool" $h }}
+{{- if and $h (not $on) }}{{ fail "proxy.register.hideDiscoveredNodes is true, but the register Job only manages the cluster's host k8s-<clusterName> with proxy.enabled, proxy.register.enabled and kubernetesMonitoring.enabled (remote mode): turn those on, or set hideDiscoveredNodes to auto or false. In full mode (or without proxy.register) the chart doesn't manage the cluster's host: set {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = .* on it yourself (README, Kubernetes monitoring: \"With nodeAgent, every node appears twice\")" }}{{ end }}
+{{- if $h }}true{{ end }}
+{{- else if and $on (eq (include "zabbix.nodeAgent.target" .) "proxy") }}true
+{{- end }}
+{{- end }}
+
+{{/* A valid user macro name as Zabbix compares names (CUserMacro's trimMacro, through
+     CUserMacroParser): {$NAME}, or {$NAME:"context"} / {$NAME:regex:"..."} with the context
+     unquoted (\" read as ") and the spaces after ":", "regex:" and the closing quote dropped.
+     An unquoted context is taken as it is, up to "}" (its trailing spaces count). */}}
+{{- define "zabbix.macroKey" -}}
+{{- if contains ":" . }}
+{{- $base := regexReplaceAll `^(\{\$[A-Z0-9_.]+):.*$` . "${1}" }}
+{{- $ctx := regexReplaceAll `^ +` (regexReplaceAll `^\{\$[A-Z0-9_.]+:(.*)\}$` . "${1}") "" }}
+{{- $re := "" }}
+{{- if hasPrefix "regex:" $ctx }}{{ $re = "regex:" }}{{ $ctx = regexReplaceAll `^ +` (trimPrefix "regex:" $ctx) "" }}{{ end }}
+{{- if hasPrefix "\"" $ctx }}{{ $ctx = regexReplaceAll `^"(.*)" *$` $ctx "${1}" | replace "\\\"" "\"" }}{{ end }}
+{{- printf "%s:%s\"%s\"}" $base $re $ctx }}
+{{- else }}{{ . }}{{ end }}
+{{- end }}
+
+{{/* The extra macros the register Job sets on the cluster's host, as a JSON list of
+     {kind, name, value, secretName, key, description, hasDescription}: proxy.register.macros
+     (kind text or secret, sorted by name), then {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = ".*"
+     (kind default) with hideDiscoveredNodes, unless proxy.register.macros has it. Fails on
+     values the Job can't set (names, types, the macros the Job owns). [] without proxy.register
+     or kubernetesMonitoring. */}}
+{{- define "zabbix.proxy.registerMacros" -}}
+{{- $r := .Values.proxy.register }}
+{{- $out := list }}
+{{- if and .Values.proxy.enabled $r.enabled }}
+{{- $m0 := $r.macros }}
+{{- if kindIs "invalid" $m0 }}{{ $m0 = dict }}{{ end }}
+{{- if not (kindIs "map" $m0) }}{{ fail (printf "proxy.register.macros must be a map of macro name -> value (see values.yaml), got %s" (kindOf $m0)) }}{{ end }}
+{{- /* A null entry is no entry (so that a later -f or --set "...=null" can drop one). */}}
+{{- $m := dict }}
+{{- range $name, $v := $m0 }}{{ if not (kindIs "invalid" $v) }}{{ $_ := set $m $name $v }}{{ end }}{{ end }}
+{{- if and $m (not .Values.kubernetesMonitoring.enabled) }}{{ fail "proxy.register.macros: the register Job sets them on the cluster's host k8s-<clusterName>, which it only manages with kubernetesMonitoring.enabled: turn it on, or remove proxy.register.macros" }}{{ end }}
+{{- if gt (len $m) 30 }}{{ fail (printf "proxy.register.macros has %d macros: at most 30 (the Job's record of what it set is one macro value of at most 2048 characters)" (len $m)) }}{{ end }}
+{{- $seen := dict }}
+{{- range $name, $v := $m }}
+{{- $what := printf "proxy.register.macros %q" $name }}
+{{- /* Zabbix's rules (CUserMacroParser): the context (after "regex:" for a regular
+     expression) is either quoted, "...", with \" for a quote inside and nothing but spaces after
+     the closing quote, or unquoted: anything up to the first "}", not starting with a quote. Spaces
+     before it (and before "regex:") don't count. An empty quoted context ({$X:""}) is accepted;
+     an empty unquoted one ({$X:}), which Zabbix allows, is refused here. */}}
+{{- $ctx := `("([^"\\]|\\+[^\\])*" *|[^ "}][^}]*)\}$` }}
+{{- $badName := not (regexMatch (printf `^\{\$[A-Z0-9_.]+(: *%s|\}$)` $ctx) $name) }}
+{{- if regexMatch `^\{\$[A-Z0-9_.]+: *regex:` $name }}{{ $badName = not (regexMatch (printf `^\{\$[A-Z0-9_.]+: *regex: *%s` $ctx) $name) }}{{ end }}
+{{- if or $badName (regexMatch "[[:cntrl:]]" $name) (gt (len (splitList "" $name)) 255) }}
+{{- fail (printf "%s is not a Zabbix user macro name: {$NAME} or {$NAME:\"context\"} (also {$NAME:context} and {$NAME:regex:\"...\"}; a quoted context with \\\" for a quote and nothing after its closing quote, an unquoted one not empty and without \"}\"), NAME of A-Z, 0-9, \"_\" and \".\", at most 255 characters, no control characters. Quote it in YAML (\"{$MY.MACRO}\": value)" $what) }}
+{{- end }}
+{{- /* The name as Zabbix compares macros (its trimMacro): {$X:a}, {$X: "a" } and {$X:"a"} are one
+     macro, so two such entries would set the same one. */}}
+{{- $key := include "zabbix.macroKey" $name }}
+{{- with get $seen $key }}{{ fail (printf "%s and %q are the same macro to Zabbix (a context is the same quoted or not, and spaces after \":\", \"regex:\" and the closing quote don't count): keep one" $what .) }}{{ end }}
+{{- $_ := set $seen $key $name }}
+{{- /* (By $key: {$HTTP.TLS.VERIFY:Kubernetes Cluster} and {$HTTP.TLS.VERIFY: "Kubernetes Cluster" }
+     too; {$HTTP.TLS.VERIFY:Kubernetes Cluster }, its unquoted trailing space counting, is
+     another macro.) */}}
+{{- if has $key (list "{$KUBE.API.URL}" "{$KUBE.API.TOKEN}" "{$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"}") }}
+{{- fail (printf "%s: the register Job sets {$KUBE.API.URL}, {$KUBE.API.TOKEN} and {$HTTP.TLS.VERIFY:\"Kubernetes Cluster\"} on the cluster's host itself (on every run), so proxy.register.macros can't set them. Remove it" $what) }}
+{{- end }}
+{{- if eq $key "{$K8S.REGISTER.MACROS}" }}
+{{- fail (printf "%s: that is the register Job's record of the macros it set (README, Registering on the central server). Remove it" $what) }}
+{{- end }}
+{{- $e := dict "name" $name "kind" "text" "hasDescription" false "description" "" }}
+{{- if kindIs "map" $v }}
+{{- range $k, $_ := $v }}
+{{- if not (has $k (list "value" "type" "description" "secretName" "key")) }}{{ fail (printf "%s: unknown key %q (value, type, description; secretName and key with type secret)" $what $k) }}{{ end }}
+{{- end }}
+{{- $type := $v.type | default "text" }}
+{{- if not (has $type (list "text" "secret")) }}{{ fail (printf "%s: type must be text or secret, got %s" $what (toJson $type)) }}{{ end }}
+{{- if hasKey $v "description" }}
+{{- if not (kindIs "string" $v.description) }}{{ fail (printf "%s: description must be a string, got %s" $what (kindOf $v.description)) }}{{ end }}
+{{- /* (Zabbix allows 65535; the Job gets every macro in one environment variable.) */}}
+{{- $dchars := len (splitList "" $v.description) }}
+{{- if gt $dchars 2048 }}{{ fail (printf "%s: the description is %d characters long: at most 2048 here" $what $dchars) }}{{ end }}
+{{- $_ := set $e "description" $v.description }}{{ $_ := set $e "hasDescription" true }}
+{{- end }}
+{{- if eq $type "secret" }}
+{{- if hasKey $v "value" }}{{ fail (printf "%s: type secret takes its value from a Secret (secretName and key), never inline: remove value" $what) }}{{ end }}
+{{- $sn := $v.secretName | default "" | toString }}
+{{- $sk := $v.key | default "" | toString }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$" $sn) }}{{ fail (printf "%s: type secret needs secretName, the name of a Secret in the release namespace (got %q)" $what $sn) }}{{ end }}
+{{- if not (regexMatch "^[-._a-zA-Z0-9]{1,253}$" $sk) }}{{ fail (printf "%s: type secret needs key, the Secret's key that holds the value (got %q)" $what $sk) }}{{ end }}
+{{- $_ := set $e "kind" "secret" }}{{ $_ := set $e "secretName" $sn }}{{ $_ := set $e "key" $sk }}
+{{- else }}
+{{- if or (hasKey $v "secretName") (hasKey $v "key") }}{{ fail (printf "%s: secretName and key are for type secret (set type: secret), not text" $what) }}{{ end }}
+{{- if not (hasKey $v "value") }}{{ fail (printf "%s: type text needs a value" $what) }}{{ end }}
+{{- $v = $v.value }}
+{{- end }}
+{{- end }}
+{{- if eq $e.kind "text" }}
+{{- if or (kindIs "float64" $v) (kindIs "int64" $v) (kindIs "int" $v) }}
+{{- /* A values file gives every number as a float64 (--set: whole numbers as int64), so its
+     spelling is lost: 1.10 reads 1.1, 1e21 and 12345678901234567890 can't be written back
+     exactly. Only a whole number below 2^53 (exact in a float64) is taken, written as a plain
+     integer (1.0, 1e3, -0, 0x1F and 0123 become 1, 1000, 0, 31 and 83: that can't be told apart
+     here, the docs say to quote what must keep its spelling); a fraction or a bigger number is
+     refused. */}}
+{{- if kindIs "float64" $v }}
+{{- if not (and (eq $v (floor $v)) (lt $v 9007199254740992.0) (gt $v -9007199254740992.0)) }}
+{{- fail (printf "%s: quote the value (\"1.10\", not 1.10): YAML reads it as a number, and unquoted only whole numbers below 2^53 are taken, written as plain integers (1.0, 1e3, 0x1F and 0123 become 1, 1000, 31 and 83); a fraction or a bigger number is refused. Quote anything whose spelling matters" $what) }}
+{{- end }}
+{{- $v = int64 $v }}
+{{- end }}
+{{- $v = toString $v }}
+{{- end }}
+{{- if not (kindIs "string" $v) }}
+{{- fail (printf "%s: the value must be a string (quote it: \"true\"), a number, or a map { value, type, description } (type secret: { type: secret, secretName, key }), got %s" $what (kindOf $v)) }}
+{{- end }}
+{{- $chars := len (splitList "" $v) }}
+{{- if gt $chars 2048 }}{{ fail (printf "%s: the value is %d characters long: Zabbix allows at most 2048" $what $chars) }}{{ end }}
+{{- $_ := set $e "value" $v }}
+{{- end }}
+{{- $out = append $out $e }}
+{{- end }}
+{{- if and (include "zabbix.proxy.hideDiscoveredNodes" .) (not (hasKey $m "{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}")) }}
+{{- $out = append $out (dict "kind" "default" "name" "{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}" "value" ".*" "hasDescription" true
+      "description" "Set by the zabbix Helm chart's proxy register Job (proxy.register.hideDiscoveredNodes): the node agents provide the nodes' hosts, so this template discovers no node hosts.") }}
+{{- end }}
+{{- end }}
+{{- toJson $out }}
 {{- end }}
 
 {{- define "zabbix.proxy.pskSecret" -}}
@@ -1353,8 +1632,7 @@ zabbix-api.sh: |
 {{- if not (and (kindIs "map" $v) $v) }}{{ fail "templates.folder.enabled needs templates.folder.volume: the folder's volume source, e.g. { configMap: { name: zabbix-templates } } or { persistentVolumeClaim: { claimName: zabbix-templates, readOnly: true } }" }}{{ end }}
 {{- if hasKey $v "name" }}{{ fail "templates.folder.volume is the volume source only (e.g. { configMap: { name: x } }), without a name: the chart names the volume" }}{{ end }}
 {{- if ne (len $v) 1 }}{{ fail (printf "templates.folder.volume must have exactly one volume source (configMap, persistentVolumeClaim, projected, ...), got %s" (keys $v | sortAlpha | join ", ")) }}{{ end }}
-{{- /* The volume types the "restricted" Pod Security Standard allows (the pod must stay within it). */}}
-{{- $allowed := list "configMap" "secret" "persistentVolumeClaim" "projected" "emptyDir" "downwardAPI" "csi" "ephemeral" }}
+{{- $allowed := include "zabbix.restrictedVolumeTypes" . | fromJsonArray }}
 {{- range $k, $_ := $v }}{{ if not (has $k $allowed) }}{{ fail (printf "templates.folder.volume: %s is not allowed: the pod runs under the \"restricted\" Pod Security Standard, which allows only %s volumes. Put the templates in a ConfigMap, or on a claim (persistentVolumeClaim; e.g. a local or hostPath PersistentVolume made by an administrator)" $k (join ", " $allowed)) }}{{ end }}{{ end }}
 {{- $sub := toString ($f.subPath | default "") }}
 {{- if and $sub (or (hasPrefix "/" $sub) (regexMatch "(^|/)\\.\\.(/|$)" $sub) (not (regexMatch "^[A-Za-z0-9._/-]+$" $sub))) }}{{ fail (printf "templates.folder.subPath must be a relative path inside the volume (letters, digits, \".\", \"_\", \"-\", \"/\"; no \"..\"), got %q" $sub) }}{{ end }}
@@ -1385,5 +1663,159 @@ zabbix-api.sh: |
 {{- if and (eq $mode "local") (not $adminOk) }}
 {{- fail "templates.folder.enabled needs credentials for the Zabbix API: set nodeAgent.autoregistration.apiTokenSecret (an API token of a Super admin, recommended), or let it sign in as Admin with the admin Secret (admin.setPassword or admin.existingSecret)" }}
 {{- end }}
+{{- end }}
+{{- end }}
+
+{{/* The volume types the "restricted" Pod Security Standard allows, as a JSON list: the pods must
+     stay within it (templates.folder.volume, web.extraVolumes). */}}
+{{- define "zabbix.restrictedVolumeTypes" -}}
+{{- list "configMap" "secret" "persistentVolumeClaim" "projected" "emptyDir" "downwardAPI" "csi" "ephemeral" | toJson }}
+{{- end }}
+
+{{/* "true" when lookup can see the release's namespace in the cluster, else empty (helm
+     template, --dry-run=client, a GitOps tool that renders without cluster access, or a
+     namespace that helm install --create-namespace has yet to create). Looks for the
+     kube-root-ca.crt ConfigMap, which Kubernetes puts in every namespace, so it needs no more
+     access than the chart's own objects. Call with $. */}}
+{{- define "zabbix.clusterVisible" -}}
+{{- if (include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "ConfigMap" "ns" .Release.Namespace "name" "kube-root-ca.crt") | fromJson) }}true{{ end }}
+{{- end }}
+
+{{/* "true" when the web frontend takes its SAML certificates from Secrets (web.saml.enabled),
+     else empty. web.saml may be missing (values of an earlier chart version, --reuse-values).
+     Call with $. */}}
+{{- define "zabbix.web.samlOn" -}}
+{{- $saml := .Values.web.saml }}
+{{- if and .Values.web.enabled (kindIs "map" $saml) (eq (toString (get $saml "enabled")) "true") }}true{{ end }}
+{{- end }}
+
+{{/* The keys web.saml reads from its Secrets, as JSON {idp, spKey, spCert}: idpCertSecret.key,
+     spSecret.keyKey and spSecret.certKey, each with values.yaml's default (idp.crt, sp.key,
+     sp.crt) when it is missing, null or empty (values of an earlier chart version,
+     --reuse-values). Call with $. */}}
+{{- define "zabbix.web.samlKeys" -}}
+{{- $saml := .Values.web.saml | default dict }}
+{{- $keys := dict }}
+{{- range $f := list (list "idp" "idpCertSecret" "key" "idp.crt") (list "spKey" "spSecret" "keyKey" "sp.key") (list "spCert" "spSecret" "certKey" "sp.crt") }}
+{{- $m := get $saml (index $f 1) }}
+{{- $v := "" }}
+{{- if kindIs "map" $m }}{{ $v = get $m (index $f 2) }}{{ end }}
+{{- if or (kindIs "invalid" $v) (eq (toString $v) "") }}{{ $v = index $f 3 }}{{ end }}
+{{- $_ := set $keys (index $f 0) (toString $v) }}
+{{- end }}
+{{- toJson $keys }}
+{{- end }}
+
+{{/* The files of web.saml's certificate volume, as a JSON list of {secret, key, path}: idp.crt,
+     and sp.key and sp.crt with web.saml.spSecret. Call with $. */}}
+{{- define "zabbix.web.samlFiles" -}}
+{{- $saml := .Values.web.saml }}
+{{- $keys := include "zabbix.web.samlKeys" . | fromJson }}
+{{- $files := list (dict "secret" (toString $saml.idpCertSecret.name) "key" $keys.idp "path" "idp.crt") }}
+{{- $sp := $saml.spSecret | default dict }}
+{{- if $sp.name }}
+{{- $files = append $files (dict "secret" (toString $sp.name) "key" $keys.spKey "path" "sp.key") }}
+{{- $files = append $files (dict "secret" (toString $sp.name) "key" $keys.spCert "path" "sp.crt") }}
+{{- end }}
+{{- toJson $files }}
+{{- end }}
+
+{{/* Checksum of the files web.saml mounts (for the web pod template: the frontend reads them
+     at each login, but a new pod makes the change certain and visible), from the Secrets as
+     lookup finds them: only the hash, never the data. Empty when lookup can't see the cluster
+     (zabbix.clusterVisible). Fails when it can and a Secret or key is missing, as the pod
+     would not start. Call with $. */}}
+{{- define "zabbix.web.samlChecksum" -}}
+{{- $visible := include "zabbix.clusterVisible" . }}
+{{- $data := dict }}
+{{- $complete := true }}
+{{- range $f := include "zabbix.web.samlFiles" . | fromJsonArray }}
+{{- $s := include "zabbix.lookup" (dict "root" $ "apiVersion" "v1" "kind" "Secret" "ns" $.Release.Namespace "name" $f.secret) | fromJson }}
+{{- if not $s }}
+{{- if $visible }}{{ fail (printf "web.saml: the Secret %q (for %s) is not in the namespace %q: create it first (README: SAML)" $f.secret $f.path $.Release.Namespace) }}{{ end }}
+{{- $complete = false }}
+{{- else if not (hasKey ($s.data | default dict) $f.key) }}
+{{- fail (printf "web.saml: the Secret %q has no key %q (for %s); its keys: %s" $f.secret $f.key $f.path (keys ($s.data | default dict) | sortAlpha | join ", " | default "none")) }}
+{{- else }}
+{{- $_ := set $data $f.path (get $s.data $f.key) }}
+{{- end }}
+{{- end }}
+{{- if $complete }}{{ toJson $data | sha256sum }}{{ end }}
+{{- end }}
+
+{{/* Fails on web.saml, web.extraVolumes and web.extraVolumeMounts values that would render a
+     broken web pod or one outside the "restricted" Pod Security Standard. Renders nothing. */}}
+{{- define "zabbix.validateWeb" -}}
+{{- $w := .Values.web }}
+{{- $saml := $w.saml }}
+{{- if not (or (kindIs "invalid" $saml) (kindIs "map" $saml)) }}{{ fail "web.saml must be a map (see values.yaml), not a single value; to turn it off set web.saml.enabled=false" }}{{ end }}
+{{- $samlOn := and (kindIs "map" $saml) (eq (toString (get $saml "enabled")) "true") }}
+{{- if $samlOn }}
+{{- if not $w.enabled }}{{ fail "web.saml.enabled configures the web frontend, which web.enabled=false leaves out: turn web.saml off" }}{{ end }}
+{{- $nameRe := "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$" }}
+{{- $keyRe := "^[-._a-zA-Z0-9]{1,253}$" }}
+{{- $idp := index $saml "idpCertSecret" }}
+{{- if not (kindIs "map" $idp) }}{{ fail "web.saml.idpCertSecret must be a map: { name: <Secret>, key: idp.crt }" }}{{ end }}
+{{- $name := toString (get $idp "name" | default "") }}
+{{- if not $name }}{{ fail "web.saml.enabled needs web.saml.idpCertSecret.name: the Secret with the IdP's certificate (PEM), e.g. kubectl create secret generic zabbix-saml --from-file=idp.crt=idp.pem" }}{{ end }}
+{{- if not (regexMatch $nameRe $name) }}{{ fail (printf "web.saml.idpCertSecret.name must be a Secret name (lowercase letters, digits, \"-\", \".\"), got %q" $name) }}{{ end }}
+{{- $keys := include "zabbix.web.samlKeys" . | fromJson }}
+{{- $key := $keys.idp }}
+{{- if not (regexMatch $keyRe $key) }}{{ fail (printf "web.saml.idpCertSecret.key must be a key of the Secret (letters, digits, \"-\", \"_\", \".\"), got %q" $key) }}{{ end }}
+{{- $sp := index $saml "spSecret" }}
+{{- if not (or (kindIs "invalid" $sp) (kindIs "map" $sp)) }}{{ fail "web.saml.spSecret must be a map: { name: <Secret>, keyKey: sp.key, certKey: sp.crt } (name \"\" = none)" }}{{ end }}
+{{- $spName := toString (get ($sp | default dict) "name" | default "") }}
+{{- if $spName }}
+{{- if not (regexMatch $nameRe $spName) }}{{ fail (printf "web.saml.spSecret.name must be a Secret name (lowercase letters, digits, \"-\", \".\"), got %q" $spName) }}{{ end }}
+{{- range $k, $v := dict "keyKey" $keys.spKey "certKey" $keys.spCert }}
+{{- if not (regexMatch $keyRe $v) }}{{ fail (printf "web.saml.spSecret.%s must be a key of the Secret (letters, digits, \"-\", \"_\", \".\"), got %q" $k $v) }}{{ end }}
+{{- end }}
+{{- if eq $keys.spKey $keys.spCert }}{{ fail "web.saml.spSecret.keyKey and certKey must be different keys: the SP's private key and its certificate" }}{{ end }}
+{{- end }}
+{{- $settings := index $saml "settings" }}
+{{- if not (or (kindIs "invalid" $settings) (kindIs "map" $settings)) }}{{ fail (printf "web.saml.settings must be a map of the SAML library's settings (see values.yaml), e.g. { baseurl: \"https://zabbix.example.com\" }, got %s" (kindOf $settings)) }}{{ end }}
+{{- $samlEnv := list "ZBX_CERT_STORAGE" "ZBX_SSO_SETTINGS" "ZBX_SSO_IDP_CERT" "ZBX_SSO_IDP_CERTFILE" "ZBX_SSO_SP_KEY" "ZBX_SSO_SP_KEYFILE" "ZBX_SSO_SP_CERT" "ZBX_SSO_SP_CERTFILE" }}
+{{- range $e := $w.extraEnv | default list }}
+{{- if and (kindIs "map" $e) (has (toString $e.name) $samlEnv) }}{{ fail (printf "web.extraEnv must not set %s with web.saml.enabled: the chart sets %s from web.saml" $e.name (join ", " $samlEnv)) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- /* The web pod's own volumes and the web container's own mounts (whether rendered or not). */}}
+{{- $ownVolumes := list "zabbix-db" "tmp-db" "db-source" "scripts" "hooks" "db-ca" "db-client" "etc-nginx" "etc-php" "etc-zabbix" "tmp-web" "php-session" "ssl-ca-internal" "tmp-admin-password" "admin" "saml-certs" }}
+{{- $ownPaths := list "/run/zabbix-db" "/run/secrets/zabbix-db-ca" "/run/secrets/zabbix-db-client" "/etc/nginx" "/etc/php85" "/etc/zabbix" "/tmp" "/var/lib/php/session" "/var/lib/zabbix/ssl/ssl_ca_internal" "/etc/zabbix/web/certs" }}
+{{- $allowed := include "zabbix.restrictedVolumeTypes" . | fromJsonArray }}
+{{- $vols := $w.extraVolumes }}
+{{- if not (or (kindIs "invalid" $vols) (kindIs "slice" $vols)) }}{{ fail "web.extraVolumes must be a list of volumes, e.g. [{ name: branding, configMap: { name: zabbix-branding } }]" }}{{ end }}
+{{- $names := list }}
+{{- range $i, $v := $vols | default list }}
+{{- if not (kindIs "map" $v) }}{{ fail (printf "web.extraVolumes[%d] must be a volume: a name and one volume source, e.g. { name: branding, configMap: { name: zabbix-branding } }" $i) }}{{ end }}
+{{- $n := toString (get $v "name" | default "") }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $n) }}{{ fail (printf "web.extraVolumes[%d].name must be a volume name (lowercase letters, digits, \"-\"; at most 63), got %q" $i $n) }}{{ end }}
+{{- if has $n $ownVolumes }}{{ fail (printf "web.extraVolumes[%d].name %q is taken: the web pod's own volumes are %s" $i $n (join ", " $ownVolumes)) }}{{ end }}
+{{- if has $n $names }}{{ fail (printf "web.extraVolumes: the name %q is used twice" $n) }}{{ end }}
+{{- $names = append $names $n }}
+{{- $src := omit $v "name" }}
+{{- if ne (len $src) 1 }}{{ fail (printf "web.extraVolumes[%d] (%s) must have exactly one volume source (configMap, secret, persistentVolumeClaim, ...), got %s" $i $n (keys $src | sortAlpha | join ", " | default "none")) }}{{ end }}
+{{- range $k, $_ := $src }}{{ if not (has $k $allowed) }}{{ fail (printf "web.extraVolumes[%d] (%s): %s is not allowed: the web pod runs under the \"restricted\" Pod Security Standard, which allows only %s volumes" $i $n $k (join ", " $allowed)) }}{{ end }}{{ end }}
+{{- end }}
+{{- $mounts := $w.extraVolumeMounts }}
+{{- if not (or (kindIs "invalid" $mounts) (kindIs "slice" $mounts)) }}{{ fail "web.extraVolumeMounts must be a list of volume mounts, e.g. [{ name: branding, mountPath: /usr/share/zabbix/local/conf, readOnly: true }]" }}{{ end }}
+{{- $mountPaths := list }}
+{{- range $i, $m := $mounts | default list }}
+{{- if not (kindIs "map" $m) }}{{ fail (printf "web.extraVolumeMounts[%d] must be a volume mount, e.g. { name: branding, mountPath: /usr/share/zabbix/local/conf, readOnly: true }" $i) }}{{ end }}
+{{- $n := toString (get $m "name" | default "") }}
+{{- if not (has $n $names) }}{{ fail (printf "web.extraVolumeMounts[%d]: there is no volume %q in web.extraVolumes (it mounts only those)" $i $n) }}{{ end }}
+{{- $p := toString (get $m "mountPath" | default "") }}
+{{- if not (hasPrefix "/" $p) }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath must be an absolute path, got %q" $i $p) }}{{ end }}
+{{- $p = clean $p }}
+{{- /* Not one of the chart's own mount paths, nor a directory above one (/, /etc, /etc/zabbix/web,
+       ...): mounted there, the volume would hide what the chart's mount provides (e.g.
+       /etc/zabbix/web hides zabbix.conf.php in etc-zabbix). Below one is fine (a nested mount),
+       except inside web.saml's read-only volume. */}}
+{{- range $o := $ownPaths }}
+{{- if or (eq $p "/") (eq $p $o) (hasPrefix (printf "%s/" $p) $o) }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath %s is taken: it is or contains %s; the web container's own mounts are %s" $i $p $o (join ", " $ownPaths)) }}{{ end }}
+{{- end }}
+{{- if has $p $mountPaths }}{{ fail (printf "web.extraVolumeMounts: the mountPath %s is used twice" $p) }}{{ end }}
+{{- $mountPaths = append $mountPaths $p }}
+{{- if and $samlOn (hasPrefix "/etc/zabbix/web/certs/" $p) }}{{ fail (printf "web.extraVolumeMounts[%d].mountPath %s is inside web.saml's read-only certificate volume (/etc/zabbix/web/certs)" $i $p) }}{{ end }}
 {{- end }}
 {{- end }}

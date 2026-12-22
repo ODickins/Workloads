@@ -27,6 +27,8 @@ capabilities.
 - **Kubernetes monitoring (opt-in):** `kubernetesMonitoring.enabled: true` gives Zabbix's
   "Kubernetes Cluster by HTTP" template the API access it needs (see
   [Kubernetes monitoring](#kubernetes-monitoring)).
+- **SAML single sign-on (opt-in):** `web.saml` mounts the IdP certificate (and the SP key and
+  certificate) from Secrets into the frontend; the rest is set up in the UI (see [SAML](#saml)).
 - **Zabbix templates (opt-in):** imported over the Zabbix API by a hook Job (the chart's PVC
   usage templates, your own files, links to hosts) or from a mounted folder by a sidecar (see
   [Templates](#templates)).
@@ -230,7 +232,7 @@ The same command does both:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.2.0 -n zabbix -f values.yaml
+  --version 0.3.0 -n zabbix -f values.yaml
 ```
 
 The first start creates the schema in the empty database (about a minute). The web pod becomes
@@ -289,7 +291,7 @@ ingress:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.2.0 -n zabbix -f values.yaml
+  --version 0.3.0 -n zabbix -f values.yaml
 ```
 
 The database password is generated into the `zabbix-postgresql` Secret and kept across upgrades.
@@ -354,7 +356,7 @@ kubectl -n zabbix wait --for=delete pod -l app.kubernetes.io/instance=zabbix,app
   ```powershell
   kubectl -n zabbix scale statefulset zabbix-postgresql zabbix-server --replicas=0
   # ...wait as above...
-  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.2.0 -n zabbix -f values.yaml `
+  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.3.0 -n zabbix -f values.yaml `
     --set workload.kind=Deployment --set database.bundled.persistence.existingClaim=data-zabbix-postgresql-0
   ```
   Keep `existingClaim` set from then on. (For a Singleton, the claim must also be labelled for
@@ -470,7 +472,7 @@ nodeAgent:
 ```powershell
 kubectl label namespace zabbix pod-security.kubernetes.io/enforce=privileged --overwrite
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.2.0 -n zabbix -f values.yaml --timeout 15m
+  --version 0.3.0 -n zabbix -f values.yaml --timeout 15m
 ```
 
 ### Pod Security: a deliberate exception
@@ -868,7 +870,7 @@ Invoke-Zabbix 'user.logout' @() $token | Out-Null
 | `nodeAgent.templates` | `[Linux by Zabbix agent active]` | Linked to every node, by name. `[]` = none. |
 | `nodeAgent.psk.enabled` | `true` | Encrypt with a PSK. Remote server: `true` needs `existingSecret`; `false` = unencrypted. |
 | `nodeAgent.psk.existingSecret` | `""` | Secret with keys `identity` and `psk` (32-512 hex digits). Empty: generated and kept (in-cluster server only). |
-| `nodeAgent.nodeCidrs` | `[]` | Node address ranges let in to the trapper. Required with `networkPolicy.enabled` and the in-cluster server. |
+| `nodeAgent.nodeCidrs` | `[]` | Node address ranges let in to the trapper. Required with `networkPolicy.enabled` and the in-cluster server. Each must be a network address (`10.0.0.0/24`, not `10.0.0.5/24`) or one `/32` (`/128`) per node. |
 | `nodeAgent.autoregistration.apiTokenSecret` | `{name: "", key: token}` | Secret with an API token of a Super admin for the setup Job (recommended). Empty name: the Job signs in as Admin with the admin Secret. |
 | `nodeAgent.autoregistration.takeOverPsk` | `false` | `true`: replace an autoregistration PSK that no `{$K8S.NODE.AUTOREG.PSK.IDENTITY}` macro records (refused otherwise). See [PSK](#psk). |
 | `nodeAgent.autoregistration.rotatePsk` | `false` | `true`: replace the recorded autoregistration PSK (another identity or key) with this release's. For one upgrade only, see [PSK](#psk). |
@@ -950,6 +952,26 @@ does all of this):
 | `{$KUBE.API.URL}` | `https://kubernetes.default.svc` |
 | `{$KUBE.API.TOKEN}` | the token, type **Secret text** |
 | `{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}` | `none`: kube-state-metrics is plain HTTP, and the template refuses `http://` with verification on (this also leaves the API server's certificate unverified, as the template has no CA setting) |
+| `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` | `.*` **with `nodeAgent`** (see below) |
+
+**With `nodeAgent`, every node appears twice** unless you set that last macro: the template's
+"Node discovery" rule creates a host "Node <name>" per node (from its host prototype; its items
+read node-exporter on `:9100`, "not supported" without it), and the node agents create their own
+hosts by autoregistration. The rule's filter requires the node name **not** to match
+`{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` (default `CHANGE_IF_NEEDED`), so `.*` on the cluster's host
+stops it: no node hosts are discovered (the cluster-level node items, such as "Node count",
+stay). The chart never creates the cluster's host in full mode, so set the macro there yourself
+(Data collection > Hosts > the host > Macros), or with the API:
+
+```json
+{"jsonrpc":"2.0","method":"usermacro.create","id":1,
+ "params":{"hostid":"<the cluster host's id>","macro":"{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}","value":".*"}}
+```
+
+Node hosts discovered before are deleted by Zabbix once the rule no longer finds them, after
+the rule's "Delete lost resources" period (7 days for this rule), or delete them by hand. In
+remote mode `proxy.register.hideDiscoveredNodes` sets the macro
+([Registering on the central server](#registering-on-the-central-server)).
 
 **Prerequisites this chart doesn't install:** kube-state-metrics (any Service whose name ends in
 `kube-state-metrics` **after a prefix**, such as `monitoring-kube-state-metrics`: the template
@@ -1443,7 +1465,8 @@ Without API access from the remote cluster, set the central server up by hand:
 2. **Cluster host** (with `kubernetesMonitoring`): Data collection > Hosts > Create host: name
    `k8s-<clusterName>`, a host group, "Monitored by" **Proxy** = `proxy.hostname`, template
    "Kubernetes Cluster by HTTP", the three macros of
-   [Kubernetes monitoring](#kubernetes-monitoring).
+   [Kubernetes monitoring](#kubernetes-monitoring), and with `nodeAgent`
+   `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` (no duplicate node hosts, same section).
 3. **Node agents** (with `nodeAgent`): see below.
 
 Or let the chart do it: `proxy.register.enabled: true` with the central server's API URL and a
@@ -1478,12 +1501,116 @@ place:
   its three macros updated or created by name (other macros stay). The token macro is written on
   every run, so a rotated ServiceAccount token flows through with the next `helm upgrade`. Then
   the host's `templates.link` entries (`templates.link.k8s-<clusterName>`) are added, as in
-  [Your own templates](#your-own-templates-templatesimport-templateslink).
+  [Your own templates](#your-own-templates-templatesimport-templateslink), and the macros of
+  `proxy.register.macros` and `hideDiscoveredNodes` are set (below).
 
 Every check comes first (the PSK files, the proxy's owner, the ServiceAccount token, the
 template, the host), so a refused or failed check changes nothing on the central server. A
 failure after the first write (e.g. the API stops answering halfway) may leave part of the
 changes; the next run completes them.
+
+#### More macros on the cluster's host (proxy.register.macros, hideDiscoveredNodes)
+
+`proxy.register.macros` sets more user macros on `k8s-<clusterName>` (with
+`kubernetesMonitoring`), e.g. the template's filters and thresholds, or credentials of your own
+templates linked with `templates.link`. Macro name (quoted in YAML) -> value; a value is a string,
+a whole number such as `5`, or a map with `type` `text` (default) or `secret`, and an optional
+`description` (at most 2048 characters). Unquoted, YAML reads a value as a number and its spelling
+is lost: only whole numbers below 2^53 are taken, written as plain integers (`1.0`, `1e3`, `0x1F`
+and `0123` become 1, 1000, 31 and 83); a fraction (`1.10`) or a bigger number is refused. Quote
+anything whose spelling matters, and quote `true`/`false`:
+
+```yaml
+proxy:
+  register:
+    macros:
+      "{$KUBE.LLD.FILTER.NAMESPACE.NOT_MATCHES}": "^kube-"
+      "{$KUBE.NODE.NUMBER.THRESHOLD}": 5
+      "{$HTTP.TLS.VERIFY:\"My app\"}": { value: peer, description: "Set by Helm" }
+      "{$MY.APP.PASSWORD}": { type: secret, secretName: my-app-zabbix, key: password }
+```
+
+A `secret` macro (Zabbix "Secret text") takes its value from a key of a Secret in the release
+namespace, never from the values: the Job mounts that key as a file and sends it from there (it
+is not in the Job's arguments or environment, and the Job never logs any macro's value). The
+value must be one line (a trailing line break is dropped), at most 2048 characters. A missing
+Secret or key keeps the Job's pod from starting ([Troubleshooting the Jobs](#troubleshooting-the-jobs)).
+
+```powershell
+$pw = Read-Host 'my app password' -MaskInput
+kubectl -n zabbix create secret generic my-app-zabbix --from-literal=password=$pw
+```
+
+The render checks the entries: names `{$NAME}` or `{$NAME:"context"}` (also `{$NAME:context}`
+and `{$NAME:regex:"..."}`; NAME of `A-Z`, `0-9`, `_` and `.`; Zabbix's rules for the context: a
+quoted one with `\"` for a quote inside and nothing after its closing quote, an unquoted one
+not empty and without `}`; an empty quoted context, `{$X:""}`, is accepted), values and
+descriptions of at most 2048 characters, types, a `secretName` and `key` for `secret` and no inline
+`value` there, at most 30 entries, and all of them together within 100000 bytes (the Job gets them
+in one environment variable, and Linux allows at most 128 KiB in one). The Job's
+own `{$KUBE.API.URL}`, `{$KUBE.API.TOKEN}` and `{$HTTP.TLS.VERIFY:"Kubernetes Cluster"}` are
+refused (it sets them itself), and so is its record below, in any spelling Zabbix takes as the
+same macro. Two entries that are one macro to Zabbix (`{$X:a}`, `{$X:"a"}` and `{$X: "a" }`: a
+context is the same quoted or not, and spaces after `:`, `regex:` and the closing quote don't
+count) are refused too. An entry set to `null` is no entry (so a later `-f` file or
+`--set 'proxy.register.macros.{$A}=null'` can drop one that `--reuse-values` keeps). An entry
+that isn't `null` fails the render where the Job doesn't run (full mode, or without
+`proxy.register.enabled`): set those macros on the cluster's host by hand there
+([Kubernetes monitoring](#kubernetes-monitoring)).
+
+Each run creates or updates these macros by name, with their value, type and description (a
+description you leave out stays as it is on the host); the host's other macros are left alone.
+Zabbix takes `{$X:abc}` and `{$X:"abc"}` as the same macro: the Job finds an existing macro in
+either spelling for a simple context (no quotes, backslashes or `}` in it, not starting with a
+space), likewise `{$X:regex:abc}` and `{$X:regex:"abc"}`, and updates it as it is spelled on the
+host. A quoted context that starts with `regex:` has no other spelling: `{$X:"regex:abc"}` is the
+context `regex:abc`, while `{$X:regex:abc}` is the regular expression `abc`, another macro (the Job
+never touches one for the other). Other spellings of the same macro (e.g.
+spaces around a quoted context) aren't matched: spell the entry as on the host.
+
+**A macro named in `proxy.register.macros` is the chart's from then on**, even one that existed
+before (made by hand): the Job overwrites its value (and type and description) on every run,
+records it, and deletes it when the entry is removed later, unless it was changed by hand since
+the Job last set it (below). To keep a macro made by hand, don't name it in
+`proxy.register.macros`.
+
+**Node hosts:** "Kubernetes Cluster by HTTP" discovers every node as a host "Node <name>" whose
+items read node-exporter on `:9100` (not installed by this chart), and the node agents register
+the same nodes as hosts of their own: each node appears twice. `proxy.register.hideDiscoveredNodes`
+sets `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` on the cluster's host, which the template's
+"Node discovery" filter applies to the node names, so it discovers none ([Kubernetes
+monitoring](#kubernetes-monitoring)). `auto` (default) = on when `nodeAgent.enabled` and the
+agents send to this proxy (`nodeAgent.serverActive` empty); `true` = always; `false` = off.
+`true` fails the render where the chart doesn't manage the cluster's host (without
+`proxy.register` or `kubernetesMonitoring`, and in full mode: set the macro by hand there, see
+[Kubernetes monitoring](#kubernetes-monitoring)), and so does any other value, wherever it is
+set. An entry for that macro in `proxy.register.macros` wins over it. Unlike an entry there, it
+never changes a macro of that name that it didn't set: one set by hand (or changed by hand since)
+is left as it is, with a log line. One the Job set and that is unchanged since is set to `.*`
+again, e.g. after an entry `"{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}": "^master"` is removed from
+`proxy.register.macros` while `hideDiscoveredNodes` is on; a **secret** one the Job set that way
+is left (its value can't be checked) and dropped from the record, with a note. A macro of
+that name with the value `.*` and the description the Job gives it (left by a run that failed
+between creating and recording it) is taken as the Job's own.
+
+**What the Job set, and removing it:** the Job records the macros it set in the host macro
+`{$K8S.REGISTER.MACROS}` on the cluster's host (one entry per macro: its id and the first 16
+hex digits of the SHA-256 of its name and of its value as the API returns them; `-` for a secret
+value, which the API doesn't return). An entry removed from `proxy.register.macros` (or
+`hideDiscoveredNodes` turned off) deletes the macro on the next run **only if it is in that
+record and its name and value are unchanged** since the Job set it. A macro changed by hand is
+left and dropped from the record ("changed by hand since this Job set it"); a **secret** macro is
+always left and dropped (its value can't be read back to check it), with a note to delete it by
+hand if nothing needs it. A macro the Job didn't record (made by hand, or before this feature)
+is never deleted. Deleting `{$K8S.REGISTER.MACROS}` makes the Job forget what it set: it then
+deletes none of those macros. The record lives and goes with the host. Each run first deals with
+the recorded macros that are no longer wanted (and forgets those deleted by hand), then sets the
+wanted ones, recording each right after writing it: when a run fails, at most the one it was
+writing stays unrecorded. That one is then treated as set by hand: never deleted (still named
+in `proxy.register.macros`, it is recorded by the next run). The record so never holds more than
+one entry per wanted macro: at most 31 (30 entries and the node filter) of at most 55 characters
+each, within the 2048 characters of a macro value, even when every entry is renamed in one
+upgrade.
 
 **`proxy.hostname` must be unique per central server.** Two clusters with the same proxy name
 would share one proxy on the central server, and each register Job would replace the other's
@@ -1605,6 +1732,12 @@ shared `existingSecret`.
 With `networkPolicy.enabled`, `nodeAgent.nodeCidrs` is required, as with the in-cluster server:
 the proxy lets the nodes' addresses in to 10051 next to `proxy.trapperFrom`.
 
+With `proxy.register` and `kubernetesMonitoring`, the register Job also sets
+`{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` on the cluster's host
+(`proxy.register.hideDiscoveredNodes: auto`), so "Kubernetes Cluster by HTTP" doesn't create a
+second host for each node ([More macros on the cluster's host](#more-macros-on-the-clusters-host-proxyregistermacros-hidediscoverednodes)).
+Without `proxy.register`, set that macro on the cluster's host by hand.
+
 #### The central server's own node agents
 
 A common layout: the central server is this chart in full mode with `nodeAgent` in its own
@@ -1658,7 +1791,8 @@ nodeAgent:
   ServiceAccount token Secret (`<release>-zabbix-kubernetes-token`, for `proxy.register` with
   `kubernetesMonitoring`) has no `token` key yet because the token controller hasn't filled it
   (or doesn't run), or a `nodeAgent.psk.existingSecret` / `proxy.psk.existingSecret` lacks the
-  `identity` or `psk` key, or the API token or CA Secret (or its `key`) doesn't exist. The
+  `identity` or `psk` key, or the API token or CA Secret (or its `key`), or the Secret of a
+  secret macro in `proxy.register.macros` (or its `key`), doesn't exist. The
   script hasn't started, so its log is empty; the pod's events say which:
 
   ```powershell
@@ -1710,6 +1844,8 @@ nodeAgent:
 | `proxy.register.takeOver` | `false` | `true`: adopt a proxy named `proxy.hostname` that no `{$K8S.PROXY.CLUSTER:"<name>"}` macro records (made by hand), and a host `k8s-<clusterName>` monitored by the server or a proxy group (refused otherwise). For one upgrade. See [Registering on the central server](#registering-on-the-central-server). |
 | `proxy.register.hostGroup` | `Kubernetes clusters` | Group of the cluster's host. |
 | `proxy.register.template` | `Kubernetes Cluster by HTTP` | Template linked to the cluster's host. With `kubernetesMonitoring.templates.enabled`: "Kubernetes Cluster by HTTP (extended)" instead (another value is refused), and a host linked to the vendor template is moved to it. |
+| `proxy.register.macros` | `{}` | More macros on the cluster's host (with `kubernetesMonitoring`): name -> value, or `{value, type: text, description}`, or `{type: secret, secretName, key, description}` (the value from a Secret). Created or updated on every run, even one made by hand before (it is the chart's from then on); a removed one is deleted if the Job set it and it is unchanged (not a secret one). A `null` entry is no entry. Quote values that aren't plain integers. At most 30. Set without `proxy.register` (or in full mode) it fails the render. See [More macros on the cluster's host](#more-macros-on-the-clusters-host-proxyregistermacros-hidediscoverednodes). |
+| `proxy.register.hideDiscoveredNodes` | `auto` | `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` on the cluster's host: no "Node <name>" hosts discovered next to the node agents' hosts. `auto` = with node agents that send to this proxy; `true` (fails without `proxy.register` and `kubernetesMonitoring`, e.g. in full mode); `false`. Never changes a macro of that name set by hand. |
 | `proxy.register.timeoutSeconds` | `120` | How long the Job waits for the API and the ServiceAccount token; then it fails, and the release with it. Its limit is this + 120 s (within Helm's default `--timeout` 5m). |
 | `proxy.register.backoffLimit` | `2` | Retries, 0 to 3. |
 | `proxy.register.resources` | 10m/16Mi, limits 200m/64Mi | The Job's container. |
@@ -1726,6 +1862,169 @@ nodeAgent:
 | `kubernetesMonitoring.stateMetricsPeers` | `[]` | Peers for 8080 (kube-state-metrics' pods). `[]` = any address: the token can leak (see [The token and the kube-state-metrics endpoint](#the-token-and-the-kube-state-metrics-endpoint)). |
 | `kubernetesMonitoring.nodeExporterPeers` | `[]` | Peers for 9100 (node-exporter, the nodes' addresses). `[]` = any address. |
 | `image.proxy` | `zabbix/zabbix-proxy-sqlite3:alpine-8.0.0`, pinned by digest | The proxy image (same Zabbix version as the server). |
+
+## SAML
+
+Zabbix signs users in with SAML 2.0 when an identity provider (IdP) is set up in the frontend.
+The frontend needs the IdP's certificate, and for signed requests or encrypted assertions its own
+(SP) private key and certificate. `web.saml` mounts them from Secrets into the web pods; the
+rest of the SAML configuration stays in the Zabbix UI (Users > Authentication > SAML settings):
+IdP and SP entity IDs, SSO and SLO URLs, the username and group attributes, the signing and
+encryption options, JIT provisioning and SCIM.
+
+### Certificates: files or the database
+
+Zabbix 8.0 keeps the SAML certificates in one of two places, set by the frontend's
+`$SSO['CERT_STORAGE']` (the image's `ZBX_CERT_STORAGE`):
+
+- `database` (the image's default): pasted into the SAML form of the UI and stored in the
+  database. Files are not read at all.
+- `file`: read from the files that `$SSO['IDP_CERT']`, `$SSO['SP_KEY']` and `$SSO['SP_CERT']`
+  name (the image's `ZBX_SSO_IDP_CERTFILE`, `ZBX_SSO_SP_KEYFILE`, `ZBX_SSO_SP_CERTFILE`). The UI
+  then hides the certificate fields, the API neither takes nor returns them, and certificates
+  stored in the database before are ignored.
+
+The two never mix: there is no precedence of one over the other. `web.saml.enabled: true` selects
+`file` and points the three variables at the mounted files, so the certificates live in Secrets
+(rotated with `kubectl`, kept out of database dumps, the same in every replica). Without
+`web.saml`, the frontend stays on `database`, and the certificates can be pasted in the UI as
+usual.
+
+The files are mounted read-only at `/etc/zabbix/web/certs` (`idp.crt`, and `sp.key` and
+`sp.crt` with `web.saml.spSecret`), a projected volume inside the frontend's writable
+`/etc/zabbix` `emptyDir`. The image's entrypoint only reads this directory (it writes inline
+certificates, `ZBX_SSO_*_CERT` variables the chart doesn't use, to `certs_internal`). The files
+are owned by root and the pod's `fsGroup` (1995), mode 0440, so the frontend (uid 1997, gid 1995)
+reads them and nothing else in the pod can change them. Keep `podSecurityContext.fsGroup` if you
+change the security context: without it the files belong to root's group and the frontend can't
+read them.
+
+### 1. Create the Secrets
+
+In the release's namespace. The IdP's certificate (PEM, as downloaded from the IdP's metadata or
+admin page):
+
+```powershell
+kubectl -n zabbix create secret generic zabbix-saml-idp --from-file=idp.crt=./idp.pem
+```
+
+Optionally the SP's key and certificate, e.g. a self-signed pair (a `kubernetes.io/tls` Secret
+works too, with `keyKey: tls.key` and `certKey: tls.crt`):
+
+```powershell
+openssl req -x509 -newkey rsa:3072 -nodes -days 1095 -subj "/CN=zabbix.example.com" -keyout sp.key -out sp.crt
+kubectl -n zabbix create secret generic zabbix-saml-sp --from-file=sp.key=./sp.key --from-file=sp.crt=./sp.crt
+```
+
+### 2. Values
+
+```yaml
+web:
+  saml:
+    enabled: true
+    idpCertSecret:
+      name: zabbix-saml-idp
+      key: idp.crt
+    spSecret:                  # optional; name "" = none
+      name: zabbix-saml-sp
+      keyKey: sp.key
+      certKey: sp.crt
+    settings:
+      baseurl: "https://zabbix.example.com"
+```
+
+`settings` is the frontend's `$SSO['SETTINGS']`: advanced options of the SAML library (the
+php-saml toolkit), passed as JSON in `ZBX_SSO_SETTINGS`. The frontend uses `baseurl`,
+`use_proxy_headers`, `strict`, `compress`, `contactPerson`, `organization`,
+`sp.attributeConsumingService`, `sp.x509certNew`, `idp.singleLogoutService.responseUrl`,
+`idp.certFingerprint`, `idp.certFingerprintAlgorithm`, `idp.x509certMulti` and some `security`
+options (`signatureAlgorithm`, `digestAlgorithm`, `requestedAuthnContext`, `wantXMLValidation`,
+...). The image's `zabbix.conf.php` replaces every `'` in the variable with `"` before it decodes
+the JSON, which would break a value that contains `'`; the chart writes `'` as `\u0027`, which
+decodes to the same character, so any string is safe. It writes `$` as `\u0024` too, as
+Kubernetes expands `$(VAR)` (and `$$`) in environment values. The value is read from the
+environment at run time, never written into a PHP file.
+
+**Behind a TLS-terminating Ingress or gateway** the pod sees plain HTTP on port 8080, and the
+library builds the Assertion Consumer Service (ACS) and logout URLs it sends to the IdP, and
+shows in the SP metadata, from that: `http://<host>:8080/index_sso.php?acs`. The IdP then
+refuses the responses, or the browser posts them to the wrong place. Either:
+
+- set `baseurl` to the public URL (`https://zabbix.example.com`; a path is kept, e.g.
+  `https://example.com/zabbix`). The ACS URL becomes `https://zabbix.example.com/index_sso.php?acs`
+  whatever the request says. Recommended; or
+- set `use_proxy_headers: true`: the library takes the scheme, host and port from
+  `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-Port`. The proxy must send all three
+  (ingress-nginx does): with only `X-Forwarded-Proto: https` the URL is
+  `https://<host>:8080/...`. The headers are trusted from any client that reaches the pod, so
+  limit `networkPolicy.webFrom` to the proxy.
+
+The render fails when `web.saml.enabled` lacks `idpCertSecret.name`, when a Secret or key name
+is not valid, when `settings` is not a map, or when `web.extraEnv` sets one of the variables the
+chart sets (`ZBX_CERT_STORAGE`, `ZBX_SSO_*`). An empty or missing key (`idpCertSecret.key`,
+`spSecret.keyKey`, `spSecret.certKey`) is the default: `idp.crt`, `sp.key`, `sp.crt`.
+
+### 3. Install, then set up SAML in the UI
+
+On `helm install` or `helm upgrade` (with cluster access) the render fails if a Secret named in
+`web.saml` doesn't exist or lacks the key: the pods would not start. There is no value to skip
+this check: a Secret created in the same release or by an operator (cert-manager, External
+Secrets, ...) has to exist first. Create it before, or install with
+`web.saml.enabled: false` and turn SAML on with an upgrade once the Secret is there. Then,
+signed in as a Super admin:
+
+1. Users > Authentication > SAML settings: enable SAML authentication; fill in the IdP entity
+   ID, SSO service URL, (SLO service URL), username attribute and SP entity ID; tick the signing
+   and encryption options you want (they need `web.saml.spSecret`; without it the frontend shows
+   "Invalid array settings: sp_certs_not_found_and_required"). The certificate fields are not
+   shown: the files are used. Optionally turn on JIT provisioning (Configure JIT provisioning,
+   group and media mappings). Update.
+2. Give the IdP the SP metadata from `https://zabbix.example.com/index_sso.php?metadata` (it
+   answers only while SAML is enabled in step 1). Check that its `AssertionConsumerService` and
+   `SingleLogoutService` locations are the https URLs; if they show `http://...:8080`, see
+   `baseurl` above.
+3. Without JIT provisioning, create the users in Zabbix with the usernames the IdP sends. The
+   sign-in page then shows "Sign in with Single Sign-On (SAML)".
+
+### Changing the certificates
+
+The frontend reads the files at every SAML request, and the kubelet updates a mounted Secret
+within a minute or so, so a new certificate is used without a restart. The web pods' template
+carries a `checksum/saml` annotation as well: a hash of the mounted keys of the Secrets as Helm's
+`lookup` finds them (only the hash, never the data), so `helm upgrade` after a change of a
+Secret restarts the web pods, which makes the change certain and visible. Rendered without
+cluster access (`helm template`, `--dry-run=client`, Argo CD and other GitOps tools that render
+with `helm template`), `lookup` finds nothing: the annotation is left out, a changed Secret
+doesn't restart the pods, and a missing Secret is not caught at render time (the pods wait for
+it in `ContainerCreating`). The same holds for a namespace that `helm install --create-namespace`
+has yet to create.
+
+### Other volumes
+
+`web.extraVolumes` adds volumes to the web pod and `web.extraVolumeMounts` mounts them in the
+`web` container, both as given (Kubernetes syntax), for anything else the frontend should read,
+e.g. a rebranding (`brand.conf.php`) at `/usr/share/zabbix/local/conf`:
+
+```yaml
+web:
+  extraVolumes:
+    - name: branding
+      configMap: { name: zabbix-branding }
+  extraVolumeMounts:
+    - name: branding
+      mountPath: /usr/share/zabbix/local/conf
+      readOnly: true
+```
+
+Only the volume types the "restricted" Pod Security Standard allows are accepted (`configMap`,
+`secret`, `persistentVolumeClaim`, `projected`, `emptyDir`, `downwardAPI`, `csi`, `ephemeral`;
+the same rule as `templates.folder.volume`), one source per volume. The render fails on a name
+of one of the chart's own volumes (`etc-zabbix`, `saml-certs`, ...), a mount of a volume that is
+not in `web.extraVolumes`, a mount path the chart uses itself (`/etc/zabbix`, `/tmp`,
+`/etc/zabbix/web/certs`, ...) or a directory above one (`/`, `/etc`, `/etc/zabbix/web`, ...:
+the volume would hide the chart's files, e.g. `zabbix.conf.php`), a mount path used twice, and
+with `web.saml` a path inside `/etc/zabbix/web/certs`. A path below one of the chart's own
+mounts (e.g. `/etc/zabbix/web/custom`) is a nested mount and allowed.
 
 ## Admin password
 
@@ -1760,6 +2059,22 @@ notes warn about it.
 
 ## Upgrades
 
+- **0.2.0 → 0.3.0** adds `proxy.register.macros` and `proxy.register.hideDiscoveredNodes`
+  (remote mode; see [More macros on the cluster's host](#more-macros-on-the-clusters-host-proxyregistermacros-hidediscoverednodes)),
+  SAML certificates for the frontend (`web.saml`; see [SAML](#saml)) and `web.extraVolumes` /
+  `web.extraVolumeMounts`. Nothing changes unless you set them, with one exception: in remote
+  mode with `proxy.register`, `kubernetesMonitoring` and node agents reporting through the proxy,
+  `hideDiscoveredNodes` defaults to `auto`, so the next upgrade's register Job sets
+  `{$KUBE.LLD.FILTER.NODE.NOT_MATCHES}` = `.*` on `k8s-<clusterName>`. The "Node <name>" hosts the
+  template discovered (duplicates of the agents' hosts) are then no longer discovered, and Zabbix
+  removes them after the discovery rule's "Delete lost resources" period. Set
+  `proxy.register.hideDiscoveredNodes: false` to keep them. A macro of that name you set on the
+  host by hand is left as it is.
+
+  It also refuses a `nodeAgent.nodeCidrs` entry whose address has bits set beyond the prefix
+  (e.g. `172.20.20.140/29`), naming the network address to use (`172.20.20.136/29`). The API
+  server refused such a NetworkPolicy at apply, after `helm template` had passed, so a value
+  refused now could never have been applied.
 - **0.1.0 → 0.2.0** adds node agents (`nodeAgent`), remote mode (the proxy and
   `kubernetesMonitoring`) and the Zabbix templates (`kubernetesMonitoring.templates`,
   `templates.import`, `templates.link`, `templates.folder`; see [Templates](#templates)), all off

@@ -39,6 +39,10 @@
 #     (clusterName used twice): the run is refused. One monitored by the server or a proxy group
 #     (made by hand, or changed since) is refused unless ZBX_TAKEOVER=true
 #     (proxy.register.takeOver).
+#     With ZBX_MACROS (proxy.register.macros and hideDiscoveredNodes) the host's extra macros
+#     (step 9): each one created or updated by name (other macros stay), and recorded in the host
+#     macro {$K8S.REGISTER.MACROS}, so that a later run deletes one that is no longer wanted only
+#     if this Job set it and it is unchanged since.
 #
 # Proxy names are unique per central server, and two clusters with the same proxy.hostname would
 # share (and fight over) one proxy: the second would replace the first one's PSK. So the record
@@ -85,6 +89,10 @@ replacesid=
 # JSON strings, one per line: templates.link of the cluster's host, linked after it (step 8).
 EXTRA=${ZBX_EXTRA_TEMPLATES:-}
 TAB=$(printf '\t')
+# The cluster's host's extra macros, one per line, tab-separated: kind (text, secret or default),
+# name (JSON string), value (text and default: a JSON string; secret: the file with the value,
+# from a Secret) and description (JSON string, or empty: left as it is). See step 9.
+MACROS=${ZBX_MACROS:-}
 # The chart's wrapper (technical name): a host that has it while ZBX_TEMPLATE is the vendor
 # template it links (kubernetesMonitoring.templates turned off again) is moved back (step 7).
 WRAPPER='"Kubernetes Cluster by HTTP extended"'
@@ -121,6 +129,10 @@ links_template() {
     done
     return 1
 }
+
+# plain <JSON string>: the string for messages, without its quotes and the JSON escapes of
+# quotes, slashes and backslashes (also for a string as the API returns it, without quotes).
+plain() { printf '%s' "$1" | sed -e 's/^"//' -e 's/"$//' -e 's/\\"/"/g' -e 's/\\\//\//g' -e 's/\\\\/\\/g'; }
 
 # host_templates: the ids of the templates linked to the host $hostid directly, in $linked.
 host_templates() {
@@ -211,6 +223,18 @@ if [ "$K8S" = true ]; then
         [ -n "$tid" ] || continue
         if links_template "$tid" "$templateid"; then extra_via="$extra_via $tpl"; fi
     done < "$WORK/extraids"
+
+    # The secret macros' values (proxy.register.macros, type secret): readable, one line.
+    printf '%s\n' "$MACROS" > "$WORK/macros"
+    while IFS="$TAB" read -r kind name val desc; do
+        [ "$kind" = secret ] || continue
+        [ -r "$val" ] || die "no file $val with the value of macro $(plain "$name") (proxy.register.macros: its Secret and key)"
+        v=$(cat "$val")
+        case $v in *[[:cntrl:]]*) die "the value of macro $(plain "$name") (proxy.register.macros, from its Secret) must be one line without control characters" ;; esac
+        # Characters, as Zabbix counts them: the bytes that don't continue a UTF-8 character.
+        [ "$(printf '%s' "$v" | LC_ALL=C tr -d '\200-\277' | wc -c)" -le 2048 ] || die "the value of macro $(plain "$name") (proxy.register.macros, from its Secret) is longer than the 2048 characters Zabbix allows"
+        unset v
+    done < "$WORK/macros"
 
     call hostgroup.get "{\"output\":[\"groupid\"],\"filter\":{\"name\":[$HOST_GROUP]}}"
     groupid=$(field groupid)
@@ -434,5 +458,207 @@ while IFS="$TAB" read -r tid tpl; do
             die "cannot link template $tpl (templates.link) to host $HOST_NAME: $err" ;;
     esac
 done < "$WORK/extraids"
+
+# --- 9. The host's extra macros (proxy.register.macros, hideDiscoveredNodes) ---
+# Each macro of ZBX_MACROS is created, or updated by name (the host's other macros stay): kind
+# text with its value, secret (secret text) with the value from its file, both with their
+# description when given. A macro named in proxy.register.macros is this Job's from then on,
+# even one made by hand before: it is overwritten on every run. Kind default (hideDiscoveredNodes:
+# {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = .*) is softer: a macro of that name that this Job didn't
+# set, or that was changed since it did, is left as it is (an entry in proxy.register.macros sets
+# it whatever it is). One this Job set and that is unchanged since (e.g. by an entry of
+# proxy.register.macros that is gone now) is set to .* again; a secret one it set is left and
+# dropped from the record instead (its value can't be checked). One that has the value .* and the
+# description this Job gives it is taken as this Job's (a run that failed between creating it and
+# recording it).
+#
+# A name with a context is also found in its other spelling ({$X:a} and {$X:"a"}, which Zabbix
+# takes as the same macro), for a context without quotes, backslashes, "}" and a leading space;
+# likewise {$X:regex:a} and {$X:regex:"a"}. A quoted context starting with regex: has no other
+# spelling ({$X:"regex:a"} is a context, {$X:regex:a} the regular expression a: two macros).
+#
+# The record of what this Job set is the host macro {$K8S.REGISTER.MACROS}: one entry per macro,
+# "<hostmacroid>:<name hash>:<value hash>", space-separated (the first 16 hex digits of the
+# SHA-256 of the name and of the value as the API returns them; "-" for a secret value, which the
+# API doesn't return). A recorded macro that ZBX_MACROS no longer has is deleted only if its name
+# and value are still the ones this Job set. One changed by hand, and every secret one (its value
+# can't be checked), is left as it is and dropped from the record, with a log line. A macro this
+# Job didn't record (set by hand) is never deleted. Those no longer wanted are dealt with first,
+# so the record never lists more than one entry per macro of ZBX_MACROS (at most 31 entries of
+# at most 55 characters: within the 2048 of a macro value). The record is saved right after each
+# macro this Job creates or changes, so a run that fails halfway leaves at most the one it was
+# writing unrecorded, which later runs then take as set by hand (never deleted).
+set -f
+REC_MACRO='"{$K8S.REGISTER.MACROS}"'
+REC_DESC="Set by the zabbix Helm chart's proxy register Job: the macros of this host that it set (proxy.register.macros, hideDiscoveredNodes), as hostmacroid:name hash:value hash. When one is no longer wanted the Job deletes it only if it is listed here and unchanged. Without this macro the Job deletes none."
+# jfield <name>: the JSON string "<name>":"..." of the last reply, as the API escapes it.
+jfield() { sed -n 's/.*"'"$1"'":"\(\([^"\\]\|\\.\)*\)".*/\1/p' "$WORK/reply"; }
+h16() { printf '%s' "$1" | sha256sum | cut -c1-16; }
+# macro_entry: the macro of the last usermacro.get reply: $m_id (empty when there is none),
+# $m_name (as the API escapes it), $m_desc (its description, plain) and its record entry
+# $m_entry.
+macro_entry() {
+    m_id=$(field hostmacroid) m_name=$(jfield macro) m_desc=$(plain "$(jfield description)")
+    if [ "$(field type)" = 0 ]; then m_value=$(jfield value) _vh=$(h16 "$(jfield value)"); else m_value= _vh=-; fi
+    m_entry="$m_id:$(h16 "$m_name"):$_vh"
+}
+# macro_get <filter JSON>: usermacro.get of this host's macro, then macro_entry.
+macro_get() {
+    call usermacro.get "{\"output\":[\"hostmacroid\",\"macro\",\"value\",\"type\",\"description\"],\"hostids\":[\"$hostid\"],$1}"
+    macro_entry
+}
+# alt_name <name JSON>: the other spelling of a name with a simple context, {$X:a} <->
+# {$X:"a"}, or {$X:regex:a} <-> {$X:regex:"a"}, as a JSON string; empty for any other name. A
+# quoted context that starts with regex: ({$X:"regex:a"}) has none: unquoted, {$X:regex:a} is
+# the regular expression a, another macro. Nor has an unquoted regex: whose expression isn't
+# simple ({$X:regex: a}): never taken as the context "regex: a".
+alt_name() {
+    printf '%s' "$1" | sed -n \
+        -e '/^"{\$[A-Z0-9_.]*:\\"regex:/d' \
+        -e 's/^"\({\$[A-Z0-9_.]*:regex:\)\\"\([^" \\}][^"\\}]*\)\\"}"$/"\1\2}"/p' -e t \
+        -e 's/^"\({\$[A-Z0-9_.]*:regex:\)\([^" \\}][^"\\}]*\)}"$/"\1\\"\2\\"}"/p' -e t \
+        -e '/^"{\$[A-Z0-9_.]*:regex:/d' \
+        -e 's/^"\({\$[A-Z0-9_.]*:\)\\"\([^" \\}][^"\\}]*\)\\"}"$/"\1\2}"/p' -e t \
+        -e 's/^"\({\$[A-Z0-9_.]*:\)\([^" \\}][^"\\}]*\)}"$/"\1\\"\2\\"}"/p'
+}
+# macro_get_name <name JSON>: macro_get of the macro of that name, in either spelling.
+macro_get_name() {
+    _alt=$(alt_name "$1")
+    macro_get "\"filter\":{\"macro\":[$1${_alt:+,$_alt}]}"
+}
+# rec_save <entries>: writes the record (deletes it when there are none).
+rec_save() {
+    set -- $1
+    if [ "$*" = "$rec_stored" ]; then return 0; fi
+    if [ "$#" -gt 0 ]; then
+        if [ -n "$rec_id" ]; then
+            call usermacro.update "{\"hostmacroid\":\"$rec_id\",\"value\":\"$*\"}"
+        else
+            call usermacro.create "{\"hostid\":\"$hostid\",\"macro\":$REC_MACRO,\"value\":\"$*\",\"type\":0,\"description\":\"$(json_escape "$REC_DESC")\"}"
+            rec_id=$(first_id hostmacroids)
+            [ -n "$rec_id" ] || die "usermacro.create returned no id"
+        fi
+    else
+        call usermacro.delete "[\"$rec_id\"]"
+        rec_id=
+    fi
+    rec_stored=$*
+}
+# rec_union: the entries of this run, and the old ones of the other wanted macros (not checked
+# yet).
+rec_union() {
+    _u=$rec_new
+    for _e in $rec_old; do
+        case " $rec_new " in *" ${_e%%:*}:"*) ;; *) _u="$_u $_e" ;; esac
+    done
+    printf '%s' "$_u"
+}
+
+call usermacro.get "{\"output\":[\"hostmacroid\",\"value\"],\"hostids\":[\"$hostid\"],\"filter\":{\"macro\":[$REC_MACRO]}}"
+rec_id=$(field hostmacroid)
+rec_stored=$(field value)
+# The host's macros now: recorded ones deleted since (by hand) are forgotten.
+call usermacro.get "{\"output\":[\"hostmacroid\"],\"hostids\":[\"$hostid\"]}"
+ids=" $(grep -o '"hostmacroid":"[0-9]*"' "$WORK/reply" | sed 's/.*:"\([0-9]*\)"/\1/' | tr '\n' ' ')"
+# Only well-formed entries count (the record may have been edited by hand).
+rec_old=
+for e in $rec_stored; do
+    printf '%s' "$e" | grep -qxE '[0-9]+:[0-9a-f]{16}:([0-9a-f]{16}|-)' || continue
+    case $ids in *" ${e%%:*} "*) rec_old="$rec_old $e" ;; esac
+done
+
+# The ids of the wanted macros that exist (by name).
+wanted=' '
+while IFS="$TAB" read -r kind name val desc; do
+    [ -n "$kind" ] || continue
+    macro_get_name "$name"
+    [ -z "$m_id" ] || wanted="$wanted$m_id "
+done < "$WORK/macros"
+
+# The recorded macros that are no longer wanted.
+keep=
+for e in $rec_old; do
+    id=${e%%:*}
+    case $wanted in *" $id "*) keep="$keep $e"; continue ;; esac
+    macro_get "\"hostmacroids\":[\"$id\"]"
+    # Deleted since: nothing to do.
+    [ -n "$m_id" ] || continue
+    what="macro $(plain "$m_name") on host $HOST_NAME"
+    if [ "${e##*:}" = - ]; then
+        log "NOTE: left the secret $what as it is: neither proxy.register.macros nor hideDiscoveredNodes has it any more, but a secret value can't be read back through the API to check that it is still the one this Job set. Delete it by hand (Data collection > Hosts > the host > Macros) if nothing needs it; no longer recorded"
+    elif [ "$m_entry" != "$e" ]; then
+        log "left $what as it is: neither proxy.register.macros nor hideDiscoveredNodes has it any more, but it was changed by hand since this Job set it; no longer recorded"
+    else
+        call usermacro.delete "[\"$id\"]"
+        log "deleted $what: this Job had set it, and neither proxy.register.macros nor hideDiscoveredNodes has it any more"
+    fi
+done
+rec_old=$keep
+rec_save "$rec_old"
+
+# The wanted macros.
+rec_new=
+while IFS="$TAB" read -r kind name val desc; do
+    [ -n "$kind" ] || continue
+    what="macro $(plain "$name") on host $HOST_NAME"
+    if [ "$kind" = default ]; then by=proxy.register.hideDiscoveredNodes; else by=proxy.register.macros; fi
+    macro_get_name "$name"
+    old=
+    if [ -n "$m_id" ]; then
+        for e in $rec_old; do case $e in "$m_id":*) old=$e ;; esac; done
+        if [ "$kind" = default ]; then
+            if [ -z "$old" ] && [ "$m_value" = "$(plain "$val")" ] && [ -n "$desc" ] && [ "$m_desc" = "$(plain "$desc")" ]; then
+                # This Job's own (its value and description): created by a run that failed
+                # before it recorded it.
+                rec_new="$rec_new $m_entry"
+                rec_save "$(rec_union)"
+                log "recorded $what as set by this Job ($by): it has the value and description this Job gives it"
+                continue
+            elif [ -z "$old" ]; then
+                log "left $what as it is: set by hand, not by this Job ($by doesn't change it; an entry in proxy.register.macros would)"
+                continue
+            elif [ "$old" != "$m_entry" ]; then
+                log "left $what as it is: changed by hand since this Job set it ($by doesn't change it; an entry in proxy.register.macros would); no longer recorded"
+                continue
+            elif [ "${old##*:}" = "$(h16 "$(plain "$val")")" ]; then
+                rec_new="$rec_new $old"
+                continue
+            elif [ "${old##*:}" = - ]; then
+                # A secret this Job set (an entry of proxy.register.macros that is gone now): its
+                # value can't be read back, so it may have been changed by hand since.
+                log "NOTE: left the secret $what as it is: this Job set it (proxy.register.macros no longer has it), but a secret value can't be read back through the API to check that it is still the one this Job set, so $by doesn't change it. Delete it by hand (Data collection > Hosts > the host > Macros) to let $by set it; no longer recorded"
+                continue
+            fi
+            # This Job's, unchanged since, with another value (an entry of
+            # proxy.register.macros that is gone now): set as hideDiscoveredNodes wants it.
+        fi
+    fi
+    { printf '{'
+      if [ -n "$m_id" ]; then printf '"hostmacroid":"%s"' "$m_id"; else printf '"hostid":"%s","macro":%s' "$hostid" "$name"; fi
+      if [ "$kind" = secret ]; then
+          printf ',"value":"%s","type":1' "$(json_escape "$(cat "$val")")"
+      else
+          printf ',"value":%s,"type":0' "$val"
+      fi
+      [ -z "$desc" ] || printf ',"description":%s' "$desc"
+      printf '}'; } > "$WORK/params"
+    if [ -n "$m_id" ]; then
+        call_file usermacro.update "$WORK/params"
+        done_what=updated
+    else
+        call_file usermacro.create "$WORK/params"
+        m_id=$(first_id hostmacroids)
+        [ -n "$m_id" ] || die "usermacro.create returned no id"
+        done_what=created
+    fi
+    macro_get "\"hostmacroids\":[\"$m_id\"]"
+    [ -n "$m_id" ] || die "the $what is gone right after usermacro.$( [ "$done_what" = created ] && printf create || printf update)"
+    rec_new="$rec_new $m_entry"
+    # Recorded at once: a run that fails later still has this one in the record.
+    [ "$m_entry" = "$old" ] || rec_save "$(rec_union)"
+    log "$done_what $what ($by)"
+done < "$WORK/macros"
+rec_save "$rec_new"
+set +f
 
 log "done: proxy $PROXY_NAME and host $HOST_NAME"

@@ -305,6 +305,7 @@ nodeAgent:
   # always let in by Kubernetes.) Some CNI plugins send node-to-pod
   # traffic from another address (e.g. Calico's tunnel address) or don't apply ipBlock to
   # nodes (Cilium by default): see the README. Environment specific: set it in your own values.
+  # Each must be a network address (10.0.0.0/24, not 10.0.0.5/24) or one /32 (/128) per node.
   # e.g. [10.0.0.0/24]
   nodeCidrs: []
   # How the setup Job (below) authenticates to the in-cluster Zabbix API, or to a central one.
@@ -589,7 +590,8 @@ proxy:
   #  - with kubernetesMonitoring.enabled, the host "k8s-<clusterName>" monitored by that proxy,
   #    in hostGroup, with the template below linked and the host macros {$KUBE.API.URL},
   #    {$KUBE.API.TOKEN} (secret text: the token of kubernetesMonitoring's ServiceAccount) and
-  #    {$HTTP.TLS.VERIFY:"Kubernetes Cluster"} = none (kube-state-metrics is plain HTTP).
+  #    {$HTTP.TLS.VERIFY:"Kubernetes Cluster"} = none (kube-state-metrics is plain HTTP), and
+  #    the macros of register.macros and hideDiscoveredNodes (below).
   # Idempotent: runs after every install and upgrade and updates what is there (a rotated token
   # flows through). It only touches what it owns: other macros, templates, groups and settings
   # of the host and proxy are kept. Never logs the API token, the PSK or the ServiceAccount token.
@@ -610,6 +612,36 @@ proxy:
     hostGroup: Kubernetes clusters
     # Linked to the cluster's host, by name. The Job fails, naming it, if it's missing.
     template: Kubernetes Cluster by HTTP
+    # More user macros on the cluster's host (needs kubernetesMonitoring.enabled), created or
+    # updated by name on every run; the host's other macros stay. Macro name (quoted in YAML:
+    # {$NAME} or {$NAME:"context"}) -> value: a string, a whole number, or a map with type text
+    # (default) or secret and an optional description (at most 2048 characters). Unquoted, only
+    # whole numbers below 2^53 are taken, written as plain integers (1.0, 1e3, 0x1F, 0123 become
+    # 1, 1000, 31, 83); a fraction or a bigger number is refused. Quote anything whose spelling
+    # matters:
+    #   "{$KUBE.LLD.FILTER.NAMESPACE.NOT_MATCHES}": "^kube-"
+    #   "{$KUBE.NODE.NUMBER.THRESHOLD}": 5
+    #   "{$MY.TEXT}": { value: "x", description: "Set by Helm" }
+    #   "{$MY.SECRET}": { type: secret, secretName: my-secret, key: password }
+    # A secret macro's value comes from a key of a Secret in the release namespace (mounted into
+    # the Job), never from the values; the Job never logs any macro's value. Refused: the Job's
+    # own {$KUBE.API.URL}, {$KUBE.API.TOKEN}, {$HTTP.TLS.VERIFY:"Kubernetes Cluster"} and its
+    # record {$K8S.REGISTER.MACROS}, and two names Zabbix takes as one macro ({$X:a} and
+    # {$X:"a"}). At most 30, within 100000 bytes together; a null entry is no entry. Set without
+    # register (or in full mode) it fails the render. A macro named here is the chart's from then
+    # on, even one made by hand before: overwritten on every run. The Job records what it set (in the host macro
+    # {$K8S.REGISTER.MACROS}): a removed entry's macro is deleted on the next run if the Job set
+    # it and it is unchanged since; one changed by hand, and a secret one (its value can't be
+    # read back), is left. README, Registering on the central server.
+    macros: {}
+    # Sets {$KUBE.LLD.FILTER.NODE.NOT_MATCHES} = ".*" on the cluster's host: "Kubernetes Cluster
+    # by HTTP" then creates no "Node <name>" hosts (they read node-exporter on :9100, which this
+    # chart doesn't install), so the node agents' own hosts aren't doubled. auto = on when the
+    # node agents (nodeAgent.enabled) send to this proxy; true; false. true needs register and
+    # kubernetesMonitoring (it fails the render without them, e.g. in full mode). An entry for
+    # that macro in macros wins; a macro of that name set by hand is left as it is. Turned off,
+    # the macro is deleted if the Job set it and it is still ".*".
+    hideDiscoveredNodes: auto
     # Seconds to wait for the central API and for the ServiceAccount token (the central API
     # should answer at once, the token comes within seconds). An unreachable API fails the Job
     # after this (its activeDeadlineSeconds is this plus 120 s for the calls: 4m by default, within
@@ -862,6 +894,42 @@ web:
   # kubelet's built-in sleep action (Kubernetes 1.30+), so nothing runs inside the container.
   preStopSleepSeconds: 20
   extraEnv: []
+  # SAML single sign-on (README: SAML). The chart mounts the certificates from Secrets, read-only,
+  # at /etc/zabbix/web/certs and switches the frontend to file certificate storage
+  # (ZBX_CERT_STORAGE=file): the certificate fields of the SAML form (Users > Authentication)
+  # are then hidden, and certificates saved there before are not used. The rest of the SAML
+  # configuration (IdP and SP entity IDs, SSO URL, attribute names, JIT provisioning) stays in
+  # the UI. A change to the Secrets restarts the web pods (checksum/saml, from helm lookup: not
+  # with helm template or a GitOps tool without cluster access).
+  saml:
+    enabled: false
+    # Required with enabled: the Secret (in the release's namespace) with the IdP's certificate
+    # (PEM), and its key. Mounted as idp.crt.
+    idpCertSecret:
+      name: ""
+      key: idp.crt
+    # Optional: the SP's private key and certificate (PEM), for signed requests or encrypted
+    # assertions. Empty name = none. Mounted as sp.key (mode 0440, readable by the pod's
+    # fsGroup) and sp.crt. May be the same Secret as idpCertSecret.
+    spSecret:
+      name: ""
+      keyKey: sp.key
+      certKey: sp.crt
+    # Advanced settings of the SAML library ($SSO['SETTINGS']), passed as JSON in
+    # ZBX_SSO_SETTINGS. Behind a gateway or Ingress that terminates TLS, set baseurl (or
+    # use_proxy_headers: true, when the proxy sets X-Forwarded-Proto/-Host/-Port), so the ACS
+    # and SLS URLs are https. e.g.
+    #   { baseurl: "https://zabbix.example.com/", strict: true,
+    #     security: { signatureAlgorithm: "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256" } }
+    settings: {}
+  # More volumes for the web pod, and where the web container mounts them (as given, Kubernetes
+  # syntax). Only the volume types of the "restricted" Pod Security Standard: configMap, secret,
+  # persistentVolumeClaim, projected, emptyDir, downwardAPI, csi, ephemeral. Names and mount
+  # paths must not be the chart's own. e.g. rebranding with a ConfigMap that holds brand.conf.php:
+  #   extraVolumes: [{ name: branding, configMap: { name: zabbix-branding } }]
+  #   extraVolumeMounts: [{ name: branding, mountPath: /usr/share/zabbix/local/conf, readOnly: true }]
+  extraVolumes: []
+  extraVolumeMounts: []
   resources:
     requests:
       cpu: 50m
