@@ -230,7 +230,7 @@ The same command does both:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.2.0 -n zabbix -f values.yaml
+  --version 0.2.1 -n zabbix -f values.yaml
 ```
 
 The first start creates the schema in the empty database (about a minute). The web pod becomes
@@ -289,7 +289,7 @@ ingress:
 
 ```powershell
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.2.0 -n zabbix -f values.yaml
+  --version 0.2.1 -n zabbix -f values.yaml
 ```
 
 The database password is generated into the `zabbix-postgresql` Secret and kept across upgrades.
@@ -354,7 +354,7 @@ kubectl -n zabbix wait --for=delete pod -l app.kubernetes.io/instance=zabbix,app
   ```powershell
   kubectl -n zabbix scale statefulset zabbix-postgresql zabbix-server --replicas=0
   # ...wait as above...
-  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.2.0 -n zabbix -f values.yaml `
+  helm upgrade zabbix oci://ghcr.io/odickins/workloads/charts/zabbix --version 0.2.1 -n zabbix -f values.yaml `
     --set workload.kind=Deployment --set database.bundled.persistence.existingClaim=data-zabbix-postgresql-0
   ```
   Keep `existingClaim` set from then on. (For a Singleton, the claim must also be labelled for
@@ -470,7 +470,7 @@ nodeAgent:
 ```powershell
 kubectl label namespace zabbix pod-security.kubernetes.io/enforce=privileged --overwrite
 helm upgrade --install zabbix oci://ghcr.io/odickins/workloads/charts/zabbix `
-  --version 0.2.0 -n zabbix -f values.yaml --timeout 15m
+  --version 0.2.1 -n zabbix -f values.yaml --timeout 15m
 ```
 
 ### Pod Security: a deliberate exception
@@ -868,7 +868,7 @@ Invoke-Zabbix 'user.logout' @() $token | Out-Null
 | `nodeAgent.templates` | `[Linux by Zabbix agent active]` | Linked to every node, by name. `[]` = none. |
 | `nodeAgent.psk.enabled` | `true` | Encrypt with a PSK. Remote server: `true` needs `existingSecret`; `false` = unencrypted. |
 | `nodeAgent.psk.existingSecret` | `""` | Secret with keys `identity` and `psk` (32-512 hex digits). Empty: generated and kept (in-cluster server only). |
-| `nodeAgent.nodeCidrs` | `[]` | Node address ranges let in to the trapper. Required with `networkPolicy.enabled` and the in-cluster server. |
+| `nodeAgent.nodeCidrs` | `[]` | Node address ranges let in to the trapper. Required with `networkPolicy.enabled` and the in-cluster server. Each must be a network address (`10.0.0.0/24`, not `10.0.0.5/24`) or one `/32` (`/128`) per node. |
 | `nodeAgent.autoregistration.apiTokenSecret` | `{name: "", key: token}` | Secret with an API token of a Super admin for the setup Job (recommended). Empty name: the Job signs in as Admin with the admin Secret. |
 | `nodeAgent.autoregistration.takeOverPsk` | `false` | `true`: replace an autoregistration PSK that no `{$K8S.NODE.AUTOREG.PSK.IDENTITY}` macro records (refused otherwise). See [PSK](#psk). |
 | `nodeAgent.autoregistration.rotatePsk` | `false` | `true`: replace the recorded autoregistration PSK (another identity or key) with this release's. For one upgrade only, see [PSK](#psk). |
@@ -1760,6 +1760,10 @@ notes warn about it.
 
 ## Upgrades
 
+- **0.2.0 → 0.2.1** refuses a `nodeAgent.nodeCidrs` entry whose address has bits set beyond
+  the prefix (e.g. `172.20.20.140/29`), naming the network address to use (`172.20.20.136/29`).
+  The API server refused such a NetworkPolicy at apply, after `helm template` had passed. No
+  upgrade impact: a value refused now could never be applied.
 - **0.1.0 → 0.2.0** adds node agents (`nodeAgent`), remote mode (the proxy and
   `kubernetesMonitoring`) and the Zabbix templates (`kubernetesMonitoring.templates`,
   `templates.import`, `templates.link`, `templates.folder`; see [Templates](#templates)), all off

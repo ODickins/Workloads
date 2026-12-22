@@ -3794,6 +3794,10 @@ Describe 'Chart' {
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={999.1.1.1/8}'); Why = 'nodeAgent.nodeCidrs: "999\.1\.1\.1/8" is not a CIDR' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.256.0/24}'); Why = 'nodeAgent.nodeCidrs: "10\.0\.256\.0/24" is not a CIDR' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={fd00::/129}'); Why = 'nodeAgent.nodeCidrs: "fd00::/129" is not a CIDR' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={172.20.20.140/29}'); Why = 'nodeAgent\.nodeCidrs: "172\.20\.20\.140/29" has bits set beyond the prefix; use 172\.20\.20\.136/29 \(or one /32 per node\)' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/24,10.42.0.1/24}'); Why = 'nodeAgent\.nodeCidrs: "10\.42\.0\.1/24" has bits set beyond the prefix; use 10\.42\.0\.0/24 ' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={fd00::1/64}'); Why = 'nodeAgent\.nodeCidrs: "fd00::1/64" has bits set beyond the prefix; use fd00::/64 \(or one /128 per node\)' }
+            @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={2001:db8::8000/96}'); Why = 'nodeAgent\.nodeCidrs: "2001:db8::8000/96" has bits set beyond the prefix; use 2001:db8::/96 ' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'securityContext.runAsUser=1997'); Why = 'securityContext\.runAsUser is applied to every container, the node agents'' included, and would override nodeAgent\.podSecurityContext\.runAsUser' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.serverActive=z:10051', 'nodeAgent.psk.enabled=false', 'securityContext.runAsGroup=1995'); Why = 'securityContext\.runAsGroup is applied to every container' }
             @{ Set = @('nodeAgent.enabled=true', 'nodeAgent.nodeCidrs={10.0.0.0/8}', 'nodeAgent.setup.backoffLimit=null'); Why = 'backoffLimit must be a whole number from 0 to 3 \(got <nil>\)' }
@@ -3822,6 +3826,18 @@ Describe 'Chart' {
             $r.ExitCode | Should -Be 0 -Because $r.Text
             $np = Get-Doc $r.Text 'NetworkPolicy' 't-zabbix-server'
             foreach ($c in '0.0.0.0/0', '10.0.0.0/32', '255.255.255.255/32', '172.18.0.0/16', 'fd00::/64', '::/0', 'fd00::1/128') {
+                $np | Should -Match ([regex]::Escape("cidr: `"$c`""))
+            }
+        }
+
+        It 'accepts nodeCidrs whose address has no bits set beyond the prefix' {
+            # The API server refuses an ipBlock.cidr with host bits set; these are all network
+            # addresses (or single hosts), in more than one spelling.
+            $cidrs = '172.20.20.136/29', '10.42.0.0/32', '0.0.0.0/0', '172.20.20.141/32', 'fd00::/64', '2001:db8::/32', '::/0', 'fd00:0::/64', '::ffff:1.2.3.0/120'
+            $r = Get-Rendered @('nodeAgent.enabled=true', "nodeAgent.nodeCidrs={$($cidrs -join ',')}")
+            $r.ExitCode | Should -Be 0 -Because $r.Text
+            $np = Get-Doc $r.Text 'NetworkPolicy' 't-zabbix-server'
+            foreach ($c in $cidrs) {
                 $np | Should -Match ([regex]::Escape("cidr: `"$c`""))
             }
         }

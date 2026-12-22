@@ -305,6 +305,7 @@ nodeAgent:
   # always let in by Kubernetes.) Some CNI plugins send node-to-pod
   # traffic from another address (e.g. Calico's tunnel address) or don't apply ipBlock to
   # nodes (Cilium by default): see the README. Environment specific: set it in your own values.
+  # Each must be a network address (10.0.0.0/24, not 10.0.0.5/24) or one /32 (/128) per node.
   # e.g. [10.0.0.0/24]
   nodeCidrs: []
   # How the setup Job (below) authenticates to the in-cluster Zabbix API, or to a central one.

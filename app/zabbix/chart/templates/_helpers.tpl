@@ -335,6 +335,122 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- end }}
 {{- end }}
 
+{{/* The network address of a CIDR, with the bits after the prefix cleared, as a CIDR: e.g.
+     "172.20.20.140/29" gives "172.20.20.136/29" and "fd00::1/64" gives "fd00::/64" (IPv6
+     compressed, lower case; a trailing dotted IPv4 part comes back as hex groups). Renders ""
+     when the address can't be parsed (the callers' regexes check the shape first). Call with
+     the CIDR string. */}}
+{{- define "zabbix.cidrNetwork" -}}
+{{- $parts := splitList "/" (toString .) }}
+{{- $addr := lower (first $parts) }}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
+{{- $v4 := printf "^(%s\\.){3}%s$" $octet $octet }}
+{{- if and (eq (len $parts) 2) (regexMatch "^[0-9]{1,3}$" (last $parts)) }}
+{{- $p := atoi (last $parts) }}
+{{- if and (regexMatch $v4 $addr) (le $p 32) }}
+{{- /* IPv4: the address as one number (int64), less its remainder by 2^(32-prefix). */}}
+{{- $n := 0 }}
+{{- range splitList "." $addr }}{{ $n = add (mul $n 256) (atoi .) }}{{ end }}
+{{- $blk := 1 }}
+{{- range until (int (sub 32 $p)) }}{{ $blk = mul $blk 2 }}{{ end }}
+{{- $n = sub $n (mod $n $blk) }}
+{{- printf "%d.%d.%d.%d/%d" (div $n 16777216) (mod (div $n 65536) 256) (mod (div $n 256) 256) (mod $n 256) $p }}
+{{- else if and (contains ":" $addr) (le $p 128) }}
+{{- /* IPv6: eight 16-bit groups. */}}
+{{- $ok := true }}
+{{- if contains "." $addr }}
+{{- /* A trailing dotted IPv4 part (::ffff:1.2.3.4) becomes the last two groups. */}}
+{{- $tail := regexReplaceAll "^.*:" $addr "" }}
+{{- if regexMatch $v4 $tail }}
+{{- $o := splitList "." $tail }}
+{{- $addr = printf "%s%x:%x" (trimSuffix $tail $addr) (add (mul (atoi (index $o 0)) 256) (atoi (index $o 1))) (add (mul (atoi (index $o 2)) 256) (atoi (index $o 3))) }}
+{{- else }}
+{{- $ok = false }}
+{{- end }}
+{{- end }}
+{{- $groups := list }}
+{{- $halves := splitList "::" $addr }}
+{{- if eq (len $halves) 1 }}
+{{- $groups = splitList ":" $addr }}
+{{- else if eq (len $halves) 2 }}
+{{- $l := list }}{{ if first $halves }}{{ $l = splitList ":" (first $halves) }}{{ end }}
+{{- $r := list }}{{ if last $halves }}{{ $r = splitList ":" (last $halves) }}{{ end }}
+{{- $missing := sub 8 (add (len $l) (len $r)) }}
+{{- if lt $missing 1 }}{{ $ok = false }}{{ else }}
+{{- $groups = $l }}
+{{- range until (int $missing) }}{{ $groups = append $groups "0" }}{{ end }}
+{{- $groups = concat $groups $r }}
+{{- end }}
+{{- else }}
+{{- $ok = false }}
+{{- end }}
+{{- if ne (len $groups) 8 }}{{ $ok = false }}{{ end }}
+{{- range $groups }}{{ if not (regexMatch "^[0-9a-f]{1,4}$" .) }}{{ $ok = false }}{{ end }}{{ end }}
+{{- if $ok }}
+{{- /* Groups wholly within the prefix stay, those wholly after it become 0, and the group
+       the prefix ends in loses its remainder by 2^(bits of it after the prefix). */}}
+{{- $net := list }}
+{{- range $i, $g := $groups }}
+{{- $v := int64 (printf "0x%s" $g) }}
+{{- $lo := mul $i 16 }}
+{{- if le (add $lo 16) $p }}
+{{- $net = append $net $v }}
+{{- else if ge $lo $p }}
+{{- $net = append $net 0 }}
+{{- else }}
+{{- $blk := 1 }}
+{{- range until (int (sub (add $lo 16) $p)) }}{{ $blk = mul $blk 2 }}{{ end }}
+{{- $net = append $net (sub $v (mod $v $blk)) }}
+{{- end }}
+{{- end }}
+{{- /* Compressed: the first longest run of two or more zero groups becomes "::". */}}
+{{- $best := -1 }}{{ $bestLen := 0 }}{{ $cur := -1 }}{{ $curLen := 0 }}
+{{- range $i, $v := $net }}
+{{- if eq (int64 $v) 0 }}
+{{- if lt $cur 0 }}{{ $cur = $i }}{{ $curLen = 0 }}{{ end }}
+{{- $curLen = add $curLen 1 }}
+{{- if gt $curLen $bestLen }}{{ $best = $cur }}{{ $bestLen = $curLen }}{{ end }}
+{{- else }}
+{{- $cur = -1 }}
+{{- end }}
+{{- end }}
+{{- $hex := list }}
+{{- range $net }}{{ $hex = append $hex (printf "%x" .) }}{{ end }}
+{{- if ge $bestLen 2 }}
+{{- printf "%s::%s/%d" (join ":" (slice $hex 0 $best)) (join ":" (slice $hex (add $best $bestLen | int))) $p }}
+{{- else }}
+{{- printf "%s/%d" (join ":" $hex) $p }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* Fails unless .cidr is an IPv4 or IPv6 CIDR whose address has no bits set beyond the prefix
+     (the API server refuses such an ipBlock.cidr at apply, which helm template doesn't catch);
+     the message names the network address to use. Call with
+     (dict "path" "nodeAgent.nodeCidrs" "cidr" .). Renders nothing. */}}
+{{- define "zabbix.checkCidr" -}}
+{{- /* IPv4: octets 0-255, prefix 0-32. IPv6: hex groups and colons (a trailing dotted IPv4
+       part allowed), prefix 0-128. */}}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
+{{- $v4 := printf "^(%s\\.){3}%s/(3[0-2]|[12]?[0-9])$" $octet $octet }}
+{{- $v6 := "^[0-9a-fA-F:.]*:[0-9a-fA-F:.]*/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$" }}
+{{- if not (and (kindIs "string" .cidr) (or (regexMatch $v4 .cidr) (regexMatch $v6 .cidr))) }}
+{{- fail (printf "%s: %q is not a CIDR (e.g. 10.0.0.0/24 or fd00::/64)" .path (toString .cidr)) }}
+{{- end }}
+{{- /* Compared with the address itself as a full-length prefix, so that a different but
+       equal spelling (fd00:0::/64, FD00::/64) isn't taken for host bits. An address the helper
+       can't parse renders "" on both sides and is left to the API server. */}}
+{{- $addr := first (splitList "/" .cidr) }}
+{{- $bits := ternary 128 32 (contains ":" $addr) }}
+{{- $net := include "zabbix.cidrNetwork" .cidr }}
+{{- $self := include "zabbix.cidrNetwork" (printf "%s/%d" $addr $bits) }}
+{{- if ne (first (splitList "/" $net)) (first (splitList "/" $self)) }}
+{{- fail (printf "%s: %q has bits set beyond the prefix; use %s (or one /%d per node)" .path .cidr $net $bits) }}
+{{- end }}
+{{- end }}
+
 {{/* Fails on nodeAgent values that would render a broken or ambiguous setup. Renders nothing. */}}
 {{- define "zabbix.validateNodeAgent" -}}
 {{- $na := .Values.nodeAgent }}
@@ -385,14 +501,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service | quote }}
 {{- if not (regexMatch "^[0-3]$" (toString $na.setup.backoffLimit)) }}{{ fail (printf "nodeAgent.setup.backoffLimit must be a whole number from 0 to 3 (got %v): each retry of the setup Job signs in as Admin once, and after 5 failed logins in a row Zabbix blocks Admin's logins for a while (login_block, 30 seconds by default)" $na.setup.backoffLimit) }}{{ end }}
 {{- if and $na.nodeCidrs (not (kindIs "slice" $na.nodeCidrs)) }}{{ fail "nodeAgent.nodeCidrs must be a list of CIDRs, e.g. [10.0.0.0/24]" }}{{ end }}
 {{- range $na.nodeCidrs }}
-{{- /* IPv4: octets 0-255, prefix 0-32. IPv6: hex groups and colons (a trailing dotted IPv4
-       part allowed), prefix 0-128. */}}
-{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
-{{- $v4 := printf "^(%s\\.){3}%s/(3[0-2]|[12]?[0-9])$" $octet $octet }}
-{{- $v6 := "^[0-9a-fA-F:.]*:[0-9a-fA-F:.]*/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$" }}
-{{- if not (and (kindIs "string" .) (or (regexMatch $v4 .) (regexMatch $v6 .))) }}
-{{- fail (printf "nodeAgent.nodeCidrs: %q is not a CIDR (e.g. 10.0.0.0/24 or fd00::/64)" (toString .)) }}
-{{- end }}
+{{- include "zabbix.checkCidr" (dict "path" "nodeAgent.nodeCidrs" "cidr" .) }}
 {{- end }}
 {{- $target := include "zabbix.nodeAgent.target" . }}
 {{- if eq $target "remote" }}
